@@ -318,6 +318,8 @@ pre.code .lang{position:absolute;top:4px;right:8px;font-size:10px;color:var(--fa
   <b>branch</b><span><code>feat/streaming-engine</code>, worktree <code>.worktrees/streaming</code></span>
   <b>issue</b><span>#129</span>
   <b>rule</b><span>a slice is one system, for the whole island, not one province</span>
+  <b>budget</b><span>under 100 MB of packed data to download, all layers together</span>
+  <b>frames</b><span>30 fps at high quality on the laptop that runs the bench, every layer on</span>
 </div>
 <p class="lede">The city is removed and put back one system at a time. Every slice is a vertical cut through the whole pipeline — pack, data, runtime, bench — and every slice ends the same way: the map opens, the whole island is there at any level of detail, you zoom to the ground, place the car, drive, and say whether it is ready. Nothing merges on my judgment.</p>
 
@@ -334,9 +336,28 @@ pre.code .lang{position:absolute;top:4px;right:8px;font-size:10px;color:var(--fa
 <tr><td>stream play</td><td>Opens the artefacts and runs the new engine: the quadtree, the two payloads, the generators. No build step, no checkpoint.</td></tr>
 <tr><td>the overlay</td><td><code>M</code> opens the map, the same cut with the content level clamped. A teleport by latitude, longitude and altitude; a key that puts the car on the ground under the camera; the frame and node counters.</td></tr>
 <tr><td>three bench scenes</td><td><code>stream-map</code>: a flight from 300 km to 5 km. <code>stream-ground</code>: the same place at 2 m. <code>stream-route</code>: a fixed drive. Their numbers append to <code>bench/history.jsonl</code> like every other scene.</td></tr>
+<tr><td>the layer switch</td><td>Every system registers a layer; the overlay lists them and toggles them, and <code>--layers</code> picks a set at launch. Off means not generated, not drawn and not counted.</td></tr>
 </tbody>
 </table>
-<p>Each slice reports three numbers in its pull request: the size of what it added to the artefacts, the p50 and p95 of the three scenes on the laptop, and the worst wait the driving player feels. A slice that cannot show those three does not ask for a drive.</p>
+<p>Each slice reports three numbers in its pull request: the size of what it added to the artefacts, the p50 and p95 of the three scenes on the laptop, and the worst wait the driving player feels. A slice that cannot show those three does not ask for a drive. From slice 3 the standing target is 30 fps at high quality on that laptop with every layer on, and no frame over 50 ms while driving; the earlier slices report the same scenes so the cost of each layer is a series, not a surprise at the end.</p>
+
+<h2>The layers, which outlive the port</h2>
+<p>The slices are layers: each one registers a name with the engine, and the engine can draw any subset. That is not a build-time switch. It stays in the shipped game as a debug instrument, so a defect is attributed to the system that causes it, and the cost of each system stays visible in the frame.</p>
+<table class="tbl">
+<thead><tr><th>Slice</th><th>Layer</th><th>What it draws, and what is left when it is off</th></tr></thead>
+<tbody>
+<tr><td>1</td><td>terrain</td><td>the ground, the sea and the coast. Off: the sky and the car over an empty grid.</td></tr>
+<tr><td>2</td><td>cover</td><td>grass, sand, rock, trees, the shore and the rivers. Off: grey ground, same heights.</td></tr>
+<tr><td>3</td><td>streets</td><td>ribbons, intersections, kerbs. Off: the terrain with no road at all.</td></tr>
+<tr><td>4</td><td>structures</td><td>bridges, tunnels, their cuts. Off: the street runs over the terrain as if the structure were flat.</td></tr>
+<tr><td>5</td><td>blocks</td><td>block floors, pavements, plots. Off: bare ground between the streets.</td></tr>
+<tr><td>6</td><td>buildings</td><td>prisms, masses, footprints. Off: the city is its streets and pavements only.</td></tr>
+<tr><td>7</td><td>facades</td><td>facades, roofs, patios, props. Off: plain masses with the same footprints and heights.</td></tr>
+<tr><td>8</td><td>landmarks</td><td>the modelled buildings and the far canopy. Off: the procedural city only.</td></tr>
+<tr><td>9</td><td>traffic</td><td>cars, signals, parked cars. Off: an empty but complete city.</td></tr>
+</tbody>
+</table>
+<p>Each slice's pull request shows the layer on and off, and the two frames. A slice that cannot be switched off is not a layer and does not merge.</p>
 
 <h2>The slices</h2>
 
@@ -355,6 +376,7 @@ pre.code .lang{position:absolute;top:4px;right:8px;font-size:10px;color:var(--fa
 <li>Write the app in <code>contravia/stream/entry.py</code> on manifoldx's existing streamer and <code>MeshBuilder</code>: the terrain mesh per node, a uniform material, the car spawned at a fixed place and kept on the decoded height.</li>
 <li>Add <code>contravia stream pack|play|bench</code> to the CLI, document the three in <code>AGENTS.md</code> (the repo's own rule requires it), and record the freeze in the same file.</li>
 <li>Add the three scenes to <code>bench/stream.json</code> and make <code>contravia stream bench</code> append to <code>bench/history.jsonl</code>.</li>
+<li>Write the layer registry: a name, a draw entry and a cost counter per layer, <code>--layers</code> at launch, and the overlay list with a key each. Slice 0 registers <code>terrain</code> only; every later slice adds one and never changes the mechanism.</li>
 </ol>
 <h4>verify</h4>
 <div class="verify"><span class="lbl">exit condition</span>
@@ -364,7 +386,7 @@ contravia stream pack --src data/cuba-src --out data/cuba-stream
 # prints: island.ctr 15.x MB, 9 levels, 540 chunks, 0 cells differing
 contravia stream bench --scene map --scene ground --scene route
 </script>
-<p>The pack prints a size within 10% of the measured 15.3 MB for 90 m everywhere. The three scenes run to the end. No crash with the whole island in view.</p></div>
+<p>The pack prints a size within 10% of the measured 15.3 MB for 90 m everywhere, and a total under the 100 MB ceiling. The three scenes run to the end. No crash with the whole island in view. <code>--layers none</code> draws the sky and the car only, and <code>--layers terrain</code> brings the island back.</p></div>
 <h4>drive</h4>
 <p>The car on grey terrain: teleport to the Malecón at 2 m, place the car, drive a hundred metres. The ground is right and the car does not sink. It is not pretty and it is not meant to be.</p>
 </div>
@@ -653,14 +675,14 @@ contravia bench                              # the Havana route and the cuba sce
 </tbody>
 </table>
 
-<h2>What I need from you, once</h2>
+<h2>What is decided, and what the agent assumes</h2>
+<p class="note">Decided by the maintainer on 2026-11-29, recorded here so a fresh agent does not ask again.</p>
 <ul class="rules">
-<li><b>The 43.</b> Confirm it is 43 MB of data and whether that is the download or the unpacked artefacts.</li>
-<li><b>The order of 8 and 9.</b> Landmarks before traffic, or traffic before landmarks.</li>
-<li><b>The disk cache.</b> A generated node cached on disk, content-addressed and deletable without changing a pixel: allowed, or forbidden as a pre-build.</li>
+<li><b>The budget.</b> Under 100 MB of packed data for the user to download. The five artefacts are estimated at about 43 MB, and the pack prints the total on every run.</li>
+<li><b>The layers.</b> Every system is a switchable layer, in the shipped game and not only during the port. Playing with the buildings off and the streets on is a supported way to look at the game.</li>
+<li><b>The frames.</b> 30 fps at high quality on the laptop that runs the bench, every layer on, from slice 3 onwards.</li>
 </ul>
-<p class="note">Everything else in this plan is fixed by the spec. Each slice is a branch and a pull request; the task's <code>data-state</code> goes to <code>doing</code> while it is built, <code>review</code> when it is ready for the drive, and <code>done</code> only when you say it is ready.</p>
-
+<p>Two things are the agent's default until the maintainer says otherwise, because neither blocks slice 0: landmarks are slice 8 and traffic slice 9, as written; and a content-addressed on-disk cache of generated nodes is allowed, because it can be deleted without changing a pixel and never ships in the download.</p>
 </main>
 
 <script>

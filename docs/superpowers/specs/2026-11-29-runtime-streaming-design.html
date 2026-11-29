@@ -303,7 +303,7 @@ pre .c{color:var(--faint)} pre .k{color:var(--accent)} pre .s{color:var(--ok)}
   <div class="stat"><div class="v">202 MB</div><div class="k">a built province's arrays, 136 MB of them the precomputed street surface</div></div>
   <div class="stat"><div class="v">29.3 s</div><div class="k">the worst cell wait in the current bench, on the laptop</div></div>
   <div class="stat"><div class="v">75.5 ms</div><div class="k">p50 frame in the same run, at 1920 x 1080</div></div>
-  <div class="stat"><div class="v">43 MB</div><div class="k">the data budget the brief asks for, island included</div></div>
+  <div class="stat"><div class="v">&lt; 100 MB</div><div class="k">the download budget for all the shipped data, island included</div></div>
 </div>
 
 <h2 id="decisions"><span class="n">02</span>Decisions</h2>
@@ -324,6 +324,7 @@ pre .c{color:var(--faint)} pre .k{color:var(--accent)} pre .s{color:var(--ok)}
 <tr><td>Reproducibility</td><td>Pure function of (node, rules version, seed), the same on every machine</td><td class="why">It is also what lets a disk cache be content-addressed instead of a prebuild.</td></tr>
 <tr><td>Warming up</td><td>None. An in-memory LRU, an optional on-disk cache of generated nodes</td><td class="why"><span class="who">maintainer</span> A cache that can be deleted without changing a pixel is not a bake.</td></tr>
 <tr><td>The map</td><td>The same cut with the content level clamped, not <code>maproads</code> drawing lines</td><td class="why">Two renderers means two truths about where a street is. The map mode only changes the camera and the clamp.</td></tr>
+<tr><td>Layers</td><td>Every system is a layer that can be switched off at runtime</td><td class="why"><span class="who">maintainer</span> Playing with the buildings off and the streets on is how a defect is attributed to a system, and it keeps the cost of each layer visible in the frame.</td></tr>
 <tr><td>manifoldx</td><td>Nothing new in this spec</td><td class="why">The engine only needs <code>MeshBuilder</code>, <code>MeshData</code> and the streamer it already has. What has to move into manifoldx is decided after this port works.</td></tr>
 </tbody>
 </table>
@@ -428,10 +429,10 @@ pre .c{color:var(--faint)} pre .k{color:var(--accent)} pre .s{color:var(--ok)}
 <tr><td>blocks.ctb</td><td>5 MB</td><td class="why">estimated: 50-100 bytes a block, the block count of the island taken from La Habana's density</td></tr>
 <tr><td>footprints for r=2</td><td>8 MB</td><td class="why">estimated: La Habana has 181 040 buildings and 808 368 vertices; int16 in cell-local metres and zstd</td></tr>
 <tr><td>ground.ctg + landmarks.ctl</td><td>2 MB</td><td class="why">estimated: the coast and the cover are 100 m rasters today, and the landmarks are a few dozen models</td></tr>
-<tr><td>total</td><td>43 MB</td><td class="why">the brief's figure; the terrain is measured, the rest is estimated from the one province that exists here</td></tr>
+<tr><td>total</td><td>under 100 MB</td><td class="why">the download ceiling; the components above add up to about 43 MB, with the terrain measured and the rest estimated from the one province that exists here</td></tr>
 </tbody>
 </table>
-<p>The first slice of the port measures all five for real and replaces the estimates. If the total does not fit, the terrain's error bound is the dial, not the graph.</p>
+<p>The first slice of the port measures all five for real and replaces the estimates. The ceiling is 100 MB of download for all of them together, so the working estimate has more than twice its headroom; if a later artefact grows, the terrain's error bound is the dial, not the graph.</p>
 
 <h2 id="cut"><span class="n">05</span>The cut</h2>
 <p>One quadtree over the island, keyed by (level, x, y) in the units the terrain pyramid already uses, with two payloads per node. The cut is a traversal from the root: a node is in the cut when it is in view, and splits when its error on screen passes one pixel.</p>
@@ -460,6 +461,9 @@ pre .c{color:var(--faint)} pre .k{color:var(--accent)} pre .s{color:var(--ok)}
 <p>Crossings are data too: the node keeps the type and its parameters (arms, angles, widths). <code>r=0</code> uses the centre line, <code>r=1-2</code> a simplified template, <code>r=3</code> the full one. A landmark is drawn at every level from its own chain of models and never averaged into the blocks.</p>
 <p>The skyline is a property of the maximum, so the canopy grid is what a small municipality is drawn from: 16 x 16 or 32 x 32 tall heights turned into an urban height mesh with the roof colours of the histogram. It reads as a skyline from 5 km, and it agrees with the blocks because it is computed from the same footprints and heights.</p>
 
+<h3 id="layers">Every system is a layer</h3>
+<p>The port is a stack, and the stack stays switchable after the port ends. Each slice registers one layer with a name, a draw entry and its own cost counter; the debug overlay lists the registered layers and toggles them, and <code>--layers</code> selects a set at launch. Terrain, cover and trees, streets, structures, blocks and pavements, buildings, facades and props, landmarks, traffic.</p>
+<p>With the buildings off and the streets on, the game is the street layer; that is how a defect is attributed to a system instead of to the city as a whole, and how the frame cost of each layer stays visible. A layer that is off costs nothing: it is skipped in the cut, not generated and hidden.</p>
 <h2 id="streets"><span class="n">07</span>Streets from the graph</h2>
 <p>The geometry has to engage by construction, not by patching. Three rules do it.</p>
 <p><strong>Stations.</strong> Every edge is stationed from its own start at a fixed arc length, globally, not per cell. Any cell border cuts the same stations, so two cells produce the same ring of vertices and their ribbons meet with no crack and no overlap. The section at a station is a grammar production: lanes, median, pavement, shoulder, kerb.</p>
@@ -498,6 +502,7 @@ pre .c{color:var(--faint)} pre .k{color:var(--accent)} pre .s{color:var(--ok)}
 <ul class="checks">
   <li>A fresh install reaches the car with no build step and no province file written. <span class="b">no bake</span></li>
   <li>The whole island's data, all five artefacts, fits the budget in section 04, measured and reported by the pack. <span class="b">43 MB</span></li>
+  <li>On the laptop that runs the bench, high quality, 30 fps or better with every layer on, and no frame over 50 ms while driving the Havana route. <span class="b">frames</span></li>
   <li>Two cells cut the same street edge produce the same stations: no crack, no overlap, positions equal within 1 mm. <span class="b">stations</span></li>
   <li>The wheel probe drives every tunnel and bridge of the pilot province with no vertical step over 5 cm. <span class="b">structures</span></li>
   <li>A node at <code>r</code> and its four children at <code>r-1</code> share footprint, height range and palette, and the crossfade shows no jump. <span class="b">cascade</span></li>
@@ -514,7 +519,7 @@ pre .c{color:var(--faint)} pre .k{color:var(--accent)} pre .s{color:var(--ok)}
 <table class="tbl">
 <thead><tr><th>Question</th><th>Where it stands</th></tr></thead>
 <tbody>
-<tr><td>The 43 of the brief</td><td>Read as 43 MB for the five artefacts, which is what section 04 adds up to. Confirm the figure and whether it is the download or the unpacked data.</td></tr>
+<tr><td>The download ceiling</td><td>Under 100 MB of packed data for the user to download. The five artefacts are estimated at about 43 MB, so the ceiling is not the binding constraint; it is reported by the pack on every run.</td></tr>
 <tr><td>Authoring the intersection templates</td><td>The real cost of the port is not compute, it is writing the productions for degree 3 to 5 with their angles and structures. Slice 0 writes one T to size it.</td></tr>
 <tr><td>Cut and fill on a slope</td><td>Today it is the maximum of three heights plus a skirt. The new engine needs a decision on embankment versus retaining wall, per class and per slope.</td></tr>
 <tr><td>Province borders</td><td>The graph is island-wide, so the borders stop being a provincial cut. What remains is only a streaming boundary, which must not change geometry.</td></tr>
