@@ -5,7 +5,8 @@ rules per zone, on manifoldx, for the desktop. It is a technical demo for studen
 
 - The design is `docs/superpowers/specs/2026-11-13-havana-driver-design.html`; plans are in `docs/superpowers/plans/`.
   The port that removes the install build (shipped data, one quadtree, the streets generated from the graph) is
-  `docs/superpowers/specs/2026-11-29-runtime-streaming-design.html`.
+  `docs/superpowers/specs/2026-11-29-runtime-streaming-design.html`. Its plan, one system per slice and a drive at the end of
+  each, is `docs/superpowers/plans/2026-11-29-runtime-streaming.html`; while it runs, `main` takes fixes only.
 - Licensing: `docs/superpowers/specs/2026-11-21-licensing-business-model-design.html`. Every path's licence is in
   `REUSE.toml` and `uvx reuse lint` checks it in CI, so a new top-level path needs a block there. Commit with
   `git commit -s`: CI rejects a pull request with a commit that is not signed off.
