@@ -169,8 +169,11 @@ class Terrain:
         ys = heights
         xx, zz = np.meshgrid(gx - x0, gz - z0)  # MeshData is relative to the node's corner
         positions = np.stack([xx.ravel(), ys.ravel(), zz.ravel()], axis=1).astype(np.float32)
-        dy_dz, dy_dx = np.gradient(ys, gz - z0, gx - x0)
-        normals = np.stack([-dy_dx, np.ones_like(ys), -dy_dz], axis=-1)
+        # The normals come from the node's own surface: over the dropped apron a border sample would tilt
+        # them, and every node would show a shaded edge next to its neighbours.
+        dy_dz, dy_dx = np.gradient(ys[1:-1, 1:-1], gz[1:-1] - z0, gx[1:-1] - x0)
+        normals = np.stack([-np.pad(dy_dx, 1, mode="edge"), np.ones_like(ys),
+                            -np.pad(dy_dz, 1, mode="edge")], axis=-1)
         normals /= np.linalg.norm(normals, axis=-1, keepdims=True)
         normals = normals.reshape(-1, 3).astype(np.float32)
         colors = self.tone[codes].reshape(-1, 3).astype(np.float32)
