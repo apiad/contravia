@@ -1,8 +1,9 @@
 """Contravía: the game.
 
-The game runs on manifoldx's Python reference engine. The Rust core is manifoldx's own migration,
-still under its gates, and the game has not ported to it; selecting the reference here keeps an
-installed native wheel from changing the engine under the game. Remove this when the game migrates.
+The old game (`contravia play`, deleted by the streaming port's last slice) runs on manifoldx's Python
+reference engine, because it was written against it and has not ported to the native one. `contravia
+stream` selects the native engine itself (`contravia/stream/cli.py`). Remove this selection when the
+port deletes the old path.
 """
 
 import os

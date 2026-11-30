@@ -5,11 +5,25 @@ grids into `island.ctr`, the only terrain artefact the player downloads. `stream
 and builds the island while the camera moves; it never reads a province archive and never builds
 anything at startup. `stream bench` renders the three scenes of `bench/stream.json` and appends their
 numbers to `bench/history.jsonl`.
+
+`play` and `bench` run on manifoldx's native engine: the streaming app is written for it. `pack` reads
+and writes files only. `CONTRAVIA_CORE=python` selects the reference engine, which the old
+`contravia play` still needs until the port's last slice deletes it.
 """
 
 from __future__ import annotations
 
 import argparse
+import os
+
+CORE = "rust"
+
+
+def select_core() -> str:
+    """Select the engine `play` and `bench` open, and return its name."""
+    core = os.environ.get("CONTRAVIA_CORE", CORE)
+    os.environ["MANIFOLDX_CORE"] = core
+    return core
 
 
 def main(argv: list[str] | None = None) -> None:
@@ -44,6 +58,8 @@ def main(argv: list[str] | None = None) -> None:
     p.add_argument("--layers", default="all", help="the layers to draw, as in play")
 
     args = parser.parse_args(argv)
+    if args.command in ("play", "bench"):
+        select_core()
     if args.command == "pack":
         from contravia.stream.pack import pack
 
