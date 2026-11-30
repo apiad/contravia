@@ -315,7 +315,7 @@ pre.code .lang{position:absolute;top:4px;right:8px;font-size:10px;color:var(--fa
 <h1>The port, one system at a time: ten slices, each ending with a drive</h1>
 <div class="kv">
   <b>spec</b><span><code>docs/superpowers/specs/2026-11-29-runtime-streaming-design.html</code></span>
-  <b>branch</b><span><code>feat/streaming-engine</code>, worktree <code>.worktrees/streaming</code></span>
+  <b>branch</b><span><code>feat/streaming-slice-1</code>, worktree <code>.worktrees/streaming</code></span>
   <b>issue</b><span>#129</span>
   <b>rule</b><span>a slice is one system, for the whole island, not one province</span>
   <b>budget</b><span>under 100 MB of packed data to download, all layers together</span>
@@ -361,7 +361,7 @@ pre.code .lang{position:absolute;top:4px;right:8px;font-size:10px;color:var(--fa
 
 <h2>The slices</h2>
 
-<details class="task" id="slice-0" data-state="pending">
+<details class="task" id="slice-0" data-state="done">
 <summary><span class="num">0</span><span class="ttl">The harness, the pack and the freeze<span class="files">contravia/stream/*, contravia/cli.py, AGENTS.md, bench/stream.json, tests/stream/*</span></span><span class="state">pending</span></summary>
 <div class="body">
 <h4>adds</h4>
@@ -389,14 +389,16 @@ contravia stream bench --scene map --scene ground --scene route
 <p>The pack prints a size within 10% of the measured 15.3 MB for 90 m everywhere, and a total under the 100 MB ceiling. The three scenes run to the end. No crash with the whole island in view. <code>--layers none</code> draws the sky and the car only, and <code>--layers terrain</code> brings the island back.</p></div>
 <h4>drive</h4>
 <p>The car on grey terrain: teleport to the Malecón at 2 m, place the car, drive a hundred metres. The ground is right and the car does not sink. It is not pretty and it is not meant to be.</p>
+<h4>shipped</h4>
+<p>Merged as #130. <code>stream pack</code> writes a 13.7 MB <code>island.ctr</code> (16 provinces, 13.6 M land cells, 14 % of the ceiling), the 21 stream tests pass on the native engine, and the three scenes ran at 1080p on the bench laptop (p50 64 ms map, 110 ground, 116 route). The drive found two gaps, both moved into slice 1: the map showed empty cells on a cold start, because nothing asks for the root until the picked nodes land; and <code>M</code>/<code>G</code> cut the camera instead of flying, because the port never imported <code>contravia/flight.py</code>.</p>
 </div>
 </details>
 
-<details class="task" id="slice-1" data-state="pending">
-<summary><span class="num">1</span><span class="ttl">Terrain: the ground, the sea and the coast<span class="files">contravia/stream/terrain.py, mesh.py, stream/materials.py</span></span><span class="state">pending</span></summary>
+<details class="task" id="slice-1" data-state="doing">
+<summary><span class="num">1</span><span class="ttl">Terrain: the ground, the sea and the coast<span class="files">contravia/stream/terrain.py, mesh.py, materials.py, entry.py, contravia/flight.py</span></span><span class="state">doing</span></summary>
 <div class="body">
 <h4>adds</h4>
-<p>The real ground. Heights with normals from the slope, the sea plane at its level, the coast clipped along the land mask so the shore is a line and not a staircase, skirts along the node edges, the far ground coloured by a first pass of cover, and the light the game already uses. 30 m in La Habana, 90 m elsewhere, with the sparse variant if the pack can hold the bound.</p>
+<p>The real ground. Heights with normals from the slope, the sea plane at its level, the coast clipped along the land mask so the shore is a line and not a staircase, skirts along the node edges, the far ground coloured by a first pass of cover, and the light the game already uses. The whole island at 90 m in this slice: the 30 m La Habana variant needs a pack the plain pyramid does not hold, and it is weighed again with the sparse bound before a release.</p>
 <h4>proves</h4>
 <p>That the island can be opened at any altitude with one mesh language: the same nodes at 300 km and at 3 m, no crack at the LOD seam, no popping when a node splits.</p>
 <h4>steps</h4>
@@ -404,16 +406,19 @@ contravia stream bench --scene map --scene ground --scene route
 <li>Terrain payload: decode the blocks a node needs, keep the window in the cache, answer <code>height(x, z)</code> for the car and the camera from the same grid the mesh is built from.</li>
 <li>Mesh per node: the grid at the node's level, normals from the slope, triangles cut along the coast's land mask, sea triangles dropped, a skirt one cell deep along the edges.</li>
 <li>Sea and sky: the water plane at the level the game already uses, the sky and sun the game already has.</li>
-<li>The sparse bound: if the pack writes the error-bounded variant, the decoder fills unstored cells from the parent and every level of the pyramid stays consistent. Behind a pack flag, so the plain file is the default until the drive says otherwise.</li>
+<li>The sparse bound: while the plain file stays at a fraction of the 100 MB ceiling, the pack writes no error-bounded variant; the decoder gains it when a release needs the room, behind a pack flag, with every level of the pyramid kept consistent.</li>
 <li>Far colours: one flat tone per cover class until slice 2 gives it the real materials, so the island reads as land and sea from 300 km.</li>
+<li>The map never shows an empty square: manifoldx's <code>QuadStreamer.cover</code> asks for the root when the camera has nothing drawn, so a cold start and a teleport are one build from covered, and the highest drawn ancestor fills a square while its detail lands.</li>
+<li>Fly the camera: import <code>contravia/flight.py</code> into the app. <code>M</code> climbs from the chase camera to the map pose and <code>G</code> descends from the map to the chase pose at its centre, easing the scale, slowing near the ground until the streamer has settled, and putting the car down only when the flight lands.</li>
 </ol>
 <h4>verify</h4>
 <div class="verify"><span class="lbl">exit condition</span>
 <script type="text/plain" data-lang="bash">
-pytest tests/stream/test_terrain.py -q      # height() equals the decoded grid; no triangle under the sea
+pytest tests/stream -q                      # the payload, the pack, the app and the flight
+contravia stream pack --data data/cuba --out data/stream
 contravia stream bench --scene map --scene ground
 </script>
-<p>The maritime horizon from 300 km has no hole and no crack along a node edge. Pico Turquino is 1974 m at its summit in the decoded grid. The frame in <code>stream-map</code> is no worse than the current map's.</p></div>
+<p>The maritime horizon from 300 km has no hole and no crack along a node edge. Pico Turquino is 1974 m at its summit in the decoded grid. The frame in <code>stream-map</code> is no worse than the current map's. After a cold start at 300 km the first node drawn is the root and every square of the view is covered from that build on. <code>M</code> and <code>G</code> take a flight of 1.5 to 3 s, and <code>G</code> lands the car only when the ground under it is drawn.</p></div>
 <h4>drive</h4>
 <p>Open the map, fly from the whole island down to the Malecón, place the car on the coast road, drive along the water. The sea is at the right height, the shore is a line, the ground under the car matches what you see.</p>
 </div>

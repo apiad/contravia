@@ -25,10 +25,13 @@ rules per zone, on manifoldx, for the desktop. It is a technical demo for studen
   from `https://copernicus-dem-30m.s3.amazonaws.com/<name>/<name>.tif` as needed and sampled through the island's
   projection (`terrain.read_terrain`): 30 m in La Habana, 90 m elsewhere. Without it the island is flat.
 - `contravia stream` is the port that removes the install build. `contravia stream pack` reads the built island's
-  `<slug>.npz` provinces and writes `data/stream/island.ctr` (15.4 MB at 90 m for the whole island, under the 100 MB
-  download ceiling): one lattice, a pyramid, 100 km blocks of zstd residual chunks. `contravia stream play` opens that
-  file and builds the terrain while the camera moves, with `M` for the map, `G` to put the car on the ground under it,
-  `--layers` (or the number keys) for the systems and `F1` for the frame and node counters; nothing is baked first.
+  `<slug>.npz` provinces and writes `data/stream/island.ctr` (about 14 MB at 90 m for the whole island, under the
+  100 MB download ceiling): one lattice, a pyramid, 100 km blocks of zstd residual chunks, and each land cell's
+  WorldCover class at every level (`cover.src`, when the island has it) so the ground takes the flat tone of what
+  covers it. `contravia stream play` opens that file and builds the terrain while the camera moves: the ground cut
+  exactly at the waterline, the sea plane at `rules.ground.WATER_Y`, `M` to fly up to the map and `G` to fly down to
+  the ground under it (`contravia/flight.py`; a descent waits for the ground it lands on), `--layers` (or the number
+  keys) for the systems and `F1` for the frame and node counters; nothing is baked first.
   `contravia stream bench` times the three scenes of `bench/stream.json` and appends them to `bench/history.jsonl`.
   The port's slices are `docs/superpowers/plans/2026-11-29-runtime-streaming.html`; while it runs, `main` takes fixes
   only and the old `play` path stays whole until slice 10 deletes it.
