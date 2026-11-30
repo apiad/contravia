@@ -158,3 +158,14 @@ A summary of a leaf that holds nothing but sea and one road still has to draw it
 | `world.OPEN` | 2 | Provinces kept in memory while playing |
 
 The modules are `contravia/quadtree.py` for the tree, its keys and its lookups, `contravia/world.py` for the index and the summaries, and `contravia/geo.py` for the cell grid. The [cells, rings and far views](#cells-rings-and-far-views) chapter follows what each node draws.
+
+## The streaming port's cut
+
+The port (`docs/superpowers/specs/2026-11-29-runtime-streaming-design.html`) keeps the same keys and the same
+200 m cell, and moves the cut to manifoldx's `QuadStreamer`: a fixed tree of 13 levels over the island's box, split
+while a node's geometric error on screen passes `tau` pixels, merged back only under `tau / merge`, and asked to
+build the nodes it draws. The terrain payload is `island.ctr`, the packed pyramid `contravia stream pack` writes:
+a node samples the level whose cell is about a sixteenth of its side, so a far node costs a handful of cells and a
+near one reads the 90 m relief at full detail. There is no summary built from its children; the coarse node is the
+packed mean, which is what makes a whole-island view cheap. `contravia stream play` runs the cut with the car on
+the decoded heights, `contravia stream bench` times its three scenes, and the number keys switch each layer off.

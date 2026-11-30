@@ -24,6 +24,14 @@ rules per zone, on manifoldx, for the desktop. It is a technical demo for studen
 - `contravia prepare ... --dem DIR` adds the ground's heights from the Copernicus GLO-30 tiles, downloaded into DIR
   from `https://copernicus-dem-30m.s3.amazonaws.com/<name>/<name>.tif` as needed and sampled through the island's
   projection (`terrain.read_terrain`): 30 m in La Habana, 90 m elsewhere. Without it the island is flat.
+- `contravia stream` is the port that removes the install build. `contravia stream pack` reads the built island's
+  `<slug>.npz` provinces and writes `data/stream/island.ctr` (15.4 MB at 90 m for the whole island, under the 100 MB
+  download ceiling): one lattice, a pyramid, 100 km blocks of zstd residual chunks. `contravia stream play` opens that
+  file and builds the terrain while the camera moves, with `M` for the map, `G` to put the car on the ground under it,
+  `--layers` (or the number keys) for the systems and `F1` for the frame and node counters; nothing is baked first.
+  `contravia stream bench` times the three scenes of `bench/stream.json` and appends them to `bench/history.jsonl`.
+  The port's slices are `docs/superpowers/plans/2026-11-29-runtime-streaming.html`; while it runs, `main` takes fixes
+  only and the old `play` path stays whole until slice 10 deletes it.
 - `contravia source <pbf> --dem DIR` packs one `data/cuba-src/<slug>.src` per province, which the game ships; the first
   run (`contravia/firstrun.py`, `contravia build`) builds the island from them into the player's home, each province in
   its own process and several at once: about 19 minutes and 6 GB with three at once on the GPU machine. Pack the sources again whenever
