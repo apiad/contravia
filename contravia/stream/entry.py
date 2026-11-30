@@ -34,24 +34,6 @@ FPS_SMOOTH = 0.1
 RECENTRE = 2_000.0  # metres from the engine's origin before it moves to the camera
 
 
-def _guard_uploads(streamer) -> None:
-    """Skip a node's second upload in one focus pass while manifoldx still lists it twice.
-
-    QuadStreamer b03be6e can put the same node in `_to_upload` twice; the first upload frees the cell's
-    packed bytes and the second fails on `len(None)`. The guard only drops that copy: the node is already
-    on the GPU. Remove it when manifoldx dedupes the list.
-    """
-    upload = streamer._upload
-
-    def safe(node, room):
-        cell = streamer._ready.get(node)
-        if cell is not None and cell.vbytes is None and streamer._gpu.get(node, {}).get("done"):
-            return 0
-        return upload(node, room)
-
-    streamer._upload = safe
-
-
 class StreamApp:
     """The streaming app: the terrain cut, the car on it, the map, and the layer switch."""
 
@@ -128,7 +110,6 @@ class StreamApp:
             self.terrain.exists, self.terrain.mesh, error=self.terrain.error, tau=TAU,
             workers="thread", builders=2, material=self.material, crossfade=0.25, focus_radius=600.0,
         )
-        _guard_uploads(self.streamer)
 
     def _layers_event(self, payload) -> None:
         """`manifoldx emit layers terrain=0` or `{"only": "none"}`: switch the systems while playing."""

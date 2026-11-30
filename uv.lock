@@ -585,7 +585,7 @@ wheels = [
 [[package]]
 name = "manifold-gfx"
 version = "0.10.0"
-source = { git = "https://github.com/gia-uh/manifoldx?branch=main#b03be6e2c0279ea7100ce27143cf2436e9c10a54" }
+source = { git = "https://github.com/gia-uh/manifoldx?branch=main#e00e48e7452b0b73f666cacc3b99efbaf876f88f" }
 dependencies = [
     { name = "numpy" },
     { name = "rendercanvas" },

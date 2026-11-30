@@ -7,9 +7,9 @@ cell is about a sixteenth of the node, so a far node costs a handful of cells an
 90 m relief at full detail.
 
 Sampling is bilinear at world positions, and every node's edge samples the same shared positions, so
-two nodes of one level meet exactly. A seam between two levels is covered by the one-cell apron each
-node hangs outside its border, dropped by a share of its side: a heightfield's LOD seam is a vertical
-gap, and the apron fills it from underneath.
+two nodes of one level meet exactly. A seam between two levels is covered by a narrow apron each node
+hangs outside its border, a few metres below it: a heightfield's LOD seam is a vertical gap, and the
+apron fills it from underneath.
 """
 
 from __future__ import annotations
