@@ -50,7 +50,7 @@ class StreamApp:
         self.data = Path(data)
         self.terrain = Terrain(self.data / "island.ctr")
         self.layers = Layers(REGISTERED, layers)
-        self.material = StandardMaterial("#ffffff", roughness=0.95, vertex_colors=True, faded=True)
+        self.material = StandardMaterial("#ffffff", roughness=0.95, vertex_colors=True, faded=True, detail=True)
         self.streamer = None
         self.sea = None
         self._show_streamer()

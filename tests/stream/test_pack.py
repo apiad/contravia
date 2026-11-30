@@ -3,6 +3,8 @@
 import numpy as np
 
 from contravia import cover
+from contravia.cover import CLASSES
+from contravia.stream.cover import shares
 from contravia.stream.ctr import Store
 from contravia.stream.pack import pack, pyramid
 
@@ -61,6 +63,33 @@ def test_the_pack_stores_the_cover_class_of_each_land_cell(tmp_path):
         assert np.all(cls[grid > 0] == 30)
         assert np.all(cls[grid == 0] == 0)  # the sea and the water square carry no class
         assert np.all(store.classes(1, 0, 0, *store.dims(1))[1:4, 1:4] == 30)
+    finally:
+        store.close()
+
+
+def test_a_cell_on_a_class_boundary_keeps_both_classes(tmp_path):
+    built, out = tmp_path / "cuba", tmp_path / "stream" / "island.ctr"
+    built.mkdir()
+    heights = np.zeros((10, 10), np.float32)
+    heights[1:9, 1:9] = 20.0
+    province(built / "artemisa.npz", (0.0, 0.0), 90.0, heights)
+    codes = np.full((8, 8), 30, np.uint8)  # grass west of the 400 m line
+    codes[:, 3:] = 50  # built-up east of it
+    cover.save(cover.Cover(codes, (0.0, 0.0)), built / cover.NAME)
+    info = pack(built, out, step=90.0, levels=3, jobs=1, verbose=False)
+    store = Store(out)
+    try:
+        cls = store.classes(1, 0, 0, *store.dims(1))
+        mix = store.minority(1, 0, 0, *store.dims(1))
+        # a 180 m cell at x = 180..360 straddles the 300 m line: grass first, built-up second
+        r, c = 3, 1
+        assert cls[r, c] == 30
+        assert mix[r, c] >> 4 == CLASSES.index(50) + 1
+        w = shares(cls[r, c], mix[r, c])
+        assert 0.3 < w[CLASSES.index(50)] < 0.7
+        # a cell well inside the grass keeps one class
+        assert mix[0, 0] == 0
+        assert info["cover_mixed"] > 0
     finally:
         store.close()
 

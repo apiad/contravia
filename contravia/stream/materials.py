@@ -1,8 +1,9 @@
-"""What the streaming ground is drawn with: one flat tone per cover class, and the sea.
+"""What the streaming ground is drawn with: the sea, and the material the ground's vertices ask for.
 
-Slice 1 keeps the far colours cheap: each vertex takes the tone of the WorldCover class under it, from
-the same palette the map paints its summaries with (`rules.cover`), until slice 2 brings the materials
-and the trees. A cell with no class, or the sea, falls back to the game's ground tone.
+The tone of a vertex is not here: `stream.cover` mixes the two classes its cell carries and hands the
+ground's mottled surface to the material. The material is manifoldx's `StandardMaterial` with
+`detail=True`, which draws grass, soil and tufts up close and fades to the flat tone with distance, the
+same detail the game's cells use. A cell with no class falls back to the game's ground tone.
 
 The sea is the game's open water (`manifoldx.resources.SeaMaterial`) as one large plane at the water
 level: ripples, the sky in it and the sun's glitter. A manifoldx without it still draws the plane, flat
@@ -11,24 +12,12 @@ and blue, so the app never depends on the shader being there.
 
 from __future__ import annotations
 
-from datetime import datetime
-
 import numpy as np
 
-from contravia.cover import CLASSES
-from contravia.rules.cover import palette
-from contravia.rules.ground import GROUND, WATER_Y
+from contravia.rules.ground import WATER_Y
 
 SEA_COLOUR = (0.03, 0.14, 0.22)  # the deep tone the old game's sea uses
 SEA_SIZE = 4_000_000.0  # metres a side: past the horizon from the map's highest camera
-
-
-def tone_table(when: datetime | None = None) -> np.ndarray:
-    """(256, 3) float32: the tone of each WorldCover code, and the ground's for 0 and every other code."""
-    table = np.zeros((256, 3), np.float32)
-    table[:] = np.asarray(GROUND, np.float32)
-    table[np.asarray(CLASSES, np.int64)] = np.asarray(palette(when or datetime.now()), np.float32)
-    return table
 
 
 def sea_mesh(half: float = SEA_SIZE / 2, y: float = WATER_Y) -> dict:
