@@ -122,6 +122,7 @@ class Game:
         self.streamer = QuadStreamer(engine, CELL, city.tree.origin, LEVELS, city.exists, build_node,
                                      error=lambda L: CELL * 2**L / 16, workers=quad, tau=TAU[0],
                                      focus_radius=NEAR_NODES,  # what the curtain waits for builds first
+                                     root_fallback=False,  # a distant root anchor loses local precision
                                      crossfade=0.3,  # a level of detail fades into the next, it never pops
                                      material=StandardMaterial("#ffffff", roughness=0.9, vertex_colors=True,
                                                                faded=True, detail=True, baked=baked))
