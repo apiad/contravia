@@ -2,8 +2,9 @@
 
 import numpy as np
 
+from contravia.rules.ground import GROUND, SEA
 from contravia.stream.ctr import Writer
-from contravia.stream.world import GREY, Terrain
+from contravia.stream.world import Terrain
 
 
 def terrain(tmp_path, rows=64, cols=80):
@@ -45,7 +46,7 @@ def test_a_node_mesh_sits_on_the_heights_and_has_an_apron(tmp_path):
         assert mesh.surfaces is not None and len(mesh.surfaces) == len(mesh.positions)
         assert mesh.indices.max() < len(mesh.positions)
         assert np.allclose(np.linalg.norm(mesh.normals, axis=1), 1.0, atol=1e-5)
-        assert np.all(mesh.colors == np.float32(GREY))
+        assert np.allclose(mesh.colors, np.float32(GROUND))  # no cover in this pack: the ground's tone
         # the 17 x 17 inner samples are the terrain under them
         inner = mesh.positions.reshape(19, 19, 3)[1:-1, 1:-1]
         # mesh positions are node-relative; the height query takes world coordinates
@@ -56,6 +57,24 @@ def test_a_node_mesh_sits_on_the_heights_and_has_an_apron(tmp_path):
         ys = mesh.positions.reshape(19, 19, 3)[..., 1]
         assert ys[0].mean() < ys[1].mean()
         assert ys[-1].mean() < ys[-2].mean()
+    finally:
+        t.close()
+
+
+def test_the_coast_is_cut_exactly_at_the_sea(tmp_path):
+    t = terrain(tmp_path)
+    try:
+        mesh = t.mesh(0, 7, 20)  # the plateau starts at x = 720 m, this node spans 630 to 720
+        ys = mesh.positions[mesh.indices, 1]  # the vertices the mesh draws
+        assert ys.min() >= SEA - 1e-4  # nothing under the water
+        assert ys.max() > SEA  # and the land above it
+        assert np.count_nonzero(np.isclose(ys, SEA, atol=1e-4)) >= 2  # the waterline, a line not a step
+        assert len(mesh.indices) < 3 * (16 + 2) ** 2 * 2  # the sea's triangles are gone
+        # an inland node keeps every triangle
+        land = t.mesh(0, 30, 30)
+        assert len(land.indices) == 3 * (16 + 2) ** 2 * 2 and land.positions[land.indices, 1].min() > SEA
+        # a node with nothing but sea is an empty cell, not a mesh of zero triangles
+        assert t.mesh(0, 0, 0) is None
     finally:
         t.close()
 

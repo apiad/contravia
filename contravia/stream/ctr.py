@@ -15,7 +15,8 @@ A chunk, after zstd:
     u32 class length, u8 kind (0 residual against the parent, 1 absolute), u8 has class, u16 pad
     then the land mask (RLE: the value bit, then LEB128 run lengths), the escape bitmap (one bit per
     stored cell), int8 residuals (one per stored cell), int16 escapes (one per set bit), and one uint8
-    class per stored cell at level 0.
+    class per stored cell, at every level the file carries: the cover class of the ground, so a far node
+    colours itself without reading the finest level.
 
 The land mask of a level is the cells of that level whose height is above zero; the sea is not stored.
 A residual is h(level) - parent((r >> 1, c >> 1)), the parent cell repeated 2 x 2, so the decoder
@@ -164,13 +165,15 @@ class Writer:
     """Write a pyramid to a .ctr file: mips[0] the finest, mips[-1] the absolute top."""
 
     def __init__(self, origin: tuple[float, float], step: float, mips: list[np.ndarray],
-                 classes: np.ndarray | None = None):
+                 classes: list[np.ndarray] | None = None):
         if not mips:
             raise ValueError("a .ctr needs at least one level")
+        if classes is not None and len(classes) != len(mips):
+            raise ValueError(f"{len(classes)} class levels for {len(mips)} height levels")
         self.origin = (float(origin[0]), float(origin[1]))
         self.step = float(step)
         self.mips = [np.asarray(m, np.int16) for m in mips]
-        self.classes = classes
+        self.classes = [np.asarray(c, np.uint8) for c in classes] if classes is not None else None
         self.rows, self.cols = self.mips[0].shape
         self.nlevels = len(self.mips)
 
@@ -204,8 +207,8 @@ class Writer:
             pj = np.minimum((np.arange(c0, c0 + nc) >> 1) - pc0, par.shape[1] - 1)
             parent = par[np.ix_(pi, pj)]
         cls = None
-        if level == 0 and self.classes is not None:
-            cls = np.asarray(self.classes[r0:r0 + nr, c0:c0 + nc])[mask]
+        if self.classes is not None:
+            cls = np.asarray(self.classes[level][r0:r0 + nr, c0:c0 + nc])[mask]
         return h, mask, parent, cls, top
 
     def run(self, path: str | Path, jobs: int = 4) -> dict:
@@ -345,10 +348,10 @@ class Store:
         """Put a decoded block in the cache, evicting the least recently used past the byte budget."""
         self._cache[key] = block
         self._cache.move_to_end(key)
-        self._bytes += block["h"].nbytes + block["mask"].nbytes
+        self._bytes += _size(block)
         while self._bytes > self.cache_bytes and len(self._cache) > 1:
             _, old = self._cache.popitem(last=False)
-            self._bytes -= old["h"].nbytes + old["mask"].nbytes
+            self._bytes -= _size(old)
 
     def decode(self, level: int, bx: int, bz: int) -> dict:
         """The heights, mask and class of one block-level, decoded once and cached."""
@@ -369,8 +372,13 @@ class Store:
         buf = zstd.decompress(blob) if e.codec == CODEC_ZSTD else bytes(blob)
         c = parse_chunk(buf)
         h = self._reconstruct(e, c)
-        block = {"h": h, "mask": c["mask"].reshape(c["rows"], c["cols"]),
-                 "cls": c["cls"].reshape(c["rows"], c["cols"]) if c["cls"] is not None else None,
+        rows, cols = c["rows"], c["cols"]
+        cls = None
+        if c["cls"] is not None:  # one class per stored cell, put back where the land is
+            flat = np.zeros(rows * cols, np.uint8)
+            flat[c["mask"]] = c["cls"]
+            cls = flat.reshape(rows, cols)
+        block = {"h": h, "mask": c["mask"].reshape(rows, cols), "cls": cls,
                  "row0": e.row0, "col0": e.col0}
         self._keep(key, block)
         self.decoded += 1
@@ -413,3 +421,31 @@ class Store:
                 out[rr0 - r0:rr1 - r0, cc0 - c0:cc1 - c0] = \
                     b["h"][rr0 - br:rr1 - br, cc0 - bc:cc1 - bc]
         return out
+
+    def classes(self, level: int, r0: int, c0: int, r1: int, c1: int) -> np.ndarray:
+        """Cover classes of a level over a cell window; 0 where the file carries none or the cell is sea."""
+        rows, cols = self.dims(level)
+        r0, c0 = max(0, r0), max(0, c0)
+        r1, c1 = min(rows, r1), min(cols, c1)
+        out = np.zeros((r1 - r0, c1 - c0), np.uint8)
+        if not self.flags & 1 or r1 <= r0 or c1 <= c0:
+            return out
+        cell = self.step * (1 << level)
+        bx0, bx1 = block_of(c0, cell), block_of(c1 - 1, cell)
+        bz0, bz1 = block_of(r0, cell), block_of(r1 - 1, cell)
+        for bz in range(bz0, bz1 + 1):
+            for bx in range(bx0, bx1 + 1):
+                b = self.decode(level, bx, bz)
+                if b["cls"] is None:
+                    continue
+                br, bc = b["row0"], b["col0"]
+                rr0, rr1 = max(r0, br), min(r1, br + b["cls"].shape[0])
+                cc0, cc1 = max(c0, bc), min(c1, bc + b["cls"].shape[1])
+                out[rr0 - r0:rr1 - r0, cc0 - c0:cc1 - c0] = \
+                    b["cls"][rr0 - br:rr1 - br, cc0 - bc:cc1 - bc]
+        return out
+
+
+def _size(block: dict) -> int:
+    """The bytes a decoded block holds, for the cache's budget."""
+    return block["h"].nbytes + block["mask"].nbytes + (0 if block["cls"] is None else block["cls"].nbytes)
