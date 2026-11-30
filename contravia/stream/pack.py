@@ -154,7 +154,8 @@ def cover_levels(cv: covermod.Cover | None, origin: tuple[float, float], step: f
                 second = counts.argmax(axis=0)
                 n2 = np.take_along_axis(counts, second[None], axis=0)[0]
                 share = np.clip(np.rint(n2 / float(k * k) * 15.0), 0, 15).astype(np.uint8)
-                here = np.where(top > 0, table[first], 0).astype(np.uint8)
+                # land with no cover (a causeway raised over the sea, a cay) is bare ground, not the sea's tone
+                here = np.where(top > 0, table[first], np.where(land[r0:r1], 60, 0)).astype(np.uint8)
                 mix = np.where((top > 0) & (n2 > 0) & (share > 0),
                                (((second + 1) << 4) | share).astype(np.uint8), 0)
                 codes[r0:r1] = np.where(land[r0:r1], here, 0)
@@ -162,6 +163,36 @@ def cover_levels(cv: covermod.Cover | None, origin: tuple[float, float], step: f
         classes.append(codes)
         minors.append(minor)
     return classes, minors
+
+
+def raise_causeways(grid: np.ndarray, origin: tuple[float, float], step: float, causeways) -> int:
+    """Raise the lattice under the causeways' banks to their crown, in decimetres; returns the cells raised.
+
+    A causeway is land the relief does not have: the sea under it reads 0, so without this the road stands
+    on water. Each segment's box, grown by the bank's reach, is measured and the lattice takes the higher
+    value, the same `Causeways.top` the game's ground uses."""
+    if causeways is None or not len(causeways.a):
+        return 0
+    rows, cols = grid.shape
+    reach = causeways.reach()
+    raised = 0
+    for k in range(len(causeways.a)):
+        x0 = min(causeways.a[k, 0], causeways.b[k, 0]) - reach
+        x1 = max(causeways.a[k, 0], causeways.b[k, 0]) + reach
+        z0 = min(causeways.a[k, 1], causeways.b[k, 1]) - reach
+        z1 = max(causeways.a[k, 1], causeways.b[k, 1]) + reach
+        c0, c1 = max(0, math.floor((x0 - origin[0]) / step)), min(cols, math.ceil((x1 - origin[0]) / step) + 1)
+        r0, r1 = max(0, math.floor((z0 - origin[1]) / step)), min(rows, math.ceil((z1 - origin[1]) / step) + 1)
+        if r1 <= r0 or c1 <= c0:
+            continue
+        x, z = np.meshgrid(origin[0] + np.arange(c0, c1) * step, origin[1] + np.arange(r0, r1) * step)
+        top = causeways.top(x, z)
+        dm = np.where(np.isfinite(top), np.rint(top * 10.0), 0).astype(np.int16)
+        sub = grid[r0:r1, c0:c1]
+        was = sub > 0
+        np.maximum(sub, dm, out=sub)
+        raised += int(((sub > 0) & ~was).sum())
+    return raised
 
 
 def pyramid(grid: np.ndarray, levels: int) -> list[np.ndarray]:
@@ -180,6 +211,9 @@ def pack(folder: str | Path, out: str | Path, step: float = STEP, levels: int = 
     provs = provinces(folder)
     origin, rows, cols = extent(provs, step)
     grid = mosaic(provs, origin, rows, cols, step)
+    from contravia.causeway import Causeways
+
+    raised = raise_causeways(grid, origin, step, Causeways.of(folder))
     mips = pyramid(grid, levels)
     cover_path = Path(folder) / covermod.NAME
     classes = minors = None
@@ -189,6 +223,7 @@ def pack(folder: str | Path, out: str | Path, step: float = STEP, levels: int = 
     info = Writer(origin, step, mips, classes, minors).run(out, jobs=jobs)
     info["files"] = [p.path.name for p in provs]
     info["land_cells"] = int((grid > 0).sum())
+    info["causeway_cells"] = raised
     info["cover_cells"] = 0 if classes is None else int((classes[0] > 0).sum())
     info["cover_mixed"] = 0 if minors is None else int((minors[0] > 0).sum())
     if verbose:

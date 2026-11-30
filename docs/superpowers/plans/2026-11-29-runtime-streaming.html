@@ -315,7 +315,7 @@ pre.code .lang{position:absolute;top:4px;right:8px;font-size:10px;color:var(--fa
 <h1>The port, one system at a time: ten slices, each ending with a drive</h1>
 <div class="kv">
   <b>spec</b><span><code>docs/superpowers/specs/2026-11-29-runtime-streaming-design.html</code></span>
-  <b>branch</b><span><code>feat/streaming-slice-1</code>, worktree <code>.worktrees/streaming</code></span>
+  <b>branch</b><span><code>feat/streaming-slice-2</code>, worktree <code>.worktrees/streaming</code></span>
   <b>issue</b><span>#129</span>
   <b>rule</b><span>a slice is one system, for the whole island, not one province</span>
   <b>budget</b><span>under 100 MB of packed data to download, all layers together</span>
@@ -394,8 +394,8 @@ contravia stream bench --scene map --scene ground --scene route
 </div>
 </details>
 
-<details class="task" id="slice-1" data-state="doing">
-<summary><span class="num">1</span><span class="ttl">Terrain: the ground, the sea and the coast<span class="files">contravia/stream/terrain.py, mesh.py, materials.py, entry.py, contravia/flight.py</span></span><span class="state">doing</span></summary>
+<details class="task" id="slice-1" data-state="done">
+<summary><span class="num">1</span><span class="ttl">Terrain: the ground, the sea and the coast<span class="files">contravia/stream/world.py, materials.py, entry.py, contravia/flight.py</span></span><span class="state">done</span></summary>
 <div class="body">
 <h4>adds</h4>
 <p>The real ground. Heights with normals from the slope, the sea plane at its level, the coast clipped along the land mask so the shore is a line and not a staircase, skirts along the node edges, the far ground coloured by a first pass of cover, and the light the game already uses. The whole island at 90 m in this slice: the 30 m La Habana variant needs a pack the plain pyramid does not hold, and it is weighed again with the sparse bound before a release.</p>
@@ -421,11 +421,15 @@ contravia stream bench --scene map --scene ground
 <p>The maritime horizon from 300 km has no hole and no crack along a node edge. Pico Turquino is 1974 m at its summit in the decoded grid. The frame in <code>stream-map</code> is no worse than the current map's. After a cold start at 300 km the first node drawn is the root and every square of the view is covered from that build on. <code>M</code> and <code>G</code> take a flight of 1.5 to 3 s, and <code>G</code> lands the car only when the ground under it is drawn.</p></div>
 <h4>drive</h4>
 <p>Open the map, fly from the whole island down to the Malecón, place the car on the coast road, drive along the water. The sea is at the right height, the shore is a line, the ground under the car matches what you see.</p>
+<h4>shipped</h4>
+<p>Merged as #131, with manifoldx #386 for the cold-start root and the lock pinned to it. <code>island.ctr</code> is 15.75 MB from the game's prepared provinces and 13.33 MB from the vps' one-lattice build, both with a class per level. The 26 stream tests pass on the native engine and manifoldx's 34 cover the bare spot and the teleport. The vps shots show the island at 300 km, Havana's bay at 8 km and the car at 2 m.</p>
+<h4>left open, carried into slice 2's GPU run</h4>
+<p>The sky is manifoldx's preset: the game's own sky and sun are pyephem components that the native core does not run yet. Pico Turquino reads 1791 m at 90 m, not the 1974 m the verify asks for. The three scenes are re-measured at the clipper's fast-path commit together with slice 2's, and the drive waits for the end of slice 2, when the player tests both layers at once. The pack on the vps was the one-lattice terrain build, not the game's <code>prepare</code>, which dies there for memory; the artefact from the game's provinces is the 15.75 MB one from zion.</p>
 </div>
 </details>
 
-<details class="task" id="slice-2" data-state="pending">
-<summary><span class="num">2</span><span class="ttl">Ground cover, grass and trees, the shore and the rivers<span class="files">contravia/stream/cover.py, stream/rules/*, stream/shore.py</span></span><span class="state">pending</span></summary>
+<details class="task" id="slice-2" data-state="doing">
+<summary><span class="num">2</span><span class="ttl">Ground cover, grass and trees, the shore and the rivers<span class="files">contravia/stream/cover.py, forest.py, shore.py</span></span><span class="state">doing</span></summary>
 <div class="body">
 <h4>adds</h4>
 <p>What the ground is made of: grass, sand, rock, mud and the dry tones of the atlas, with the material detail the game already has. Trees in woods, parks and meadows, generated per node from the cover and a seed, never stored. The shore band on its fine grid near the water, with beach, cliff, mangrove and rock. Inland water and the causeways as surfaces on the same ground.</p>

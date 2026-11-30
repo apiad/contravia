@@ -68,9 +68,21 @@ def band(terrain, x0: float, z0: float, side: float, step: float = STEP) -> dict
     t = np.arange(-m, n + m + 1) * step
     x, z = np.meshgrid(x0 + t, z0 + t)
     h = terrain.height(x, z)
-    sea = h < SEA
+    causeways = getattr(terrain, "causeways", None)
+    bank = causeways.top(x, z) if causeways is not None else np.full(x.shape, -np.inf)
+    sea = np.maximum(h, bank) < SEA
     if not sea.any():
         return None
+    water = getattr(terrain, "water", None)
+    s = inland = None
+    if water is not None:
+        wet, level = water.raster(x, z)
+        wet = np.asarray(wet, bool) & ~sea & ~np.isfinite(bank)
+        if wet.any():
+            passes = int(rules.REACH / step) + 2
+            s = rules.spread(np.where(wet, np.maximum(level - rules.WATER_Y, 0.0), 0.0), wet | sea, passes)
+            inland = rules.spread(wet.astype(float), wet | sea, passes) > 0.5
+            sea = sea | wet
     d = rules.signed(sea, step)
     gz, gx = np.gradient(d, step)
     g = np.hypot(gx, gz)
@@ -94,15 +106,24 @@ def band(terrain, x0: float, z0: float, side: float, step: float = STEP) -> dict
             mark[near] = shapely.distance(geom, pts) <= rules.NEAR[kind]
     codes = terrain.codes(x, z)
     marks["mangrove"] |= near & np.isin(codes, (90, 95))
-    types = rules.kind(marks["cliff"], marks["beach"], marks["mangrove"], steep)
+    riprap = rules.blur(np.isfinite(bank).astype(float), max(1, round(rules.BLUR / step / 2))) > 0
+    types = rules.kind(marks["cliff"], marks["beach"], marks["mangrove"], steep, riprap, inland)
     w = rules.shares(types)
     top = np.where(marks["cliff"], np.maximum(top, rules.SHALLOW_Y + rules.CLIFF_MIN), top)
     rough = fbm(x.ravel(), z.ravel(), 3.0, seed=11).reshape(x.shape)
+    h = np.maximum(h, bank)
+    if s is not None:
+        h = h - s  # measured from the nearest water, as the profiles are; put back once they are mixed
     ys = rules.profiles(d, h, top, rough)
     y = (ys * w).sum(axis=-1)
     out = d < -rules.shallows(w)
+    deep = rules.SEA_COLOUR
+    if s is not None:
+        y, h = y + s, h + s
+        out = out & (s <= 0)  # water over the sea has no plane under it: the grid draws it
+        deep = rules.SEA_COLOUR + (rules.RIVER_COLOUR - rules.SEA_COLOUR) * rules.smooth(0.0, rules.RIVER_FADE, s)
     base = terrain.colour(x, z)
-    rgb = (rules.colours(d, base, rough) * w[..., None]).sum(axis=-2)
+    rgb = (rules.colours(d, base, rough, deep) * w[..., None]).sum(axis=-2)
     # the node's own window: the margin stays out of the mesh
     c = slice(m, m + n + 1)
     x, z, d, y, out, rgb, types = (a[c, c] for a in (x, z, d, y, out, rgb, types))

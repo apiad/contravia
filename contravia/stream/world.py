@@ -53,7 +53,13 @@ class Terrain:
         self.origin = (math.floor(self.ox / self.cell), math.floor(self.oz / self.cell))
         self.centre = self._centre()
         # what the shore is made of, if this build has it; a data folder without shore.src has no band
-        self.coast = Coast.load(Path(path).parent / "shore.src")
+        folder = Path(path).parent
+        self.coast = Coast.load(folder / "shore.src")
+        from contravia.causeway import Causeways
+        from contravia.water import Water
+
+        self.water = Water.of(folder)
+        self.causeways = Causeways.of(folder)
 
     def close(self) -> None:
         self.store.close()
