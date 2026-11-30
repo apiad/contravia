@@ -2,6 +2,7 @@
 
 import numpy as np
 
+from contravia import cover
 from contravia.stream.ctr import Store
 from contravia.stream.pack import pack, pyramid
 
@@ -38,6 +39,28 @@ def test_two_steps_land_on_one_lattice(tmp_path):
         # the sea stays zero
         assert grid[0, 0] == 0.0
         assert info["bytes"] < 1 << 20
+    finally:
+        store.close()
+
+
+def test_the_pack_stores_the_cover_class_of_each_land_cell(tmp_path):
+    built, out = tmp_path / "cuba", tmp_path / "stream" / "island.ctr"
+    built.mkdir()
+    heights = np.zeros((10, 10), np.float32)
+    heights[2:8, 2:8] = 20.0
+    province(built / "artemisa.npz", (0.0, 0.0), 90.0, heights)
+    codes = np.full((8, 8), 30, np.uint8)  # grass everywhere
+    codes[0, 0] = 80  # a water square: the sea draws it, the ground keeps no tone
+    cover.save(cover.Cover(codes, (0.0, 0.0)), built / cover.NAME)
+    info = pack(built, out, step=90.0, levels=2, jobs=1, verbose=False)
+    store = Store(out)
+    try:
+        grid = store.window(0, 0, 0, store.rows, store.cols)
+        cls = store.classes(0, 0, 0, store.rows, store.cols)
+        assert info["cover_cells"] == int((grid > 0).sum())
+        assert np.all(cls[grid > 0] == 30)
+        assert np.all(cls[grid == 0] == 0)  # the sea and the water square carry no class
+        assert np.all(store.classes(1, 0, 0, *store.dims(1))[1:4, 1:4] == 30)
     finally:
         store.close()
 

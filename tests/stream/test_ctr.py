@@ -37,6 +37,36 @@ def test_every_level_round_trips(tmp_path):
         store.close()
 
 
+def test_the_cover_classes_round_trip_at_every_level(tmp_path):
+    mips = pyramid(levels=3)
+    classes = [np.where(m > 0, 30, 0).astype(np.uint8) for m in mips]
+    classes[0][20:30, 20:30] = 50
+    path = tmp_path / "classed.ctr"
+    Writer((0.0, 0.0), 90.0, mips, classes).run(path, jobs=1)
+    store = Store(path)
+    try:
+        assert store.flags & 1  # the file says it carries classes
+        for level, want in enumerate(classes):
+            rows, cols = store.dims(level)
+            got = store.classes(level, 0, 0, rows, cols)
+            assert np.array_equal(got, want[:rows, :cols]), f"level {level} differs"
+        assert store.classes(0, 20, 20, 30, 30)[0, 0] == 50
+    finally:
+        store.close()
+
+
+def test_a_file_without_classes_reads_zeros(tmp_path):
+    mips = pyramid(levels=2)
+    path = tmp_path / "plain.ctr"
+    Writer((0.0, 0.0), 90.0, mips).run(path, jobs=1)
+    store = Store(path)
+    try:
+        assert not store.flags & 1
+        assert not store.classes(0, 0, 0, *store.dims(0)).any()
+    finally:
+        store.close()
+
+
 def test_sea_is_not_stored_and_residuals_are_smaller(tmp_path):
     mips = pyramid(levels=4)
     info = Writer((0.0, 0.0), 90.0, mips).run(tmp_path / "t.ctr", jobs=1)

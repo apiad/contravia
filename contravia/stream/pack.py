@@ -9,6 +9,10 @@ every third sample when the target is 90 m.
 The sea is zero in the province grids and stays zero here, so the file does not store it; on land the
 pack rounds metres to decimetres, the unit the format holds. It prints the size of every level and the
 total, and returns the same numbers, so a release can refuse a pack over the download ceiling.
+
+`cover.src`, when the built island has it, gives each land cell its WorldCover class (contravia.cover):
+the pack stores one class per level, the majority of the four under it, so the far ground colours itself
+from the level it already reads for its heights. Water is no class of the ground, since the sea draws it.
 """
 
 from __future__ import annotations
@@ -17,6 +21,8 @@ from pathlib import Path
 
 import numpy as np
 
+from contravia import cover as covermod
+from contravia.cover import CLASSES
 from contravia.stream.ctr import Writer
 
 STEP = 90.0  # metres: slice 0 packs the island at the step the provinces already share
@@ -108,6 +114,39 @@ def mosaic(provs: list[Province], origin: tuple[float, float], rows: int, cols: 
     return grid
 
 
+def cover_grid(cv: covermod.Cover | None, origin: tuple[float, float], rows: int, cols: int,
+               step: float, land: np.ndarray) -> np.ndarray:
+    """One WorldCover class per lattice cell, 0 over the sea, where the cover has no data and on water."""
+    out = np.zeros((rows, cols), np.uint8)
+    if cv is None:
+        return out
+    xs = origin[0] + np.arange(cols) * step
+    for r0 in range(0, rows, 256):
+        r1 = min(rows, r0 + 256)
+        zs = origin[1] + np.arange(r0, r1) * step
+        x, z = np.meshgrid(xs, zs)
+        codes = cv.sample(x, z)
+        codes[codes == 80] = 0  # water: the sea plane draws it, the ground keeps no tone
+        out[r0:r1] = np.where(land[r0:r1], codes, 0)
+    return out
+
+
+def class_pyramid(classes: np.ndarray, shapes: list[tuple[int, int]]) -> list[np.ndarray]:
+    """One class grid per height level: the majority of each 2 x 2 block, 0 where none carries data."""
+    out = [np.ascontiguousarray(classes, np.uint8)]
+    for rows, cols in shapes[1:]:
+        a = out[-1]
+        r, c = a.shape[0] // 2, a.shape[1] // 2
+        b = a[:2 * r, :2 * c].reshape(r, 2, c, 2)
+        counts = np.zeros((len(CLASSES), r, c), np.uint8)
+        for k, code in enumerate(CLASSES):
+            counts[k] = (b == code).sum(axis=(1, 3))
+        idx = counts.argmax(axis=0)
+        tone = np.where(counts.sum(axis=0) > 0, np.asarray(CLASSES, np.uint8)[idx], 0)
+        out.append(tone[:rows, :cols])
+    return out
+
+
 def pyramid(grid: np.ndarray, levels: int) -> list[np.ndarray]:
     """The levels of a grid: each the rounded 2 x 2 mean of the one below, as many as fit."""
     out = [np.ascontiguousarray(grid, np.int16)]
@@ -125,15 +164,25 @@ def pack(folder: str | Path, out: str | Path, step: float = STEP, levels: int = 
     origin, rows, cols = extent(provs, step)
     grid = mosaic(provs, origin, rows, cols, step)
     mips = pyramid(grid, levels)
-    info = Writer(origin, step, mips).run(out, jobs=jobs)
+    cover_path = Path(folder) / covermod.NAME
+    classes = None
+    if cover_path.exists():
+        cv = covermod.load(cover_path)
+        classes = class_pyramid(cover_grid(cv, origin, rows, cols, step, grid > 0),
+                                [m.shape for m in mips])
+    info = Writer(origin, step, mips, classes).run(out, jobs=jobs)
     info["files"] = [p.path.name for p in provs]
     info["land_cells"] = int((grid > 0).sum())
+    info["cover_cells"] = 0 if classes is None else int((classes[0] > 0).sum())
     if verbose:
         print(f"packed {len(provs)} provinces from {folder} onto one {step:.0f} m lattice, "
               f"{cols} x {rows} cells, {info['land_cells'] / 1e6:.1f} M of land")
         for level, s in sorted(info["per_level"].items()):
             print(f"  L{level} ({step * 2 ** level:>7.0f} m): {s['chunks']:>3} chunks  "
                   f"raw {s['raw'] / 2**20:>7.2f} MB -> {s['bytes'] / 2**20:>6.2f} MB")
+        if classes is not None:
+            print(f"  cover: {info['cover_cells'] / 1e6:.1f} M land cells with a class, "
+                  f"{len(classes)} levels")
         print(f"{Path(out)}: {info['bytes'] / 2**20:.2f} MB, "
               f"{info['bytes'] / CEILING * 100:.0f}% of the {CEILING >> 20} MB download ceiling")
     return info
