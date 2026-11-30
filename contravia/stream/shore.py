@@ -18,6 +18,7 @@ from pathlib import Path
 
 import numpy as np
 
+from contravia.rules import shore as rules
 from contravia.rules.ground import SEA
 
 STEP = 5.0  # metres between the band's nodes: a beach's slope shows, and a node of 400 m is 81 across
@@ -54,13 +55,10 @@ class Coast:
         return shapely.union_all(tree.geometries.take(hit)) if len(hit) else None
 
 
-def band(terrain, x0: float, z0: float, side: float, step: float = STEP) -> dict | None:
-    """The shore band mesh of a node at (x0, z0) of `side` metres, relative to its corner, or None.
-
-    None when no water comes within the reach: the node's own ground is enough."""
+def surface(terrain, x0: float, z0: float, side: float, step: float = STEP):
+    """The node's shore field and dominant types, or None away from the waterline."""
     import shapely
 
-    from contravia.rules import shore as rules
     from contravia.rules.noise import fbm
 
     n = int(round(side / step))
@@ -71,18 +69,6 @@ def band(terrain, x0: float, z0: float, side: float, step: float = STEP) -> dict
     causeways = getattr(terrain, "causeways", None)
     bank = causeways.top(x, z) if causeways is not None else np.full(x.shape, -np.inf)
     sea = np.maximum(h, bank) < SEA
-    if not sea.any():
-        return None
-    # the profiles' d is capped at REACH, so it cannot say which nodes are past the band: grow the water
-    # mask by the band's width instead, which is exact on this grid
-    near = sea.copy()
-    for _ in range(int(np.ceil(rules.REACH / step))):
-        grown = near.copy()
-        grown[1:] |= near[:-1]
-        grown[:-1] |= near[1:]
-        grown[:, 1:] |= near[:, :-1]
-        grown[:, :-1] |= near[:, 1:]
-        near = grown
     water = getattr(terrain, "water", None)
     s = inland = None
     if water is not None:
@@ -93,6 +79,8 @@ def band(terrain, x0: float, z0: float, side: float, step: float = STEP) -> dict
             s = rules.spread(np.where(wet, np.maximum(level - rules.WATER_Y, 0.0), 0.0), wet | sea, passes)
             inland = rules.spread(wet.astype(float), wet | sea, passes) > 0.5
             sea = sea | wet
+    if not sea.any() or sea.all():
+        return None
     d = rules.signed(sea, step)
     gz, gx = np.gradient(d, step)
     g = np.hypot(gx, gz)
@@ -101,6 +89,9 @@ def band(terrain, x0: float, z0: float, side: float, step: float = STEP) -> dict
     reach = np.maximum(rules.CLIFF_W - d, 0.0)  # from each node to the point CLIFF_W inland of the water
     top = terrain.height(x + ux * reach, z + uz * reach)
     near = np.abs(d) < rules.REACH
+    c = slice(m, m + n + 1)
+    if not near[c, c].any():
+        return None
     steep = near & (top >= rules.SHALLOW_Y + rules.CLIFF_RISE)
     marks = {k: np.zeros(x.shape, bool) for k in ("cliff", "beach", "mangrove")}
     coast = getattr(terrain, "coast", None)
@@ -115,7 +106,13 @@ def band(terrain, x0: float, z0: float, side: float, step: float = STEP) -> dict
                 pts = shapely.points(x[near], z[near])
             mark[near] = shapely.distance(geom, pts) <= rules.NEAR[kind]
     codes = terrain.codes(x, z)
-    marks["mangrove"] |= near & np.isin(codes, (90, 95))
+    mangrove = np.isin(codes, (90, 95))
+    if mangrove.any():
+        from scipy.ndimage import distance_transform_edt
+
+        # Cover describes the land canopy. Its footprint must reach the adjacent shallows,
+        # where the 90 m elevation grid can put the waterline beyond the last cover pixel.
+        marks["mangrove"] |= near & (distance_transform_edt(~mangrove, sampling=step) <= 45.0)
     riprap = rules.blur(np.isfinite(bank).astype(float), max(1, round(rules.BLUR / step / 2))) > 0
     types = rules.kind(marks["cliff"], marks["beach"], marks["mangrove"], steep, riprap, inland)
     w = rules.shares(types)
@@ -131,20 +128,33 @@ def band(terrain, x0: float, z0: float, side: float, step: float = STEP) -> dict
     if s is not None:
         y, h = y + s, h + s
         out = out & (s <= 0)  # water over the sea has no plane under it: the grid draws it
-        deep = rules.SEA_COLOUR + (rules.RIVER_COLOUR - rules.SEA_COLOUR) * rules.smooth(0.0, rules.RIVER_FADE, s)
+        fade = rules.smooth(0.0, rules.RIVER_FADE, s)[..., None]
+        deep = rules.SEA_COLOUR + np.subtract(rules.RIVER_COLOUR, rules.SEA_COLOUR) * fade
     base = terrain.colour(x, z)
     rgb = (rules.colours(d, base, rough, deep) * w[..., None]).sum(axis=-2)
     # the node's own window: the margin stays out of the mesh
-    c = slice(m, m + n + 1)
-    x, z, d, y, out, rgb, types, near = (a[c, c] for a in (x, z, d, y, out, rgb, types, near))
     sz, sx = np.gradient(y, step)
     nrm = np.stack([-sx, np.ones_like(sx), -sz], axis=-1)
     nrm /= np.linalg.norm(nrm, axis=-1, keepdims=True)
+    field = rules.Field(x0, z0, d[c, c], w[c, c], near[c, c].astype(float), y[c, c],
+                        nrm[c, c], rgb[c, c], out[c, c], None if s is None else s[c, c], step, side)
+    return field, types[c, c]
+
+
+def band(terrain, x0: float, z0: float, side: float, step: float = STEP, *, field=None) -> dict | None:
+    """The visible shore triangles relative to the node's corner, or None away from water."""
+    result = surface(terrain, x0, z0, side, step) if field is None else field
+    if result is None:
+        return None
+    f, types = result
+    d, y, nrm, rgb, out = f.d, f.y, f.n, f.rgb, f.out
+    n = len(d) - 1
+    x, z = np.meshgrid(np.arange(n + 1) * step, np.arange(n + 1) * step)
     keep = ~out.ravel()
     k = n + 1
     a0 = (np.arange(n)[:, None] * k + np.arange(n)[None, :]).ravel()
     faces = np.concatenate([np.stack([a0, a0 + k, a0 + 1], 1), np.stack([a0 + 1, a0 + k, a0 + k + 1], 1)])
-    inside = near.ravel()  # the band and a ring, so its edge is not ragged
+    inside = f.keep.ravel() > 0  # the band and a ring, so its edge is not ragged
     faces = faces[keep[faces].all(axis=1) & inside[faces].any(axis=1)]
     if not len(faces):
         return None
@@ -152,7 +162,7 @@ def band(terrain, x0: float, z0: float, side: float, step: float = STEP) -> dict
     used = np.unique(faces)
     remap = np.full(len(x.ravel()), -1, np.int64)
     remap[used] = np.arange(len(used))
-    return {"positions": np.stack([x.ravel()[used] - x0, y.ravel()[used], z.ravel()[used] - z0], axis=1),
+    return {"positions": np.stack([x.ravel()[used], y.ravel()[used], z.ravel()[used]], axis=1),
             "normals": nrm.reshape(-1, 3)[used], "colors": rgb.reshape(-1, 3)[used].astype(np.float32),
             "faces": remap[faces].ravel().astype(np.uint32), "types": types.ravel()[used],
             "d": d.ravel()[used]}

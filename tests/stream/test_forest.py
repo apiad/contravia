@@ -5,7 +5,8 @@ from datetime import date
 import numpy as np
 
 from contravia.stream.ctr import Writer
-from contravia.stream.forest import Forest, bake
+from contravia.forest import Stand
+from contravia.stream.forest import Forest, _prepare
 from contravia.stream.world import Terrain
 
 
@@ -52,37 +53,39 @@ def test_a_node_grows_the_same_trees_twice(tmp_path):
         terrain.close()
 
 
-def test_a_node_of_grass_has_no_trees(tmp_path):
-    terrain = Terrain(island(tmp_path, wood=(20, 22, 20, 22)), cell=200.0)
+def test_meadow_has_fewer_trees_and_more_grass_than_wood(tmp_path):
+    with_wood = Terrain(island(tmp_path), cell=200.0)
+    forest = Forest(None, with_wood, day=date(2026, 11, 30), workers=1)
     try:
-        forest = Forest(None, terrain, day=date(2026, 11, 30), workers=1)
-        try:
-            assert forest.rows(0, 0, 0) is None
-        finally:
-            forest.close()
+        wood = forest.rows(0, 1, 1)
+        meadow = forest.rows(0, 4, 4)
+        assert 0 < len(meadow) < len(wood) / 3
+        assert len(forest._grass((0, 4, 4), None)) > len(forest._grass((0, 1, 1), None))
     finally:
-        terrain.close()
+        forest.close()
+        with_wood.close()
 
 
-def test_a_nodes_woods_bake_into_geometries_of_that_node(tmp_path):
+def test_vegetation_batches_share_meshes_and_select_lods(tmp_path):
     terrain = Terrain(island(tmp_path), cell=200.0)
+    forest = Forest(None, terrain, day=date(2026, 11, 30), workers=1)
     try:
-        forest = Forest(None, terrain, day=date(2026, 11, 30), workers=1)
-        try:
-            from contravia.forest import Stand
-
-            stand = Stand(forest.rows(0, 1, 1), date(2026, 11, 30))
-            geos, lod = bake(stand, 200.0, 200.0, (300.0, 2.0, 300.0))
-            assert geos and len(set(lod.tolist())) == len(set(lod.tolist()))
-            for g in geos:
-                assert len(g["positions"]) == len(g["normals"]) == len(g["colors"])
-                assert g["indices"].max() < len(g["positions"])
-                assert np.allclose(np.linalg.norm(g["normals"], axis=1), 1.0, atol=1e-4)
-                # relative to the node's corner, within its square plus a crown's reach
-                assert g["positions"][:, 0].min() > -30 and g["positions"][:, 0].max() < 230
-                assert g["positions"][:, 2].min() > -30 and g["positions"][:, 2].max() < 230
-                assert np.all(g["colors"] >= 0) and np.all(g["colors"] <= 1)
-        finally:
-            forest.close()
+        stand = Stand(forest.rows(0, 1, 1), date(2026, 11, 30))
+        grass = forest._grass((0, 1, 1), None)
+        eye = stand.pos[0] + (0, 3, 0)
+        near, lod, _, patches = _prepare((stand, grass), eye, None, None, None)
+        far, far_lod, _, no_patches = _prepare((stand, grass), eye + (500, 0, 0), None, None, None)
+        assert lod[0] == 0 and np.all(far_lod == 2)
+        assert patches.any() and not no_patches.any()
+        assert ("grass",) in near and ("grass",) not in far
+        assert any(key[0] == "leaf" for key in near) and not any(key[0] == "leaf" for key in far)
+        repeated, *_ = _prepare((stand, grass), eye, None, None, None)
+        for key, batch in near.items():
+            assert batch.geometry is repeated[key].geometry
+            assert np.isfinite(batch.pos).all()
+            if key[0] == "tree":
+                assert np.array_equal(batch.pos, stand.pos[batch.ids])
+                assert batch.tint.shape == batch.pos.shape
     finally:
+        forest.close()
         terrain.close()

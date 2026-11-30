@@ -31,11 +31,12 @@ rules per zone, on manifoldx, for the desktop. It is a technical demo for studen
   their tones, and the causeways raised from `causeways.src` so a road over the sea is land. `contravia stream play`
   opens that file and builds the terrain while the camera moves: the ground cut exactly at the waterline, the sea
   plane at `rules.ground.WATER_Y`, the `cover` layer (the blended ground, the mottled material and the fine shore
-  band from `shore.src` and `water.src`: beach, cliff, mangrove and shallows; a node's trees are grown and baked in
-  `stream/forest.py` but wait for manifoldx to return every entity a frame spawn makes), `M` to fly up
-  to the map and `G` to fly down to the ground under it (`contravia/flight.py`; a descent waits for the ground it
-  lands on), `--layers` (or the number keys) for the systems and `F1` for the frame and node counters; nothing is
-  baked first.
+  band from `shore.src` and `water.src`: beach, cliff, mangrove and shallows), the `nature` layer (coast rocks and
+  causeway riprap in the node mesh, and woodland, sparse grassland trees, mangroves and nearby grass spawned in
+  batches by `stream/forest.py`). `M` flies up to the map and `G` flies down to the ground under it
+  (`contravia/flight.py`). `F1` shows frame, node and vegetation counts. Press `3` to toggle nature while driving
+  or start with `--layers terrain,cover` to draw the terrain and shoreline surface alone. The pack supplies
+  heights and cover. Geometry is generated while playing.
   `contravia stream bench` times the three scenes of `bench/stream.json` and appends them to `bench/history.jsonl`.
   The port's slices are `docs/superpowers/plans/2026-11-29-runtime-streaming.html`; while it runs, `main` takes fixes
   only and the old `play` path stays whole until slice 10 deletes it.
