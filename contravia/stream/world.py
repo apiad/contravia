@@ -180,13 +180,17 @@ class Terrain:
         c0i = a0 + (k + 1)
         d0 = c0i + 1
         faces = np.concatenate([np.stack([a0, c0i, b0], 1), np.stack([b0, c0i, d0], 1)]).astype(np.uint32)
-        at, faces = clip({"positions": positions, "normals": normals, "colors": colors}, faces, SEA)
-        if not len(faces):
-            return None  # open sea: the water plane draws it, and the streamer keeps an empty cell
+        if ys.min() < SEA:  # the sea only cuts what reaches it: the island's inland nodes are left whole
+            at, faces = clip({"positions": positions, "normals": normals, "colors": colors}, faces, SEA)
+            if not len(faces):
+                return None  # open sea: the water plane draws it, and the streamer keeps an empty cell
+            positions, normals, colors = at["positions"], at["normals"], at["colors"]
+        elif not len(faces):
+            return None
         # MeshData.indices is the flat list of indices, as manifoldx's streamer packs it (a third of a
         # 2-D triangle list would be drawn if it were not).
-        return MeshData(positions=at["positions"], normals=at["normals"], colors=at["colors"],
-                        indices=faces.ravel(), surfaces=np.zeros(len(at["positions"]), np.int32))
+        return MeshData(positions=positions, normals=normals, colors=colors,
+                        indices=faces.ravel(), surfaces=np.zeros(len(positions), np.int32))
 
 
 def _bilinear(a: np.ndarray, v: np.ndarray, u: np.ndarray) -> np.ndarray:
