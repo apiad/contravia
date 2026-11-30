@@ -28,7 +28,7 @@ from contravia.stream.world import Terrain
 
 CAPITOLIO = (23.13528, -82.35972)  # where a run starts unless --at says otherwise
 MAP_H = 1_000_000.0  # metres: `--screen map` opens where the whole island fits
-MAP_TOP = 200.0  # metres: the highest `M` lifts the camera, a map over the car and not the whole island
+MAP_TOP = 200.0  # metres: the height `M` lifts the camera to, a map over the car; the wheel goes past it
 TAU = 1.5  # pixels of screen error a node may show before it splits
 FAR_DRIVE = 15_000.0  # metres, as the old game's clear-weather fog
 FPS_SMOOTH = 0.1
@@ -223,8 +223,6 @@ class StreamApp:
         if wheel:
             factor = math.exp(mapview.WHEEL_LOG * wheel)
             self.map = mapview.zoom_at(self.map, factor, *inp.mouse_pos, self.engine.w, self.engine.h)
-            if self.map.h > MAP_TOP:  # the map stops at the height M reaches
-                self.map = mapview.MapCam(self.map.x, self.map.z, MAP_TOP, self.map.yaw)
         if inp.is_mouse_pressed(0):
             dx, dy = inp.mouse_delta
             if dx or dy:
