@@ -5,7 +5,7 @@ from datetime import date
 import numpy as np
 
 from contravia.stream.ctr import Writer
-from contravia.stream.forest import Forest
+from contravia.stream.forest import Forest, bake
 from contravia.stream.world import Terrain
 
 
@@ -58,6 +58,30 @@ def test_a_node_of_grass_has_no_trees(tmp_path):
         forest = Forest(None, terrain, day=date(2026, 11, 30), workers=1)
         try:
             assert forest.rows(0, 0, 0) is None
+        finally:
+            forest.close()
+    finally:
+        terrain.close()
+
+
+def test_a_nodes_woods_bake_into_geometries_of_that_node(tmp_path):
+    terrain = Terrain(island(tmp_path), cell=200.0)
+    try:
+        forest = Forest(None, terrain, day=date(2026, 11, 30), workers=1)
+        try:
+            from contravia.forest import Stand
+
+            stand = Stand(forest.rows(0, 1, 1), date(2026, 11, 30))
+            geos, lod = bake(stand, 200.0, 200.0, (300.0, 2.0, 300.0))
+            assert geos and len(set(lod.tolist())) == len(set(lod.tolist()))
+            for g in geos:
+                assert len(g["positions"]) == len(g["normals"]) == len(g["colors"])
+                assert g["indices"].max() < len(g["positions"])
+                assert np.allclose(np.linalg.norm(g["normals"], axis=1), 1.0, atol=1e-4)
+                # relative to the node's corner, within its square plus a crown's reach
+                assert g["positions"][:, 0].min() > -30 and g["positions"][:, 0].max() < 230
+                assert g["positions"][:, 2].min() > -30 and g["positions"][:, 2].max() < 230
+                assert np.all(g["colors"] >= 0) and np.all(g["colors"] <= 1)
         finally:
             forest.close()
     finally:

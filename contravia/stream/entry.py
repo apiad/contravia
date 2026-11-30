@@ -53,10 +53,8 @@ class StreamApp:
         self.material = StandardMaterial("#ffffff", roughness=0.95, vertex_colors=True, faded=True, detail=True)
         self.streamer = None
         self.sea = None
-        self.forest = None
         self._show_streamer()
         self._show_sea()
-        self._show_cover()
         # the car: the game's own model and handling, on the terrain as its ground
         self.model = build_car(CarParams())
         x, z = self._position(at)
@@ -121,15 +119,6 @@ class StreamApp:
         """A node's mesh: the cover's tones and materials only while that layer is on."""
         return self.terrain.mesh(level, a, b, cover=self.layers.enabled(COVER))
 
-    def _show_cover(self) -> None:
-        """Make the cover's trees when both the terrain and the cover layers are on, or close them."""
-        from contravia.stream.forest import Forest
-
-        if self.forest is not None:
-            self.forest.close()
-            self.forest = None
-        if self.layers.enabled(TERRAIN) and self.layers.enabled(COVER):
-            self.forest = Forest(self.engine, self.terrain)
 
     def _show_sea(self) -> None:
         """Spawn the sea plane while the terrain layer is on, or destroy it with the layer."""
@@ -155,7 +144,6 @@ class StreamApp:
                 self.layers.on[name] = bool(int(value))
         self._show_streamer()
         self._show_sea()
-        self._show_cover()
         self._publish()
 
     def _toggle_layer(self, number: int) -> None:
@@ -165,13 +153,11 @@ class StreamApp:
         self.layers.toggle(name)
         self._show_streamer()
         self._show_sea()
-        self._show_cover()
         self._publish()
 
     def waiting(self) -> bool:
         """Whether the camera's nodes or trees are still building."""
-        return ((self.streamer is not None and not self.streamer.settled)
-                or (self.forest is not None and self.forest.waiting() > 0))
+        return self.streamer is not None and not self.streamer.settled
 
     # ------------------------------------------------------------ the frame
 
@@ -199,8 +185,6 @@ class StreamApp:
             self._drive_frame(dt)
         if self.camera_override is not None:
             self._place_camera(*self.camera_override)
-        if self.forest is not None and self.streamer is not None:
-            self.forest.update(self.streamer.drawn(), self.eye)
         if self._frame % 10 == 0:
             self._publish()
             self._update_overlay()
@@ -435,7 +419,6 @@ class StreamApp:
             "y": round(self.car.y, 2), "speed": round(self.car.speed, 2), "fps": round(self.fps, 1),
             "nodes": len(drawn), "by_level": {str(k): v for k, v in sorted(by_level.items())},
             "layers": self.layers.state(), "waiting": self.waiting(),
-            "trees": None if self.forest is None else self.forest.counts(),
             "flight": None if self.flight is None else {
                 "dest": None if self.flight.dest is None else [round(v, 2) for v in self.flight.dest],
                 "done": round(self.flight.s, 3)},
@@ -451,9 +434,6 @@ class StreamApp:
         if self.sea is not None:
             self.sea.destroy()
             self.sea = None
-        if self.forest is not None:
-            self.forest.close()
-            self.forest = None
         if self.streamer is not None:
             self.streamer.close()
             self.streamer = None

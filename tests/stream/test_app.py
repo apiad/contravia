@@ -132,20 +132,3 @@ def test_the_stream_command_selects_the_native_engine(monkeypatch):
     monkeypatch.setenv("CONTRAVIA_CORE", "python")
     assert cli.select_core() == "python"
     assert os.environ["MANIFOLDX_CORE"] == "python"
-
-
-def test_the_trees_grow_on_the_drawn_nodes(tmp_path, monkeypatch):
-    mx = native(monkeypatch)
-    from contravia.stream.entry import StreamApp
-
-    engine = mx.Engine("stream", width=160, height=90)
-    app = StreamApp(engine, packed(tmp_path, wood=True), at=(1300.0, 1400.0))
-    try:
-        for _ in range(90):
-            engine.render_frame(supersample=1)
-        counts = app.forest.counts()
-        assert counts["trees"] > 0
-        assert counts["waiting"] < 30  # bakes and spawns still in flight, but no backlog
-        assert app.forest.stands
-    finally:
-        app.close()

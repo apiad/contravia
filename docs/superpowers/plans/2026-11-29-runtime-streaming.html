@@ -451,7 +451,9 @@ contravia stream bench --scene ground --scene route
 </script>
 <p>The same node returns the same trees twice, on two machines. A beach, a cliff and a mangrove are each recognisable at 20 m. The ground frame in <code>stream-ground</code> stays inside the slice 1 budget plus the cost of the trees.</p></div>
 <h4>drive</h4>
-<p>Fly to a beach on the north coast and land; then to the Viñales valley. Grass, sand, rock, trees and the water's edge look like the game you know, and the trees are in the same places when you come back.</p>
+<p>Fly to a beach on the north coast and land; then to the Viñales valley. Grass, sand, rock and the water's edge look like the game you know; the trees wait on the next paragraph and come back in the same places when they land.</p>
+<h4>deferred: the runtime tree</h4>
+<p>The tree payload is written and tested: a node's woods grow from its level-0 cover with the game's own <code>in_green</code> and <code>grow</code>, seeded by the cell, and <code>stream/forest.py</code> bakes them into one mesh per species and part. It is not drawn yet because manifoldx's native frame spawn answers with the first entity slot only (this build), so the other entities of a spawn cannot be addressed to be moved or destroyed; the engine's newer core returns every handle, and this layer returns with it. What ships here is the cover's ground, its material, the shore band and the rivers.</p>
 </div>
 </details>
 
