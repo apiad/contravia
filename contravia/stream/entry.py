@@ -22,7 +22,7 @@ from contravia.car import CarState, Driven
 from contravia.geo import to_local
 from contravia.input import Driver
 from contravia.rules import handling
-from contravia.stream.layers import REGISTERED, TERRAIN, Layers
+from contravia.stream.layers import COVER, REGISTERED, TERRAIN, Layers
 from contravia.stream.materials import sea_material, sea_mesh
 from contravia.stream.world import Terrain
 
@@ -53,8 +53,10 @@ class StreamApp:
         self.material = StandardMaterial("#ffffff", roughness=0.95, vertex_colors=True, faded=True, detail=True)
         self.streamer = None
         self.sea = None
+        self.forest = None
         self._show_streamer()
         self._show_sea()
+        self._show_cover()
         # the car: the game's own model and handling, on the terrain as its ground
         self.model = build_car(CarParams())
         x, z = self._position(at)
@@ -111,9 +113,23 @@ class StreamApp:
             return
         self.streamer = QuadStreamer(
             self.engine, self.terrain.cell, self.terrain.origin, self.terrain.levels,
-            self.terrain.exists, self.terrain.mesh, error=self.terrain.error, tau=TAU,
+            self.terrain.exists, self._node, error=self.terrain.error, tau=TAU,
             workers="thread", builders=2, material=self.material, crossfade=0.25, focus_radius=600.0,
         )
+
+    def _node(self, level: int, a: int, b: int):
+        """A node's mesh: the cover's tones and materials only while that layer is on."""
+        return self.terrain.mesh(level, a, b, cover=self.layers.enabled(COVER))
+
+    def _show_cover(self) -> None:
+        """Make the cover's trees when both the terrain and the cover layers are on, or close them."""
+        from contravia.stream.forest import Forest
+
+        if self.forest is not None:
+            self.forest.close()
+            self.forest = None
+        if self.layers.enabled(TERRAIN) and self.layers.enabled(COVER):
+            self.forest = Forest(self.engine, self.terrain)
 
     def _show_sea(self) -> None:
         """Spawn the sea plane while the terrain layer is on, or destroy it with the layer."""
@@ -139,6 +155,7 @@ class StreamApp:
                 self.layers.on[name] = bool(int(value))
         self._show_streamer()
         self._show_sea()
+        self._show_cover()
         self._publish()
 
     def _toggle_layer(self, number: int) -> None:
@@ -148,11 +165,13 @@ class StreamApp:
         self.layers.toggle(name)
         self._show_streamer()
         self._show_sea()
+        self._show_cover()
         self._publish()
 
     def waiting(self) -> bool:
-        """Whether the camera's nodes are still building or uploading."""
-        return self.streamer is not None and not self.streamer.settled
+        """Whether the camera's nodes or trees are still building."""
+        return ((self.streamer is not None and not self.streamer.settled)
+                or (self.forest is not None and self.forest.waiting() > 0))
 
     # ------------------------------------------------------------ the frame
 
@@ -180,6 +199,8 @@ class StreamApp:
             self._drive_frame(dt)
         if self.camera_override is not None:
             self._place_camera(*self.camera_override)
+        if self.forest is not None and self.streamer is not None:
+            self.forest.update(self.streamer.drawn(), self.eye)
         if self._frame % 10 == 0:
             self._publish()
             self._update_overlay()
@@ -414,6 +435,7 @@ class StreamApp:
             "y": round(self.car.y, 2), "speed": round(self.car.speed, 2), "fps": round(self.fps, 1),
             "nodes": len(drawn), "by_level": {str(k): v for k, v in sorted(by_level.items())},
             "layers": self.layers.state(), "waiting": self.waiting(),
+            "trees": None if self.forest is None else self.forest.counts(),
             "flight": None if self.flight is None else {
                 "dest": None if self.flight.dest is None else [round(v, 2) for v in self.flight.dest],
                 "done": round(self.flight.s, 3)},
@@ -429,6 +451,9 @@ class StreamApp:
         if self.sea is not None:
             self.sea.destroy()
             self.sea = None
+        if self.forest is not None:
+            self.forest.close()
+            self.forest = None
         if self.streamer is not None:
             self.streamer.close()
             self.streamer = None

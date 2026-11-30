@@ -21,14 +21,16 @@ the classes come from the same level of the pyramid as the heights.
 from __future__ import annotations
 
 import math
+from pathlib import Path
 
 import numpy as np
 from manifoldx.streaming import MeshData
 
 from contravia.rules.cover import shade
-from contravia.rules.ground import SEA
+from contravia.rules.ground import GROUND, SEA
 from contravia.stream.cover import blend_table, close_tone, surfaces as surface_ids
 from contravia.stream.ctr import Store
+from contravia.stream.shore import Coast, band
 
 N = 16  # quads across a node: 17 samples each way, plus the apron
 APRON = 32.0  # metres: how far a node's apron reaches outside its border
@@ -50,6 +52,8 @@ class Terrain:
         # The tree's origin is in level-0 cells of `cell` metres; the root covers the whole island.
         self.origin = (math.floor(self.ox / self.cell), math.floor(self.oz / self.cell))
         self.centre = self._centre()
+        # what the shore is made of, if this build has it; a data folder without shore.src has no band
+        self.coast = Coast.load(Path(path).parent / "shore.src")
 
     def close(self) -> None:
         self.store.close()
@@ -114,6 +118,32 @@ class Terrain:
         return (x0 <= self.x1 + self.step and x0 + side >= self.ox - self.step
                 and z0 <= self.z1 + self.step and z0 + side >= self.oz - self.step)
 
+    def _classes(self, x, z):
+        """The class and minority byte of the level-0 cell nearest each point."""
+        x = np.asarray(x, float)
+        z = np.asarray(z, float)
+        u = (x - self.ox) / self.step
+        v = (z - self.oz) / self.step
+        rows, cols = self.store.dims(0)
+        r0 = max(0, math.floor(v.min()) - 1)
+        c0 = max(0, math.floor(u.min()) - 1)
+        r1 = min(rows, math.ceil(v.max()) + 2)
+        c1 = min(cols, math.ceil(u.max()) + 2)
+        cls = self.store.classes(0, r0, c0, r1, c1)
+        minor = self.store.minority(0, r0, c0, r1, c1)
+        i = np.clip(np.rint(v).astype(np.int64) - r0, 0, cls.shape[0] - 1)
+        j = np.clip(np.rint(u).astype(np.int64) - c0, 0, cls.shape[1] - 1)
+        return cls[i, j], minor[i, j]
+
+    def codes(self, x, z) -> np.ndarray:
+        """The class the ground carries at points (x, z), for the shore's mangroves and its base colour."""
+        return self._classes(x, z)[0]
+
+    def colour(self, x, z) -> np.ndarray:
+        """The streaming ground's blended tone at points (x, z)."""
+        codes, minors = self._classes(x, z)
+        return self.blend[codes, minors]
+
     def error(self, level: int) -> float:
         """The node's geometric error in metres, for the cut's screen-space test.
 
@@ -131,9 +161,11 @@ class Terrain:
         sample = max(side / N, self.step)
         return min(self.store.nlevels - 1, max(0, math.floor(math.log2(sample / self.step) + 1e-9)))
 
-    def mesh(self, level: int, a: int, b: int) -> MeshData | None:
+    def mesh(self, level: int, a: int, b: int, cover: bool = True) -> MeshData | None:
         """The node's mesh relative to its corner: a bilinear grid, its normals, and a dropped apron.
 
+        With cover off the ground is the game's flat grey, same heights, the way the layer switch promises;
+        with it on each vertex carries its two classes' blended tone and the surface its material needs.
         None when every triangle of it is under the sea: the streamer keeps the square as an empty cell."""
         x0, z0, side = self.node_box(level, a, b)
         level_of_mip = self.mip(side)
@@ -180,14 +212,19 @@ class Terrain:
                             -np.pad(dy_dz, 1, mode="edge")], axis=-1)
         normals /= np.linalg.norm(normals, axis=-1, keepdims=True)
         normals = normals.reshape(-1, 3).astype(np.float32)
-        colors = self.blend[codes, minors].reshape(-1, 3).astype(np.float32)
-        if level <= 1:  # near the camera the ground takes the game's own grass tone, not just its class's
-            slope = np.pad(np.hypot(dy_dx, dy_dz), 1, mode="edge").reshape(-1)
-            xx, zz = np.meshgrid(gx, gz)
-            colors = close_tone(colors, codes.reshape(-1), minors.reshape(-1), xx.reshape(-1),
-                                zz.reshape(-1), slope)
-        colors = shade(colors, normals, level)
-        surf = surface_ids(codes).reshape(-1)
+        if cover:
+            colors = self.blend[codes, minors].reshape(-1, 3).astype(np.float32)
+            if level <= 1:  # near the camera the ground takes the game's own grass tone, not just its class's
+                slope = np.pad(np.hypot(dy_dx, dy_dz), 1, mode="edge").reshape(-1)
+                xx, zz = np.meshgrid(gx, gz)
+                colors = close_tone(colors, codes.reshape(-1), minors.reshape(-1), xx.reshape(-1),
+                                    zz.reshape(-1), slope)
+            colors = shade(colors, normals, level)
+            surf = surface_ids(codes).reshape(-1)
+        else:
+            colors = np.tile(np.asarray(GROUND, np.float32), (len(positions), 1))
+            colors = shade(colors, normals, level)
+            surf = np.zeros(len(positions), np.int32)
         k = N + 2
         a0 = (np.arange(k)[:, None] * (k + 1) + np.arange(k)[None, :]).ravel()
         b0 = a0 + 1
@@ -197,16 +234,24 @@ class Terrain:
         if ys.min() < SEA:  # the sea only cuts what reaches it: the island's inland nodes are left whole
             at, faces = clip({"positions": positions, "normals": normals, "colors": colors,
                               "surfaces": surf.astype(np.float32)[:, None]}, faces, SEA)
-            if not len(faces):
-                return None  # open sea: the water plane draws it, and the streamer keeps an empty cell
             positions, normals, colors = at["positions"], at["normals"], at["colors"]
             surf = np.where(at["surfaces"][:, 0] >= 5.5, 11, 0).astype(np.int32)
-        elif not len(faces):
-            return None
+        if cover and level <= 1 and self.coast is not None:
+            # the fine band over the waterline, laid over the node's ground: sand, rock, cliff, mangrove
+            fine = band(self, x0, z0, side)
+            if fine is not None:
+                base = len(positions)
+                positions = np.concatenate([positions, np.asarray(fine["positions"], np.float32)])
+                normals = np.concatenate([normals, np.asarray(fine["normals"], np.float32)])
+                colors = np.concatenate([colors, np.asarray(fine["colors"], np.float32)])
+                surf = np.concatenate([surf, np.zeros(len(fine["positions"]), np.int32)])
+                faces = np.concatenate([faces.ravel(), fine["faces"] + base])
+        if not len(faces):
+            return None  # open sea: the water plane draws it, and the streamer keeps an empty cell
         # MeshData.indices is the flat list of indices, as manifoldx's streamer packs it (a third of a
         # 2-D triangle list would be drawn if it were not).
         return MeshData(positions=positions, normals=normals, colors=colors,
-                        indices=faces.ravel(), surfaces=surf.astype(np.int32))
+                        indices=np.asarray(faces, np.uint32).ravel(), surfaces=surf.astype(np.int32))
 
 
 def _bilinear(a: np.ndarray, v: np.ndarray, u: np.ndarray) -> np.ndarray:
