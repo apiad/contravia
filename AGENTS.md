@@ -32,6 +32,9 @@ rules per zone, on manifoldx, for the desktop. It is a technical demo for studen
   `contravia stream bench` times the three scenes of `bench/stream.json` and appends them to `bench/history.jsonl`.
   The port's slices are `docs/superpowers/plans/2026-11-29-runtime-streaming.html`; while it runs, `main` takes fixes
   only and the old `play` path stays whole until slice 10 deletes it.
+- The game runs on manifoldx's Python reference engine: `contravia/__init__.py` and the tests set
+  `MANIFOLDX_CORE=python`, because manifoldx main now ships its Rust core as the default when the native
+  extension is installed and the game has not ported to it. Remove the selection when the port happens.
 - `contravia source <pbf> --dem DIR` packs one `data/cuba-src/<slug>.src` per province, which the game ships; the first
   run (`contravia/firstrun.py`, `contravia build`) builds the island from them into the player's home, each province in
   its own process and several at once: about 19 minutes and 6 GB with three at once on the GPU machine. Pack the sources again whenever
