@@ -132,3 +132,40 @@ def test_the_stream_command_selects_the_native_engine(monkeypatch):
     monkeypatch.setenv("CONTRAVIA_CORE", "python")
     assert cli.select_core() == "python"
     assert os.environ["MANIFOLDX_CORE"] == "python"
+
+
+def test_native_nature_loads_and_unloads_after_teleport_and_layer_switch(tmp_path, monkeypatch):
+    from contravia.stream.entry import StreamApp
+
+    mx = native(monkeypatch)
+    engine = mx.Engine("nature", width=160, height=90)
+    app = StreamApp(engine, packed(tmp_path, wood=True), at=(1300.0, 1400.0))
+    try:
+        for _ in range(360):
+            engine.render_frame(dt=1 / 60)
+            counts = app.forest.counts()
+            if counts["grass"] and counts["trees"] and not counts["waiting"]:
+                break
+        assert counts["grass"] > 0 and counts["trees"] > 0 and counts["waiting"] == 0
+        handles = [batch for plot in app.forest.plots.values() for _, batch in plot.live.values()]
+        assert any(len(batch.indices) > 1 for batch in handles)
+        old = {int(i) for batch in handles for i in batch.indices}
+        assert old & {e.slot for e in engine.world.query("Transform").read().entities}
+        app._teleport_event({"x": 35_000, "z": 35_000})
+        assert not app.forest.plots
+        assert not old & {e.slot for e in engine.world.query("Transform").read().entities}
+        for _ in range(8):
+            engine.render_frame(dt=1 / 60)
+        assert app.forest.counts()["trees"] == app.forest.counts()["grass"] == 0
+        app._teleport_event({"x": 1300, "z": 1400})
+        for _ in range(300):
+            engine.render_frame(dt=1 / 60)
+            if app.forest.counts()["trees"]:
+                break
+        assert app.forest.counts()["trees"] > 0
+        app._layers_event({"nature": 0})
+        engine.render_frame(dt=1 / 60)
+        assert app.forest.counts()["trees"] == app.forest.counts()["grass"] == 0
+    finally:
+        app.close()
+        engine.close()

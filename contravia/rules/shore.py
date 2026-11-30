@@ -273,10 +273,12 @@ class Field:
     rgb: np.ndarray
     out: np.ndarray
     s: np.ndarray | None = None
+    step: float = STEP
+    side: float | None = None  # stream nodes use a tile of a world-aligned placement grid
 
     def _locate(self, x, z):
-        fx = np.clip((np.asarray(x, float) - self.x0) / STEP, 0, NODES - 1 - 1e-9)
-        fz = np.clip((np.asarray(z, float) - self.z0) / STEP, 0, NODES - 1 - 1e-9)
+        fx = np.clip((np.asarray(x, float) - self.x0) / self.step, 0, self.d.shape[1] - 1 - 1e-9)
+        fz = np.clip((np.asarray(z, float) - self.z0) / self.step, 0, self.d.shape[0] - 1 - 1e-9)
         c, r = np.floor(fx).astype(int), np.floor(fz).astype(int)
         return c, r, fx - c, fz - r
 
@@ -301,8 +303,9 @@ class Field:
 
     def triangles(self) -> np.ndarray:
         """(T, 3) node indices of the grid's triangles, but those with all three nodes out."""
-        a = (np.arange(NODES - 1)[:, None] * NODES + np.arange(NODES - 1)[None, :]).ravel()
-        tris = np.concatenate([np.stack([a, a + NODES, a + 1], 1), np.stack([a + 1, a + NODES, a + NODES + 1], 1)])
+        rows, cols = self.d.shape
+        a = (np.arange(rows - 1)[:, None] * cols + np.arange(cols - 1)[None, :]).ravel()
+        tris = np.concatenate([np.stack([a, a + cols, a + 1], 1), np.stack([a + 1, a + cols, a + cols + 1], 1)])
         return tris[~self.out.ravel()[tris].all(axis=1)]
 
 
@@ -480,12 +483,21 @@ def spots(f: Field, every: float, salt: int) -> tuple[np.ndarray, np.ndarray]:
     so a cell holds the same spots every time."""
     from contravia.rules.trees import point_seeds, unit
 
-    n = round(CELL / every)
-    t = (np.arange(n) + 0.5) * every
-    x, z = np.meshgrid(f.x0 + t, f.z0 + t)
+    if f.side is None:
+        t = (np.arange(round(CELL / every)) + 0.5) * every
+        x, z = np.meshgrid(f.x0 + t, f.z0 + t)
+    else:
+        def axis(lo):
+            return (np.arange(np.floor(lo / every) - 1, np.ceil((lo + f.side) / every) + 1) + 0.5) * every
+
+        x, z = np.meshgrid(axis(f.x0), axis(f.z0))
     xz = np.c_[x.ravel(), z.ravel()]
     seeds = point_seeds(xz + salt)
     xz = xz + (np.c_[unit(seeds, 21), unit(seeds, 22)] - 0.5) * every * 0.8
+    if f.side is not None:
+        corner = np.array([f.x0, f.z0])
+        inside = ((xz >= corner) & (xz < corner + f.side)).all(axis=1)
+        xz, seeds = xz[inside], seeds[inside]
     return xz, seeds
 
 
@@ -527,7 +539,8 @@ def mangroves(f: Field) -> tuple[np.ndarray, np.ndarray]:
     on = (w[:, MANGROVE] > 0.5) & (d > -0.7 * SHALLOWS[MANGROVE]) & (d < 10.0) & (k > 0.8)
     on &= unit(seeds, 24) < MANGROVE_SHARE
     xz = xz[on]
-    y = np.maximum(f.height(xz[:, 0], xz[:, 1]), WATER_Y) if len(xz) else np.zeros(0)
+    x, z = xz.T
+    y = np.maximum(f.height(x, z), f.level(x, z)) if len(xz) else np.zeros(0)
     return xz, y
 
 

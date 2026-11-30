@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import math
 from pathlib import Path
+from time import perf_counter
 
 import numpy as np
 
@@ -22,7 +23,8 @@ from contravia.car import CarState, Driven
 from contravia.geo import to_local
 from contravia.input import Driver
 from contravia.rules import handling
-from contravia.stream.layers import COVER, REGISTERED, TERRAIN, Layers
+from contravia.stream.forest import Forest
+from contravia.stream.layers import COVER, NATURE, REGISTERED, TERRAIN, Layers
 from contravia.stream.materials import sea_material, sea_mesh
 from contravia.stream.world import Terrain
 
@@ -50,6 +52,7 @@ class StreamApp:
         self.data = Path(data)
         self.terrain = Terrain(self.data / "island.ctr")
         self.layers = Layers(REGISTERED, layers)
+        self.forest = Forest(engine, self.terrain)
         self.material = StandardMaterial("#ffffff", roughness=0.95, vertex_colors=True, faded=True, detail=True)
         self.streamer = None
         self.sea = None
@@ -107,6 +110,7 @@ class StreamApp:
         if self.streamer is not None:
             self.streamer.close()
         self.streamer = None
+        self.forest.reset()
         if not self.layers.enabled(TERRAIN):
             return
         self.streamer = QuadStreamer(
@@ -117,7 +121,7 @@ class StreamApp:
 
     def _node(self, level: int, a: int, b: int):
         """A node's mesh: the cover's tones and materials only while that layer is on."""
-        return self.terrain.mesh(level, a, b, cover=self.layers.enabled(COVER))
+        return self.terrain.mesh(level, a, b, cover=self.layers.enabled(COVER), nature=self.layers.enabled(NATURE))
 
 
     def _show_sea(self) -> None:
@@ -157,7 +161,7 @@ class StreamApp:
 
     def waiting(self) -> bool:
         """Whether the camera's nodes or trees are still building."""
-        return self.streamer is not None and not self.streamer.settled
+        return (self.streamer is not None and not self.streamer.settled) or bool(self.forest.waiting())
 
     # ------------------------------------------------------------ the frame
 
@@ -185,6 +189,12 @@ class StreamApp:
             self._drive_frame(dt)
         if self.camera_override is not None:
             self._place_camera(*self.camera_override)
+        if self.streamer is not None and self.layers.enabled(NATURE):
+            started = perf_counter()
+            self.forest.update(self.streamer.drawn(), self.eye)
+            self.layers.cost[NATURE] = (perf_counter() - started) * 1000
+        else:
+            self.layers.cost[NATURE] = 0.0
         if self._frame % 10 == 0:
             self._publish()
             self._update_overlay()
@@ -325,6 +335,7 @@ class StreamApp:
         _, self.eye, self.target = chase(None, self.car, 0.0, self.terrain)
         if self.streamer is not None:
             self.streamer.cancel()
+        self.forest.reset()
         self.engine.state.teleport = {"to": [x, z], "error": None}
 
     def _place_camera(self, eye, target, far: float) -> None:
@@ -357,6 +368,7 @@ class StreamApp:
         if altitude is not None and float(altitude) > 100.0:
             self.mode = "map"
             self.map = mapview.MapCam(x, z, float(altitude), 0.0)
+            self.forest.reset()
             self._publish()
             return
         y = float(payload.get("y", self.terrain.height(x, z)))
@@ -369,6 +381,7 @@ class StreamApp:
         self.mode = "drive"
         if self.streamer is not None:
             self.streamer.cancel()
+        self.forest.reset()
         self.engine.state.teleport = {"to": [x, z], "error": None}
         self._publish()
 
@@ -378,7 +391,7 @@ class StreamApp:
 
         self.engine.gui.design_height = 720
         self.overlay = [Text("", style_overrides={"font_size": 14, "fg": "#f2f2e9"})
-                        for _ in range(4 + len(self.layers.names))]
+                        for _ in range(6 + len(self.layers.names))]
         panel = Panel(self.overlay, anchor="top-left", offset=(24, 24),
                       style_overrides={"direction": "v", "padding": "8 12", "gap": 2,
                                        "bg": "#05080d9e"})
@@ -398,10 +411,13 @@ class StreamApp:
             return
         drawn = len(self.streamer.drawn()) if self.streamer is not None else 0
         where = self.map if self.mode == "map" else self.car
+        nature = self.forest.counts()
         height = self.map.h if self.mode == "map" else self.car.y
         lines = [f"stream · {self.mode} · {self.fps:4.0f} fps · {drawn} nodes",
                  f"x {where.x:9.0f}  z {where.z:9.0f}  h {height:8.0f} m",
                  f"M map · G ground · F1 this panel · 1-{len(self.layers.names)} layers",
+                 f"{nature['trees']} árboles · {nature['mangroves']} mangles · {nature['grass']} matas",
+                 f"LOD {' / '.join(map(str, nature['lod']))} · {nature['leaves']} grupos de hojas · {nature['waiting']} pendientes",
                  "layers"]
         for number, row in enumerate(self.layers.state(), 1):
             lines.append(f"  {number} {row['name']:<10} {'on ' if row['on'] else 'off'} {row['ms']:6.2f} ms")
@@ -418,7 +434,7 @@ class StreamApp:
             "mode": self.mode, "x": round(self.car.x, 2), "z": round(self.car.z, 2),
             "y": round(self.car.y, 2), "speed": round(self.car.speed, 2), "fps": round(self.fps, 1),
             "nodes": len(drawn), "by_level": {str(k): v for k, v in sorted(by_level.items())},
-            "layers": self.layers.state(), "waiting": self.waiting(),
+            "layers": self.layers.state(), "nature": self.forest.counts(), "waiting": self.waiting(),
             "flight": None if self.flight is None else {
                 "dest": None if self.flight.dest is None else [round(v, 2) for v in self.flight.dest],
                 "done": round(self.flight.s, 3)},
@@ -437,6 +453,7 @@ class StreamApp:
         if self.streamer is not None:
             self.streamer.close()
             self.streamer = None
+        self.forest.close()
         self.terrain.close()
 
 

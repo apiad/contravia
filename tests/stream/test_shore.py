@@ -4,7 +4,7 @@ import numpy as np
 
 from contravia.rules import shore as rules
 from contravia.stream.ctr import Writer
-from contravia.stream.shore import Coast, band
+from contravia.stream.shore import Coast, band, surface
 from contravia.stream.world import Terrain
 
 
@@ -66,3 +66,43 @@ def test_open_water_has_no_band(tmp_path):
         assert band(terrain, 0.0, 2700.0, 200.0) is None  # a node of open sea
     finally:
         terrain.close()
+
+
+def test_the_rocky_band_adds_mesh_triangles_and_mangroves_use_the_field(tmp_path):
+    from contravia.rules.species import SPECIES
+    from contravia.stream.forest import Forest
+
+    terrain = Terrain(island(tmp_path), cell=200.0)
+    forest = Forest(None, terrain)
+    try:
+        cliff = (0, 5, 8)
+        ground = terrain.mesh(*cliff, cover=False)
+        dressed = terrain.mesh(*cliff, cover=False, nature=True)
+        assert len(dressed.indices) > len(ground.indices)
+        assert np.isfinite(dressed.positions).all()
+        assert dressed.indices.max() < len(dressed.positions)
+        node = (0, 10, 8)
+        field, _ = surface(terrain, *terrain.node_box(*node))
+        xz, y = rules.mangroves(field)
+        actual = forest.rows(*node, field=field)
+        mangle = actual.species == SPECIES.index("mangle")
+        assert len(xz) > 0 and mangle.any()
+        np.testing.assert_array_equal(actual.xz[mangle], xz)
+        np.testing.assert_array_equal(actual.y[mangle], y)
+    finally:
+        forest.close()
+        terrain.close()
+
+
+def test_riprap_candidates_do_not_repeat_at_a_stream_node_boundary():
+    from dataclasses import replace
+
+    d = np.zeros((41, 41))
+    w = np.zeros((*d.shape, len(rules.BAND)))
+    w[..., rules.RIPRAP] = 1
+    field = rules.Field(0.0, 0.0, d, w, np.ones_like(d), d, None, None, None, step=5.0, side=200.0)
+    left, seeds = rules.riprap(field)
+    right, next_seeds = rules.riprap(replace(field, x0=200.0))
+    assert len(left) and len(right)
+    assert left[:, 0].max() < 200 <= right[:, 0].min()
+    assert not np.intersect1d(seeds, next_seeds).size

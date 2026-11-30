@@ -30,7 +30,7 @@ from contravia.rules.cover import shade
 from contravia.rules.ground import GROUND, SEA
 from contravia.stream.cover import blend_table, close_tone, surfaces as surface_ids
 from contravia.stream.ctr import Store
-from contravia.stream.shore import Coast, band
+from contravia.stream.shore import Coast, band, surface
 
 N = 16  # quads across a node: 17 samples each way, plus the apron
 APRON = 32.0  # metres: how far a node's apron reaches outside its border
@@ -167,7 +167,23 @@ class Terrain:
         sample = max(side / N, self.step)
         return min(self.store.nlevels - 1, max(0, math.floor(math.log2(sample / self.step) + 1e-9)))
 
-    def mesh(self, level: int, a: int, b: int, cover: bool = True) -> MeshData | None:
+    def node_height(self, node, x, z):
+        """The ground triangles inside a node, evaluated at points owned by that node."""
+        x0, z0, side = self.node_box(*node)
+        step = side / N
+        u, v = (np.asarray(x) - x0) / step, (np.asarray(z) - z0) / step
+        i, j = np.floor(u), np.floor(v)
+        tx, tz = u - i, v - j
+        gx, gz = x0 + i * step, z0 + j * step
+        level = self.mip(side)
+        y00 = self._sample(level, gx, gz)
+        y01 = self._sample(level, gx + step, gz)
+        y10 = self._sample(level, gx, gz + step)
+        y11 = self._sample(level, gx + step, gz + step)
+        return np.where(tx + tz <= 1, y00 + tx * (y01 - y00) + tz * (y10 - y00),
+                        y11 + (1 - tx) * (y10 - y11) + (1 - tz) * (y01 - y11))
+
+    def mesh(self, level: int, a: int, b: int, cover: bool = True, *, nature: bool = False) -> MeshData | None:
         """The node's mesh relative to its corner: a bilinear grid, its normals, and a dropped apron.
 
         With cover off the ground is the game's flat grey, same heights, the way the layer switch promises;
@@ -242,9 +258,10 @@ class Terrain:
                               "surfaces": surf.astype(np.float32)[:, None]}, faces, SEA)
             positions, normals, colors = at["positions"], at["normals"], at["colors"]
             surf = np.where(at["surfaces"][:, 0] >= 5.5, 11, 0).astype(np.int32)
-        if cover and level <= 1 and self.coast is not None:
+        if level <= 1 and (nature or (cover and (self.coast is not None or self.water is not None))):
             # the fine band over the waterline, laid over the node's ground: sand, rock, cliff, mangrove
-            fine = band(self, x0, z0, side)
+            field = surface(self, x0, z0, side)
+            fine = band(self, x0, z0, side, field=field) if cover and field is not None else None
             if fine is not None:
                 base = len(positions)
                 positions = np.concatenate([positions, np.asarray(fine["positions"], np.float32)])
@@ -252,6 +269,19 @@ class Terrain:
                 colors = np.concatenate([colors, np.asarray(fine["colors"], np.float32)])
                 surf = np.concatenate([surf, np.zeros(len(fine["positions"]), np.int32)])
                 faces = np.concatenate([faces.ravel(), fine["faces"] + base])
+            if nature and field is not None:
+                from contravia.mesh import MeshBuilder
+                from contravia.rules import shore as rules
+
+                builder = MeshBuilder()
+                rules.dress(builder, field[0])
+                rocks = builder.to_meshdata(x0, z0)
+                base = len(positions)
+                positions = np.concatenate([positions, rocks.positions])
+                normals = np.concatenate([normals, rocks.normals])
+                colors = np.concatenate([colors, rocks.colors])
+                surf = np.concatenate([surf, np.zeros(len(rocks.positions), np.int32)])
+                faces = np.concatenate([faces.ravel(), rocks.indices + base])
         if not len(faces):
             return None  # open sea: the water plane draws it, and the streamer keeps an empty cell
         # MeshData.indices is the flat list of indices, as manifoldx's streamer packs it (a third of a

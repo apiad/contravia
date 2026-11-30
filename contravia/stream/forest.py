@@ -1,287 +1,300 @@
-"""The trees of the streaming ground: each drawn node's woods baked into one mesh per species and part.
-
-Nothing is stored. A node near the camera reads the level-0 cover classes inside its square, takes the
-cells WorldCover calls trees, turns each into the two triangles of its square and asks the game's own rule
-(`rules.trees.in_green`) for one tree every `TREE_EVERY` square metres, seeded by the cell, so the same
-cell grows the same trees on every visit and on every machine. `rules.trees.grow` gives each tree its
-species, size, turn and season from its position, the same rule the old cells use.
-
-The trees of a node are then baked into one mesh per (species, variant, crown, level of detail, part):
-each tree's geometry is turned, scaled and tinted into the node's frame and merged, and the node spawns
-one entity per group. That is one entity and one draw call per group instead of one per tree, and it is
-what the native engine's frame can spawn: inside a frame it answers a spawn of n entities with its first
-slot only, so a group cannot be spawned as n instances and addressed later. The bake runs on a worker; a
-node's trees are respawned only when its distance band changes.
-"""
+"""Grow vegetation from the stream's cover and own its instances with the drawn terrain nodes."""
 
 from __future__ import annotations
 
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import Future, ThreadPoolExecutor
+from dataclasses import dataclass, field
+from functools import lru_cache
 
 import numpy as np
 
-from contravia.rules import trees
+from contravia.forest import Stand, levels
+from contravia.grass import patch
+from contravia.rules import foliage, shore, trees
 from contravia.rules.ground import SEA
-from contravia.rules.treegrammar import PARTS
+from contravia.rules.species import SPECIES
+from contravia.rules.treegrammar import PARTS, meshes
+from contravia.stream.shore import surface
 
-REACH = 520.0  # metres from the camera past which a node grows no trees: a tree is under a pixel there
-SIDE = 400.0  # metres: the largest node that grows trees; coarser nodes shade the woods with their cover
-EVERY = 6  # frames between two checks of a node's distance band
-LINGER = 2  # frames a node's trees stay after the streamer stops drawing it
-BATCH = 16  # spawn or destroy commands a frame may spend on trees, with the terrain's and car's under 64
-BANDS = (60.0, 160.0)  # metres from the camera where a tree drops to LOD 1, then to LOD 2
-
-
-def _stand(rows, day):
-    """The game's Stand, imported here so the stream app does not pull the city in at import time."""
-    from contravia.forest import Stand
-
-    return Stand(rows, day)
-
-
-def _levels(d):
-    from contravia.forest import levels
-
-    return levels(d)
+REACH = 520.0  # metres to the nearest point of a node
+SIDE = 400.0  # larger nodes show the distant ground cover alone
+MOVE = 5.0  # metres the camera moves before revisiting a node's LOD
+BATCH = 16  # instance group replacements per frame
+JOBS = 4  # work admitted at once, including work that has already started for an old cut
+MEADOW = 0.065  # fraction of woodland density in grassland
+GRASS_STEP = 4.0
+GRASS_REACH = 85.0
+GRASS_HOLD = 5.0
+MANGLE = "mangle"
 
 
-def bake(stand, x0: float, z0: float, eye) -> tuple[list[dict], np.ndarray]:
-    """The node's trees merged into one geometry per species, variant, crown, level of detail and part.
+@dataclass
+class Batch:
+    """One group of instances sharing a mesh and material."""
 
-    Every geometry is relative to the node's corner (x0, z0), which the entity's transform puts in the
-    world. The leaf and accent vertex colours carry the day's tint, so no per-instance Tint is needed."""
-    from contravia.rules.species import SPECIES
-    from contravia.rules.treegrammar import meshes
+    ids: np.ndarray
+    geometry: dict
+    pos: np.ndarray
+    rot: np.ndarray | None = None
+    scale: np.ndarray | None = None
+    tint: np.ndarray | None = None
 
-    t = stand.t
-    n = len(t)
-    if not n:
-        return [], np.zeros(0, np.int8)
-    d = np.linalg.norm(stand.pos + (0.0, 5.0, 0.0) - np.asarray(eye, float), axis=1)
-    lod = _levels(d)
-    variant = np.where(lod == 0, stand.variant, 0)
-    key = np.stack([t.species, variant, lod], axis=1)
-    yaw = 2.0 * np.arctan2(stand.rot[:, 1], stand.rot[:, 3])
-    c, s = np.cos(yaw), np.sin(yaw)
-    out = []
-    for crown in np.unique(stand.crown):
-        for k in np.unique(key[stand.crown == crown], axis=0):
-            group = np.flatnonzero((stand.crown == crown) & (key == k).all(axis=1))
-            species, var, level = SPECIES[int(k[0])], int(k[1]), int(k[2])
+
+@dataclass
+class Plot:
+    """The vegetation data, selected batches and live handles of one terrain node."""
+
+    plants: tuple[Stand | None, np.ndarray] | None = None
+    future: Future | None = None
+    eye: np.ndarray | None = None
+    lod: np.ndarray | None = None
+    near: np.ndarray | None = None
+    grass: np.ndarray | None = None
+    batches: dict = field(default_factory=dict)
+    live: dict = field(default_factory=dict)
+
+
+def _groups(stand, idx, variant, lod):
+    """Group the selected trees by the four attributes that pick their mesh."""
+    keys = np.stack((stand.t.species[idx], variant, lod), axis=1)
+    for crown in np.unique(stand.crown[idx]):
+        mask = stand.crown[idx] == crown
+        for species, var, level in np.unique(keys[mask], axis=0):
+            yield (SPECIES[species], int(var), crown, int(level)), idx[mask & (keys == (species, var, level)).all(axis=1)]
+
+
+@lru_cache(maxsize=1)
+def _grass_geometry():
+    return patch(20, height=(0.17, 0.43), width=0.045, seed=41)
+
+
+def _prepare(plants, eye, old_lod, old_near, old_grass):
+    """Pick LODs and prepare shared meshes on a worker, without touching live entities."""
+    stand, grass = plants
+    batches = {}
+    lod = near = None
+    if stand is not None:
+        d = np.linalg.norm(stand.pos + (0.0, 5.0, 0.0) - eye, axis=1)
+        lod = levels(d, old_lod)
+        idx = np.arange(len(stand.t))
+        for (species, var, crown, level), group in _groups(stand, idx, np.where(lod == 0, stand.variant, 0), lod):
             for p, part in enumerate(PARTS):
                 geo = meshes(species, level, crown, var).get(part)
-                if geo is None:
-                    continue
-                pos, nrm, col, idx = (np.asarray(geo[key], np.float32)
-                                      for key in ("positions", "normals", "colors", "indices"))
-                scale = stand.scale[group].astype(np.float32)  # (g, 3)
-                rotate = np.stack([np.stack([c[group], np.zeros_like(c[group]), -s[group]], axis=1),
-                                   np.stack([np.zeros_like(c[group]), np.ones_like(c[group]),
-                                             np.zeros_like(c[group])], axis=1),
-                                   np.stack([s[group], np.zeros_like(c[group]), c[group]], axis=1)], axis=1)
-                verts = np.einsum("gij,gnj->gni", rotate, pos[None] * scale[:, None, :]) + stand.pos[group][:, None, :]
-                norms = np.einsum("gij,gnj->gni", rotate, nrm[None])
-                norms /= np.maximum(np.linalg.norm(norms, axis=-1, keepdims=True), 1e-9)
-                colours = col[None] * stand.tint[group, p][:, None, :]
-                base = np.arange(0, len(pos) * len(group), len(pos))
-                indices = (idx[None] + base[:, None]).ravel().astype(np.uint32)
-                out.append({"positions": (verts.reshape(-1, 3) - (x0, 0.0, z0)).astype(np.float32),
-                            "normals": norms.reshape(-1, 3).astype(np.float32),
-                            "colors": np.clip(colours.reshape(-1, 3), 0, 1).astype(np.float32),
-                            "indices": indices})
-    return out, lod.astype(np.int8)
+                if geo is not None:
+                    batches["tree", species, var, crown, level, part] = Batch(
+                        group, geo, stand.pos[group], stand.rot[group], stand.scale[group], stand.tint[group, p])
+        near = foliage.near(d, old_near) & (lod == 0)
+        idx = np.flatnonzero(near)
+        for (species, var, crown, _), group in _groups(stand, idx, stand.variant[idx], lod[idx]):
+            spots = foliage.spots(species, var, crown)
+            instances = foliage.instances(spots, stand.pos[group], stand.rot[group], stand.scale[group], stand.spin[group])
+            for key, (tree, accent, pos, rot, scale) in instances.items():
+                batches["leaf", species, var, crown, key] = Batch(
+                    group, foliage.geometry(key), pos, rot, scale, stand.tint[group[tree], np.where(accent, 2, 1)])
+    d = np.linalg.norm(grass - eye, axis=1)
+    reach = GRASS_REACH if old_grass is None else np.where(old_grass, GRASS_REACH + GRASS_HOLD, GRASS_REACH - GRASS_HOLD)
+    active = d < reach
+    idx = np.flatnonzero(active)
+    if len(idx):
+        batches["grass",] = Batch(idx, _grass_geometry(), grass[idx])
+    return batches, lod, near, active
 
 
 class Forest:
-    """The trees of the nodes the streamer draws, kept in step with the cut."""
+    """Own the trees, mangroves and grass of the terrain nodes that are close and drawn."""
 
     def __init__(self, engine, terrain, day=None, workers: int = 2):
         from manifoldx.resources import StandardMaterial
 
         self.engine, self.terrain = engine, terrain
         self.day = day or trees.today()
-        # the tint is baked into the vertices: no per-instance colour and no fading on the material
-        self.material = StandardMaterial("#ffffff", roughness=0.9, vertex_colors=True)
-        self.stands: dict[tuple[int, int, int], object] = {}
-        self._rows_pending: dict[tuple[int, int, int], object] = {}
-        self._bakes: dict[tuple[int, int, int], object] = {}
-        self._pool = ThreadPoolExecutor(workers, thread_name_prefix="stream-forest")
-        self._queue: list = []  # (stand, geometry, corner) still to spawn
-        self._graveyard: list = []  # entity slots still to destroy
-        self._frame = 0
-        self._absent: dict[tuple[int, int, int], int] = {}
+        base = dict(roughness=0.9, vertex_colors=True)
+        self.material = StandardMaterial("#ffffff", tinted=True, **base)
+        self.grass_material = StandardMaterial("#ffffff", sway=0.08, sway_reach=0.8, **base)
+        self.leaf_material = {
+            name: StandardMaterial("#ffffff", tinted=True, sway=sway[0], sway_reach=sway[1], **base)
+            for name, sway in (("clump", foliage.SWAY), ("frond", foliage.FROND_SWAY))
+        }
+        self.plots: dict[tuple[int, int, int], Plot] = {}
+        self._pool = ThreadPoolExecutor(workers, thread_name_prefix="stream-nature")
+        self._jobs: set[Future] = set()
+        self._meshes = {}
 
-    # ------------------------------------------------------------ growing
-
-    def rows(self, level: int, a: int, b: int):
-        """The trees of node (level, a, b), or None when its cells are not woods."""
+    def rows(self, level: int, a: int, b: int, field=None):
+        """Grow one node's woodland, sparse grassland trees and shore mangroves."""
         x0, z0, side = self.terrain.node_box(level, a, b)
         store, step = self.terrain.store, self.terrain.step
-        r0 = max(0, int(np.floor((z0 - store.oz) / step)))
-        c0 = max(0, int(np.floor((x0 - store.ox) / step)))
-        r1 = min(store.rows, int(np.ceil((z0 + side - store.oz) / step)))
-        c1 = min(store.cols, int(np.ceil((x0 + side - store.ox) / step)))
-        if r1 <= r0 or c1 <= c0:
-            return None
-        cls = store.classes(0, r0, c0, r1, c1)
-        zc = store.oz + (np.arange(r0, r1) + 0.5) * step
-        xc = store.ox + (np.arange(c0, c1) + 0.5) * step
-        inside = ((zc >= z0) & (zc < z0 + side))[:, None] & ((xc >= x0) & (xc < x0 + side))[None, :]
-        wood = (cls == 10) & inside
-        if not wood.any():
-            return None
-        rr, cc = np.nonzero(wood)
-        x, z = xc[cc], zc[rr]
-        half = step / 2
-        corners = np.stack([np.stack([x - half, z - half], axis=1), np.stack([x + half, z - half], axis=1),
-                            np.stack([x + half, z + half], axis=1), np.stack([x - half, z + half], axis=1)],
-                           axis=1)
-        tris = np.concatenate([corners[:, [0, 1, 2]], corners[:, [0, 2, 3]]], axis=1)
-        seeds = np.repeat((rr + r0) * store.cols + (cc + c0), 2)
-        spots = trees.in_green(tris, seeds)
-        if not len(spots):
-            return None
-        t = trees.grow(spots, self.terrain, trees.OUT)
-        keep = (t.y > SEA + 0.2) & (t.xz[:, 0] >= x0) & (t.xz[:, 0] < x0 + side) \
-            & (t.xz[:, 1] >= z0) & (t.xz[:, 1] < z0 + side)
-        return trees.Trees(t.xz[keep], t.y[keep], t.species[keep], t.scale[keep], t.yaw[keep],
-                           t.shift[keep], t.tone[keep]) if keep.any() else None
+        r0, c0 = max(0, int(np.floor((z0 - store.oz) / step))), max(0, int(np.floor((x0 - store.ox) / step)))
+        r1 = min(store.rows, int(np.ceil((z0 + side - store.oz) / step)) + 1)
+        c1 = min(store.cols, int(np.ceil((x0 + side - store.ox) / step)) + 1)
+        spots = np.empty((0, 2))
+        if r0 < r1 and c0 < c1:
+            cls = store.classes(0, r0, c0, r1, c1)
+            rr, cc = np.nonzero(np.isin(cls, (10, 30)))
+            x, z = store.ox + (cc + c0) * step, store.oz + (rr + r0) * step
+            corner = np.stack((x, z), axis=1)
+            corners = corner[:, None, :] + (step / 2) * np.array([[-1, -1], [1, -1], [1, 1], [-1, 1]])
+            tris = np.concatenate((corners[:, [0, 1, 2]], corners[:, [0, 2, 3]]), axis=1)
+            seeds = np.repeat((rr + r0) * store.cols + (cc + c0), 2)
+            spots = trees.in_green(tris, seeds)
+            low = np.array([x0, z0])
+            spots = spots[((spots >= low) & (spots < low + side)).all(axis=1)]
+        stand = None
+        if len(spots):
+            x, z = spots.T
+            codes = self.terrain.codes(x, z)
+            keep = (codes == 10) | ((codes == 30) & (trees.unit(trees.point_seeds(spots), 46) < MEADOW))
+            spots = spots[keep]
+            if len(spots):
+                y = self._land_height((level, a, b), spots, field)
+                keep = y > SEA + 0.2
+                if keep.any():
+                    stand = trees.grow(spots[keep], self.terrain, trees.OUT)
+                    stand.y[:] = y[keep]
+        if field is not None and np.any(field.w[..., shore.MANGROVE] > 0.5):
+            xz, y = shore.mangroves(field)
+            mangles = trees.of_species(xz, y, MANGLE)
+            stand = mangles if stand is None else trees.join(stand, mangles)
+        return stand if stand is not None and len(stand) else None
 
-    # ------------------------------------------------------------ the drawn set
+    def _land_height(self, node, points, field):
+        x, z = points.T
+        y = self.terrain.node_height(node, x, z)
+        if field is not None:
+            d = field.sample(field.d, x, z)
+            y = np.where(np.abs(d) < shore.REACH, field.height(x, z), y)
+            y = np.where(d < 1.5, -np.inf, y)
+        if self.terrain.water is not None:
+            wet, _ = self.terrain.water.raster(x, z)
+            y = np.where(wet, -np.inf, y)
+        return y
+
+    def _grass(self, node, field):
+        """Stage seed-stable grass patches on this node; the frame only draws those within reach."""
+        x0, z0, side = self.terrain.node_box(*node)
+        t = np.arange(GRASS_STEP / 2, side, GRASS_STEP)
+        x, z = np.meshgrid(x0 + t, z0 + t)
+        xz = np.c_[x.ravel(), z.ravel()]
+        seeds = trees.point_seeds(xz)
+        xz += (np.c_[trees.unit(seeds, 42), trees.unit(seeds, 43)] - 0.5) * GRASS_STEP * 0.6
+        codes = self.terrain.codes(*xz.T)
+        density = np.where(codes == 30, 0.8, np.where(codes == 10, 0.3, 0.0))
+        points = xz[trees.unit(seeds, 44) < density]
+        if not len(points):
+            return np.empty((0, 3))
+        y = self._land_height(node, points, field)
+        keep = y > SEA + 0.2
+        return np.c_[points[keep, 0], y[keep] - 0.04, points[keep, 1]]
+
+    def _grow(self, node, eye):
+        field = surface(self.terrain, *self.terrain.node_box(*node))
+        f = field[0] if field is not None else None
+        rows = self.rows(*node, field=f)
+        plants = Stand(rows, self.day) if rows is not None else None, self._grass(node, f)
+        return plants, _prepare(plants, eye, None, None, None)
+
+    def _refresh(self, plants, eye, lod, near, grass):
+        return plants, _prepare(plants, eye, lod, near, grass)
 
     def update(self, drawn, eye) -> None:
-        """Grow and bake the new nodes' trees, spawn those baked, drop the rest, and rebake a node whose
-        distance band changed."""
+        """Retire removed nodes immediately and update nearby nodes within the frame's spawn budget."""
         eye = np.asarray(eye, float)
-        self._frame += 1
-        wanted = set()
+        wanted = {}
         for node in drawn:
-            level, a, b = node
-            x0, z0, side = self.terrain.node_box(level, a, b)
-            if side <= SIDE and np.hypot(x0 + side / 2 - eye[0], z0 + side / 2 - eye[2]) <= REACH + side / 2:
-                wanted.add(node)
-        for node in wanted:
-            self._absent.pop(node, None)
-        for node in [n for n in self.stands if n not in wanted]:
-            if self._frame - self._absent.setdefault(node, self._frame) >= LINGER:
-                del self._absent[node]
-                self._clear(self.stands.pop(node), dropped=True)
-        for node in [n for n in self._rows_pending if n not in wanted]:
-            self._rows_pending.pop(node).cancel()
-        for node in [n for n in self._bakes if n not in wanted]:
-            pass  # the bake is a plain computation; its answer is dropped when it lands unwatched
-        for node in wanted:
-            if node in self.stands or node in self._rows_pending:
+            x0, z0, side = self.terrain.node_box(*node)
+            if side <= SIDE:
+                distance = np.hypot(max(x0 - eye[0], eye[0] - x0 - side, 0),
+                                    max(z0 - eye[2], eye[2] - z0 - side, 0))
+                if distance <= REACH:
+                    wanted[node] = distance
+        self._retire(self.plots.keys() - wanted.keys())
+        self._jobs = {job for job in self._jobs if not job.done()}
+        order = sorted(wanted, key=lambda node: (wanted[node], node))
+        for node in order:
+            plot = self.plots.setdefault(node, Plot())
+            if plot.future is not None and plot.future.done():
+                plot.plants, plan = plot.future.result()
+                plot.batches, plot.lod, plot.near, plot.grass = plan
+                plot.future = None
+            if plot.future is not None or len(self._jobs) >= JOBS:
                 continue
-            self._rows_pending[node] = self._pool.submit(self.rows, *node)
-        for node, fut in list(self._rows_pending.items()):
-            if not fut.done():
+            if plot.eye is not None and np.linalg.norm(plot.eye - eye) < MOVE:
                 continue
-            del self._rows_pending[node]
-            try:
-                t = fut.result()
-            except Exception:
-                continue
-            if t is None:
-                continue
-            stand = _stand(t, self.day)
-            stand.geos, stand.slots, stand.band, stand.dropped = None, [], None, False
-            self.stands[node] = stand
-        for node, stand in self.stands.items():
-            if stand.geos is None and node not in self._bakes:
-                x0, z0, _ = self.terrain.node_box(*node)
-                self._bakes[node] = self._pool.submit(bake, stand, x0, z0, eye)
-        for node, fut in list(self._bakes.items()):
-            if not fut.done():
-                continue
-            del self._bakes[node]
-            stand = self.stands.get(node)
-            if stand is None:
-                continue
-            try:
-                geos, lod = fut.result()
-            except Exception:
-                continue
-            stand.geos, stand.lod = geos, lod
-            stand.band = self._band(stand, eye)
-            x0, z0, _ = self.terrain.node_box(*node)
-            self._queue.extend((stand, geo, (x0, 0.0, z0)) for geo in geos)
-        if self._frame % EVERY == 0:
-            for node, stand in list(self.stands.items()):
-                if stand.geos is not None and stand.band != self._band(stand, eye):
-                    self._clear(stand)
-                    stand.geos, stand.band = None, None
-        self._step()
-
-    @staticmethod
-    def _band(stand, eye) -> int:
-        """Which level-of-detail band the node's centre is in: a change rebakes its trees."""
-        centre = stand.pos.mean(axis=0) if len(stand.pos) else np.zeros(3)
-        return int(np.searchsorted(BANDS, float(np.linalg.norm(centre + (0.0, 5.0, 0.0) - eye))))
-
-    def _step(self) -> None:
-        """Issue up to BATCH spawns or destroys this frame."""
-        from manifoldx.components import Material, Mesh, Transform
-
-        if self._graveyard:  # a frame only destroys or only spawns: a slot reused in one frame is a stale write
-            for _ in range(min(BATCH, len(self._graveyard))):
-                try:
-                    self.engine.destroy([self._graveyard[0]])
-                except RuntimeError as exc:
-                    if "queue" in str(exc):
-                        return
-                    raise
-                self._graveyard.pop(0)
-            return
-        spent = 0
-        while self._queue and spent < BATCH:
-            stand, geo, corner = self._queue.pop(0)
-            if stand.dropped:
-                continue
-            try:
-                h = self.engine.spawn(Mesh(geo), Material(self.material), Transform(pos=corner))
-            except RuntimeError as exc:  # the frame's command queue is shared: try again next frame
-                if "queue" in str(exc):
-                    self._queue.insert(0, (stand, geo, corner))
-                    return
-                raise
-            if np.isscalar(h):
-                stand.slots.append(int(h))
+            plot.eye = eye.copy()
+            if plot.plants is None:
+                plot.future = self._pool.submit(self._grow, node, plot.eye)
             else:
-                stand.slots.extend(int(v) for v in np.asarray(getattr(h, "indices", h)).ravel())
-            spent += 1
+                plot.future = self._pool.submit(self._refresh, plot.plants, plot.eye, plot.lod, plot.near, plot.grass)
+            self._jobs.add(plot.future)
+        self._step(order)
 
-    def _clear(self, stand, dropped: bool = False) -> None:
-        """Queue every entity of stand for destruction and drop its baked trees."""
-        stand.dropped = dropped
-        self._graveyard.extend(stand.slots)
-        stand.slots.clear()
-        stand.geos = None
-        if len(stand.pos):
-            stand.lod[:] = -1
+    def _step(self, order):
+        from manifoldx.components import Material, Mesh, Tint, Transform
+
+        spent = 0
+        for node in order:
+            plot = self.plots[node]
+            for key in plot.live.keys() - plot.batches.keys():
+                self.engine.destroy(plot.live.pop(key)[1].indices)
+            for key, batch in plot.batches.items():
+                old = plot.live.get(key)
+                if old is not None and np.array_equal(old[0], batch.ids):
+                    continue
+                if spent == BATCH:
+                    return
+                mesh = self._meshes.get(id(batch.geometry))
+                if mesh is None:
+                    mesh = self._meshes[id(batch.geometry)] = Mesh(batch.geometry)
+                kind = key[0]
+                material = (self.leaf_material[key[-1][0]] if kind == "leaf" else
+                            self.grass_material if kind == "grass" else self.material)
+                components = [mesh, Material(material), Transform(pos=batch.pos, rot=batch.rot, scale=batch.scale)]
+                if batch.tint is not None:
+                    components.append(Tint(rgb=batch.tint))
+                handle = self.engine.spawn(*components, n=len(batch.pos))
+                if old is not None:
+                    self.engine.destroy(old[1].indices)
+                plot.live[key] = (batch.ids, handle)
+                spent += 1
+
+    def _retire(self, nodes):
+        handles = []
+        for node in nodes:
+            plot = self.plots.pop(node)
+            if plot.future is not None:
+                plot.future.cancel()
+            handles.extend(handle.indices for _, handle in plot.live.values())
+        if handles:
+            self.engine.destroy(np.concatenate(handles))
+
+    def reset(self) -> None:
+        """Drop the old cut immediately after a teleport or layer switch."""
+        self._retire(list(self.plots))
 
     def close(self) -> None:
-        for stand in self.stands.values():
-            self._graveyard.extend(stand.slots)
-            stand.slots.clear()
-        for slot in self._graveyard:
-            self.engine.destroy([slot])
-        self._graveyard.clear()
-        self._queue.clear()
-        self._bakes.clear()
-        for fut in self._rows_pending.values():
-            fut.cancel()
-        self._rows_pending.clear()
-        self.stands.clear()
-        self._pool.shutdown(wait=False)
+        self.reset()
+        self._pool.shutdown(wait=True, cancel_futures=True)
 
     def waiting(self) -> int:
-        """Nodes growing or baking, and spawns or destroys still queued."""
-        return len(self._rows_pending) + len(self._bakes) + len(self._queue) + len(self._graveyard)
+        return sum(plot.plants is None or plot.future is not None or any(
+            key not in plot.live or not np.array_equal(batch.ids, plot.live[key][0])
+            for key, batch in plot.batches.items()) for plot in self.plots.values())
 
     def counts(self) -> dict:
-        """Trees held, by level of detail, for the stats panel and probes."""
-        parts = [s.lod for s in self.stands.values() if s.geos is not None and len(s.t)]
-        lod = np.concatenate(parts) if parts else np.zeros(0, np.int8)
-        return {"trees": int((lod >= 0).sum()), "stands": len(self.stands),
-                "lod": [int((lod == k).sum()) for k in range(3)], "waiting": self.waiting()}
+        """Count trees and grass currently submitted to the renderer."""
+        lod = [0, 0, 0]
+        grass = mangles = leaves = 0
+        for plot in self.plots.values():
+            seen = set()
+            for key, (idx, handle) in plot.live.items():
+                if key[0] == "grass":
+                    grass += len(idx)
+                elif key[0] == "leaf":
+                    leaves += len(handle.indices)
+                elif key[:-1] not in seen:
+                    seen.add(key[:-1])
+                    lod[key[-2]] += len(idx)
+                    if key[1] == MANGLE:
+                        mangles += len(idx)
+        return {"trees": sum(lod), "mangroves": mangles, "lod": lod, "leaves": leaves, "grass": grass,
+                "nodes": len(self.plots), "waiting": self.waiting()}
