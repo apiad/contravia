@@ -8,7 +8,7 @@ import pytest
 
 pytest.importorskip("manifoldx._core_native")
 
-from contravia.stream.ctr import Writer  # noqa: E402
+from contravia.stream.ctr import Writer
 
 
 def packed(tmp_path, rows=64, cols=80):
@@ -29,7 +29,6 @@ def native(monkeypatch):
     """Select the native engine for this test and return manifoldx, or skip without it."""
     monkeypatch.setenv("MANIFOLDX_CORE", "rust")
     import manifoldx as mx
-
     from manifoldx._core import _selection
 
     if _selection()[0] != "rust":
