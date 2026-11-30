@@ -4,6 +4,9 @@ An open-world driving game in a real-size Cuba, generated while you drive from O
 rules per zone, on manifoldx, for the desktop. It is a technical demo for students and a stress test for manifoldx.
 
 - The design is `docs/superpowers/specs/2026-11-13-havana-driver-design.html`; plans are in `docs/superpowers/plans/`.
+  The port that removes the install build (shipped data, one quadtree, the streets generated from the graph) is
+  `docs/superpowers/specs/2026-11-29-runtime-streaming-design.html`. Its plan, one system per slice and a drive at the end of
+  each, is `docs/superpowers/plans/2026-11-29-runtime-streaming.html`; while it runs, `main` takes fixes only.
 - Licensing: `docs/superpowers/specs/2026-11-21-licensing-business-model-design.html`. Every path's licence is in
   `REUSE.toml` and `uvx reuse lint` checks it in CI, so a new top-level path needs a block there. Commit with
   `git commit -s`: CI rejects a pull request with a commit that is not signed off.
@@ -21,6 +24,19 @@ rules per zone, on manifoldx, for the desktop. It is a technical demo for studen
 - `contravia prepare ... --dem DIR` adds the ground's heights from the Copernicus GLO-30 tiles, downloaded into DIR
   from `https://copernicus-dem-30m.s3.amazonaws.com/<name>/<name>.tif` as needed and sampled through the island's
   projection (`terrain.read_terrain`): 30 m in La Habana, 90 m elsewhere. Without it the island is flat.
+- `contravia stream` is the port that removes the install build. `contravia stream pack` reads the built island's
+  `<slug>.npz` provinces and writes `data/stream/island.ctr` (15.4 MB at 90 m for the whole island, under the 100 MB
+  download ceiling): one lattice, a pyramid, 100 km blocks of zstd residual chunks. `contravia stream play` opens that
+  file and builds the terrain while the camera moves, with `M` for the map, `G` to put the car on the ground under it,
+  `--layers` (or the number keys) for the systems and `F1` for the frame and node counters; nothing is baked first.
+  `contravia stream bench` times the three scenes of `bench/stream.json` and appends them to `bench/history.jsonl`.
+  The port's slices are `docs/superpowers/plans/2026-11-29-runtime-streaming.html`; while it runs, `main` takes fixes
+  only and the old `play` path stays whole until slice 10 deletes it.
+- The old game (`contravia play`, which the port's slice 10 deletes) runs on manifoldx's Python reference
+  engine: `contravia/__init__.py` and the tests set `MANIFOLDX_CORE=python`. `contravia stream play` and
+  `stream bench` select manifoldx's native Rust engine (`contravia/stream/cli.py`; `CONTRAVIA_CORE=python`
+  opts out), and `tests/stream/test_app.py` drives and maps it offscreen. Remove the Python selection when
+  slice 10 deletes the old path.
 - `contravia source <pbf> --dem DIR` packs one `data/cuba-src/<slug>.src` per province, which the game ships; the first
   run (`contravia/firstrun.py`, `contravia build`) builds the island from them into the player's home, each province in
   its own process and several at once: about 19 minutes and 6 GB with three at once on the GPU machine. Pack the sources again whenever

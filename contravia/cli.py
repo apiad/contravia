@@ -152,6 +152,9 @@ def main(argv: list[str] | None = None) -> None:
                    help="boat: steer a launch from the water nearest --at (spec 2026-11-21-boats-planes-mvp)")
     p.add_argument("--audio-out", help="record the sound to this WAV, with a WAV per bus beside it")
 
+    p = sub.add_parser("stream", help="the streaming engine: pack the island, play it from the artefacts, bench it")
+    p.add_argument("options", nargs=argparse.REMAINDER, help="pack, play or bench, with that command's options")
+
     p = sub.add_parser("bench", help="drive the fixed route and record frame times")
     p.add_argument("--data", default="data/cuba")
     p.add_argument("--time", default="Tue 08:00", help='traffic time for the run, as "Tue 08:00"')
@@ -332,6 +335,10 @@ def main(argv: list[str] | None = None) -> None:
         from manifoldx.cli import main as manifoldx
 
         manifoldx(["run", "-m", "contravia.cli", "--", "play", *extra])
+    elif args.command == "stream":
+        from contravia.stream.cli import main as stream
+
+        stream(args.options)
     elif args.command == "building-tags":
         from contravia.buildingtags import main as building_tags
 

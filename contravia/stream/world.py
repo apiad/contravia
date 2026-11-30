@@ -1,0 +1,190 @@
+"""The island the streamer reads: heights from island.ctr, and one mesh per quadtree node.
+
+The quadtree's cut is manifoldx's `QuadStreamer`: it splits a node while the node's error on screen
+is over a pixel, with hysteresis and the 2:1 restriction, and asks this module to build the nodes it
+draws. The terrain payload lives here: a node at level L is sampled from the level of the pyramid whose
+cell is about a sixteenth of the node, so a far node costs a handful of cells and a near node reads the
+90 m relief at full detail.
+
+Sampling is bilinear at world positions, and every node's edge samples the same shared positions, so
+two nodes of one level meet exactly. A seam between two levels is covered by a narrow apron each node
+hangs outside its border, a few metres below it: a heightfield's LOD seam is a vertical gap, and the
+apron fills it from underneath.
+"""
+
+from __future__ import annotations
+
+import math
+
+import numpy as np
+from manifoldx.streaming import MeshData
+
+from contravia.stream.ctr import Store
+
+N = 16  # quads across a node: 17 samples each way, plus the apron
+APRON = 32.0  # metres: how far a node's apron reaches outside its border
+MIN_DROP, MAX_DROP = 3.0, 40.0  # metres a node's apron hangs below it
+GREY = (0.55, 0.55, 0.55)  # the flat tone slice 0 draws: no materials, no cover, no sea
+
+
+class Terrain:
+    """The packed island: a height query, the node grid, and the tree the streamer walks."""
+
+    def __init__(self, path, cell: float = 200.0, levels: int = 13):
+        self.store = Store(path)
+        self.cell, self.levels = float(cell), int(levels)
+        self.ox, self.oz = self.store.ox, self.store.oz
+        self.step = self.store.step
+        self.rows, self.cols = self.store.rows, self.store.cols
+        self.x1 = self.ox + (self.cols - 1) * self.step
+        self.z1 = self.oz + (self.rows - 1) * self.step
+        # The tree's origin is in level-0 cells of `cell` metres; the root covers the whole island.
+        self.origin = (math.floor(self.ox / self.cell), math.floor(self.oz / self.cell))
+        self.centre = self._centre()
+
+    def close(self) -> None:
+        self.store.close()
+
+    def _centre(self) -> tuple[float, float]:
+        """The land centroid, read from the coarsest level so the whole island costs a few blocks."""
+        level = self.store.nlevels - 1
+        rows, cols = self.store.dims(level)
+        heights = self.store.window(level, 0, 0, rows, cols)
+        r, c = np.nonzero(heights > 6)
+        if not len(r):
+            r, c = np.array([rows // 2]), np.array([cols // 2])
+        size = self.step * (1 << level)
+        return self.ox + float(c.mean()) * size, self.oz + float(r.mean()) * size
+
+    # ------------------------------------------------------------ the ground under the car
+
+    def grip(self, x, z):
+        """Everywhere the same grip: slice 0 has no road surface yet."""
+        return np.ones(np.shape(x), float)
+
+    def height(self, x, z, near=None):
+        """The ground at (x, z) in metres, bilinear from the finest level; 0 outside the island."""
+        return self._sample(0, x, z)
+
+    def _sample(self, level: int, x, z) -> np.ndarray:
+        """Bilinear heights at world positions, from one level of the pyramid."""
+        x = np.asarray(x, float)
+        z = np.asarray(z, float)
+        step = self.step * (1 << level)
+        u = (x - self.ox) / step
+        v = (z - self.oz) / step
+        rows, cols = self.store.dims(level)
+        inside = (u >= 0) & (u <= cols - 1) & (v >= 0) & (v <= rows - 1)
+        u = np.clip(u, 0.0, cols - 1.0)
+        v = np.clip(v, 0.0, rows - 1.0)
+        r0, c0 = math.floor(v.min()), math.floor(u.min())
+        r1 = min(rows, math.floor(v.max()) + 2)
+        c1 = min(cols, math.floor(u.max()) + 2)
+        window = self.store.window(level, r0, c0, r1, c1).astype(np.float32) / 10.0
+        i0 = np.clip(np.floor(v).astype(int) - r0, 0, window.shape[0] - 1)
+        j0 = np.clip(np.floor(u).astype(int) - c0, 0, window.shape[1] - 1)
+        i1 = np.minimum(i0 + 1, window.shape[0] - 1)
+        j1 = np.minimum(j0 + 1, window.shape[1] - 1)
+        ti, tj = v - np.floor(v), u - np.floor(u)
+        top = window[i0, j0] * (1 - tj) + window[i0, j1] * tj
+        bottom = window[i1, j0] * (1 - tj) + window[i1, j1] * tj
+        out = top * (1 - ti) + bottom * ti
+        return np.where(inside, out, 0.0)
+
+    # ------------------------------------------------------------ the quadtree
+
+    def node_box(self, level: int, a: int, b: int) -> tuple[float, float, float]:
+        """(x0, z0, side) of node (level, a, b) in world metres."""
+        side = self.cell * (1 << level)
+        return (self.origin[0] + a * (1 << level)) * self.cell, \
+            (self.origin[1] + b * (1 << level)) * self.cell, side
+
+    def exists(self, level: int, a: int, b: int) -> bool:
+        """Whether a node reaches into the packed island at all."""
+        x0, z0, side = self.node_box(level, a, b)
+        return (x0 <= self.x1 + self.step and x0 + side >= self.ox - self.step
+                and z0 <= self.z1 + self.step and z0 + side >= self.oz - self.step)
+
+    def error(self, level: int) -> float:
+        """The node's geometric error in metres, for the cut's screen-space test.
+
+        Two terms: one sample of the node's own mesh in eight, which keeps the near ground dense enough
+        that a quad never spans the screen, and what its mip loses against the finest grid, which is the
+        silhouette's error and grows only once the mip gets coarser than the packed step. Both double a
+        level, so a parent's error is at least twice its child's and the cut has a fixed point.
+        """
+        sample = self.cell * (1 << level) / N
+        lost = 0.5 * max(0.0, sample - self.step)
+        return max(1.0, sample / 8.0, lost)
+
+    def mip(self, side: float) -> int:
+        """The level of the pyramid a node of this side samples: the finest whose cell is a sample."""
+        sample = max(side / N, self.step)
+        return min(self.store.nlevels - 1, max(0, math.floor(math.log2(sample / self.step) + 1e-9)))
+
+    def mesh(self, level: int, a: int, b: int) -> MeshData:
+        """The node's mesh relative to its corner: a bilinear grid, its normals, and a dropped apron."""
+        x0, z0, side = self.node_box(level, a, b)
+        level_of_mip = self.mip(side)
+        step = self.step * (1 << level_of_mip)
+        rows, cols = self.store.dims(level_of_mip)
+        q = side / N
+        # The samples, in the mip's cell coordinates, with one cell of margin: the apron reuses the border.
+        extend = np.arange(-1, N + 2)
+        gx = x0 + extend * q
+        gz = z0 + extend * q
+        # The apron is a narrow lip, not a sample wide: at a coarse node a sample is kilometres.
+        width = min(q, APRON)
+        gx[0], gx[-1] = x0 - width, x0 + side + width
+        gz[0], gz[-1] = z0 - width, z0 + side + width
+        u = (gx - self.ox) / step
+        v = (gz - self.oz) / step
+        r0 = max(0, math.floor(v.min()))
+        c0 = max(0, math.floor(u.min()))
+        r1 = min(rows, math.ceil(v.max()) + 1)
+        c1 = min(cols, math.ceil(u.max()) + 1)
+        if r1 <= r0 or c1 <= c0:
+            heights = np.zeros((N + 3, N + 3), np.float32)
+        else:
+            window = self.store.window(level_of_mip, r0, c0, r1, c1).astype(np.float32) / 10.0
+            heights = _bilinear(window, v - r0, u - c0)
+        # The apron: the outer ring drops, so a level's seam has no vertical gap to see through.
+        drop = min(MAX_DROP, max(MIN_DROP, self.error(level)))
+        heights[0, :] -= drop
+        heights[-1, :] -= drop
+        heights[:, 0] -= drop
+        heights[:, -1] -= drop
+        ys = heights
+        xx, zz = np.meshgrid(gx - x0, gz - z0)  # MeshData is relative to the node's corner
+        positions = np.stack([xx.ravel(), ys.ravel(), zz.ravel()], axis=1).astype(np.float32)
+        dy_dz, dy_dx = np.gradient(ys, gz - z0, gx - x0)
+        normals = np.stack([-dy_dx, np.ones_like(ys), -dy_dz], axis=-1)
+        normals /= np.linalg.norm(normals, axis=-1, keepdims=True)
+        normals = normals.reshape(-1, 3).astype(np.float32)
+        colors = np.tile(np.float32(GREY), (len(positions), 1))
+        k = N + 2
+        a0 = (np.arange(k)[:, None] * (k + 1) + np.arange(k)[None, :]).ravel()
+        b0 = a0 + 1
+        c0i = a0 + (k + 1)
+        d0 = c0i + 1
+        faces = np.concatenate([np.stack([a0, c0i, b0], 1), np.stack([b0, c0i, d0], 1)]).astype(np.uint32)
+        # MeshData.indices is the flat list of indices, as manifoldx's streamer packs it (a third of a
+        # 2-D triangle list would be drawn if it were not).
+        return MeshData(positions=positions, normals=normals, colors=colors, indices=faces.ravel(),
+                        surfaces=np.zeros(len(positions), np.int32))
+
+
+def _bilinear(a: np.ndarray, v: np.ndarray, u: np.ndarray) -> np.ndarray:
+    """Sample a grid at fractional row v and column u, clamped to its cells."""
+    rows, cols = a.shape
+    v = np.clip(v, 0.0, rows - 1.0)
+    u = np.clip(u, 0.0, cols - 1.0)
+    i0 = np.floor(v).astype(np.int32)
+    j0 = np.floor(u).astype(np.int32)
+    i1 = np.minimum(i0 + 1, rows - 1)
+    j1 = np.minimum(j0 + 1, cols - 1)
+    ti = (v - i0)[:, None]
+    tj = (u - j0)[None, :]
+    top = a[i0][:, j0] * (1 - tj) + a[i0][:, j1] * tj
+    bottom = a[i1][:, j0] * (1 - tj) + a[i1][:, j1] * tj
+    return top * (1 - ti) + bottom * ti

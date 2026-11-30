@@ -1,0 +1,74 @@
+"""The terrain answers heights and builds a node the streamer can draw."""
+
+import numpy as np
+
+from contravia.stream.ctr import Writer
+from contravia.stream.world import GREY, Terrain
+
+
+def terrain(tmp_path, rows=64, cols=80):
+    """A small packed island at 90 m: a plateau at 20 m, a 70 m hill and the sea around it."""
+    h = np.zeros((rows, cols), np.int16)
+    h[8:56, 8:72] = 200
+    h[20:36, 24:44] = 700
+    mips = [h]
+    while len(mips) < 4:
+        a = mips[-1]
+        r, c = a.shape[0] // 2, a.shape[1] // 2
+        mips.append(np.round(a[:2 * r, :2 * c].reshape(r, 2, c, 2).mean(axis=(1, 3))).astype(np.int16))
+    path = tmp_path / "island.ctr"
+    Writer((0.0, 0.0), 90.0, mips).run(path, jobs=1)
+    return Terrain(path, cell=90.0, levels=4)
+
+
+def test_height_is_bilinear_from_the_finest_level(tmp_path):
+    t = terrain(tmp_path)
+    try:
+        assert float(t.height(90.0 * 10, 90.0 * 10)) == 20.0
+        assert float(t.height(90.0 * 30, 90.0 * 30)) == 70.0
+        # outside the packed grid there is sea, not a missing value
+        assert float(t.height(-10_000.0, -10_000.0)) == 0.0
+        mid = float(t.height(np.array([90.0 * 10]), np.array([90.0 * 3]))[0])
+        assert 0.0 <= mid <= 70.0
+    finally:
+        t.close()
+
+
+def test_a_node_mesh_sits_on_the_heights_and_has_an_apron(tmp_path):
+    t = terrain(tmp_path)
+    try:
+        mesh = t.mesh(0, 24, 20)  # a 90 m node over the hill
+        x0, z0, side = t.node_box(0, 24, 20)
+        assert side == 90.0
+        assert len(mesh.positions) == (16 + 3) ** 2
+        assert mesh.indices.ndim == 1 and mesh.indices.size == 3 * (16 + 2) ** 2 * 2
+        assert mesh.surfaces is not None and len(mesh.surfaces) == len(mesh.positions)
+        assert mesh.indices.max() < len(mesh.positions)
+        assert np.allclose(np.linalg.norm(mesh.normals, axis=1), 1.0, atol=1e-5)
+        assert np.all(mesh.colors == np.float32(GREY))
+        # the 17 x 17 inner samples are the terrain under them
+        inner = mesh.positions.reshape(19, 19, 3)[1:-1, 1:-1]
+        # mesh positions are node-relative; the height query takes world coordinates
+        world_x = inner[..., 0].ravel() + x0
+        world_z = inner[..., 2].ravel() + z0
+        assert np.allclose(inner[..., 1].ravel(), t.height(world_x, world_z), atol=1e-4)
+        # the apron hangs below the border, so a LOD seam has no hole
+        ys = mesh.positions.reshape(19, 19, 3)[..., 1]
+        assert ys[0].mean() < ys[1].mean()
+        assert ys[-1].mean() < ys[-2].mean()
+    finally:
+        t.close()
+
+
+def test_the_tree_exists_inside_the_island_and_not_outside(tmp_path):
+    t = terrain(tmp_path)
+    try:
+        assert t.exists(0, 10, 10)
+        assert t.exists(3, 0, 0)  # the root reaches it
+        assert not t.exists(0, 10_000, 10_000)
+        assert t.error(0) < t.error(5)
+        assert 0 <= t.mip(90.0) <= t.store.nlevels - 1
+        assert t.mip(90_000.0) == t.store.nlevels - 1
+        assert 0 <= t.centre[0] <= 80 * 90
+    finally:
+        t.close()

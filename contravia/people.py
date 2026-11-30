@@ -21,12 +21,15 @@ over the pixels the old one leaves (manifoldx's Fade), since a mesh cannot be sw
 Spec: docs/superpowers/specs/2026-11-22-pedestrians-in-game-design.html.
 """
 
+import weakref
 from collections import deque
 from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass
 from time import perf_counter
 
 import numpy as np
+from manifoldx.components import Component
+from manifoldx.types import Float
 
 from contravia import kept as keep
 from contravia.garage import Builder
@@ -415,20 +418,27 @@ FIELDS = (("alive", bool), ("leaving", bool), ("lane", np.int64), ("local", np.i
           ("t0", float), ("fading", bool), ("tall", float), ("wide", float))
 
 
+class Person(Component):
+    """One walker's row: the index of the pool's body it draws."""
+
+    k: Float
+
+
+_PERSON = weakref.WeakKeyDictionary()  # engine -> the class the engine registered, one name per engine
+
+
 class Crowd:
     """The walkers of the cells drawn in full: where they are, what they play, and their entities."""
 
     def __init__(self, engine, city, q=None, seed: int = 0):
         import manifoldx as mx
-        from manifoldx.components import Component, Transform
+        from manifoldx.components import Transform
         from manifoldx.resources import StandardMaterial
-        from manifoldx.types import Float
 
-        class Person(Component):
-            k: Float  # the walker this entity draws
-
-        Person = engine.component(Person)  # registered now: the system below queries it before any person exists
-        self.engine, self.city, self.Person = engine, city, Person
+        person = _PERSON.get(engine)
+        if person is None:  # one registration per engine: the native World keys a component by its name
+            person = _PERSON[engine] = engine.component(Person)
+        self.engine, self.city, self.Person = engine, city, person
         self.material = StandardMaterial("#ffffff", roughness=0.8, vertex_colors=True, faded=True, paletted=True)
         self._pool = ThreadPoolExecutor(1, thread_name_prefix="lanes")
         self._pending: dict[tuple[int, int], Future] = {}
@@ -447,11 +457,11 @@ class Crowd:
         self.configure(q) if q is not None else self._sized(self.cap)
 
         def move(qr, dt: float):
-            k = np.rint(qr[Person].k.data[:, 0]).astype(np.int64)
+            k = np.rint(qr[person].k.data[:, 0]).astype(np.int64)
             qr[Transform].pos = self.pos[k]
             qr[Transform].rot = self.rot[k]
 
-        move.__annotations__ = {"qr": mx.Query[Transform, Person], "dt": float}
+        move.__annotations__ = {"qr": mx.Query[Transform, person], "dt": float}
         engine.system(move)
 
     # -- sizes and knobs

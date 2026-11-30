@@ -1,0 +1,9 @@
+{
+  "note": "contravia stream bench: three scenes of the streaming engine, rendered offscreen. `at` is LAT,LON. The map scene flies from `from_m` to `to_m` over `seconds`; ground puts the camera `height` metres up looking along `look` [dx, dz]; route drives `metres` straight from `at` along `heading` degrees. Every scene appends its frame times and its worst wait to bench/history.jsonl.",
+  "map": {"name": "the island from 300 km to 5 km", "screen": "map", "at": [23.135, -82.360],
+          "from_m": 300000, "to_m": 5000, "seconds": 15},
+  "ground": {"name": "the Malecón at 2 m", "screen": "ground", "at": [23.1439, -82.3640],
+             "height": 2.0, "look": [1, 0], "seconds": 10},
+  "route": {"name": "a 300 m drive along the coast", "screen": "drive", "at": [23.1439, -82.3640],
+            "heading": 0, "metres": 300, "seconds": 15}
+}
