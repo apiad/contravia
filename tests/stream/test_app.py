@@ -11,7 +11,7 @@ pytest.importorskip("manifoldx._core_native")
 from contravia.stream.ctr import Writer
 
 
-def packed(tmp_path, rows=64, cols=80):
+def packed(tmp_path, rows=64, cols=80, wood=False):
     """A small packed island at 90 m: a plateau at 20 m, a 70 m hill and the sea around it."""
     h = np.zeros((rows, cols), np.int16)
     h[8:56, 8:72] = 200
@@ -21,7 +21,10 @@ def packed(tmp_path, rows=64, cols=80):
         a = mips[-1]
         r, c = a.shape[0] // 2, a.shape[1] // 2
         mips.append(np.round(a[:2 * r, :2 * c].reshape(r, 2, c, 2).mean(axis=(1, 3))).astype(np.int16))
-    Writer((0.0, 0.0), 90.0, mips).run(tmp_path / "island.ctr", jobs=1)
+    classes = [np.where(m > 0, 30, 0).astype(np.uint8) for m in mips]
+    if wood:
+        classes[0][12:20, 12:20] = 10  # woods where the car starts, around (1300, 1400)
+    Writer((0.0, 0.0), 90.0, mips, classes).run(tmp_path / "island.ctr", jobs=1)
     return tmp_path
 
 
@@ -129,3 +132,20 @@ def test_the_stream_command_selects_the_native_engine(monkeypatch):
     monkeypatch.setenv("CONTRAVIA_CORE", "python")
     assert cli.select_core() == "python"
     assert os.environ["MANIFOLDX_CORE"] == "python"
+
+
+def test_the_trees_grow_on_the_drawn_nodes(tmp_path, monkeypatch):
+    mx = native(monkeypatch)
+    from contravia.stream.entry import StreamApp
+
+    engine = mx.Engine("stream", width=160, height=90)
+    app = StreamApp(engine, packed(tmp_path, wood=True), at=(1300.0, 1400.0))
+    try:
+        for _ in range(90):
+            engine.render_frame(supersample=1)
+        counts = app.forest.counts()
+        assert counts["trees"] > 0
+        assert counts["waiting"] < 30  # bakes and spawns still in flight, but no backlog
+        assert app.forest.stands
+    finally:
+        app.close()
