@@ -55,6 +55,26 @@ def test_the_cover_classes_round_trip_at_every_level(tmp_path):
         store.close()
 
 
+def test_the_minority_class_round_trips_at_every_level(tmp_path):
+    mips = pyramid(levels=3)
+    classes = [np.where(m > 0, 30, 0).astype(np.uint8) for m in mips]
+    minors = [np.where(m > 0, 0, 0).astype(np.uint8) for m in mips]
+    minors[0][25:35, 25:40] = ((2 + 1) << 4) | 5  # crops, a third of the cell
+    minors[1][12:18, 12:20] = ((5 + 1) << 4) | 15  # built-up
+    path = tmp_path / "mixed.ctr"
+    Writer((0.0, 0.0), 90.0, mips, classes, minors).run(path, jobs=1)
+    store = Store(path)
+    try:
+        for level, want in enumerate(minors):
+            rows, cols = store.dims(level)
+            got = store.minority(level, 0, 0, rows, cols)
+            assert np.array_equal(got, want[:rows, :cols]), f"level {level} differs"
+        assert store.minority(0, 25, 25, 26, 26)[0, 0] == 0x35
+        assert not store.minority(0, 0, 0, 20, 20).any()  # sea cells carry none
+    finally:
+        store.close()
+
+
 def test_a_file_without_classes_reads_zeros(tmp_path):
     mips = pyramid(levels=2)
     path = tmp_path / "plain.ctr"

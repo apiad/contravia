@@ -22,7 +22,7 @@ from contravia.car import CarState, Driven
 from contravia.geo import to_local
 from contravia.input import Driver
 from contravia.rules import handling
-from contravia.stream.layers import REGISTERED, TERRAIN, Layers
+from contravia.stream.layers import COVER, REGISTERED, TERRAIN, Layers
 from contravia.stream.materials import sea_material, sea_mesh
 from contravia.stream.world import Terrain
 
@@ -50,7 +50,7 @@ class StreamApp:
         self.data = Path(data)
         self.terrain = Terrain(self.data / "island.ctr")
         self.layers = Layers(REGISTERED, layers)
-        self.material = StandardMaterial("#ffffff", roughness=0.95, vertex_colors=True, faded=True)
+        self.material = StandardMaterial("#ffffff", roughness=0.95, vertex_colors=True, faded=True, detail=True)
         self.streamer = None
         self.sea = None
         self._show_streamer()
@@ -111,9 +111,14 @@ class StreamApp:
             return
         self.streamer = QuadStreamer(
             self.engine, self.terrain.cell, self.terrain.origin, self.terrain.levels,
-            self.terrain.exists, self.terrain.mesh, error=self.terrain.error, tau=TAU,
+            self.terrain.exists, self._node, error=self.terrain.error, tau=TAU,
             workers="thread", builders=2, material=self.material, crossfade=0.25, focus_radius=600.0,
         )
+
+    def _node(self, level: int, a: int, b: int):
+        """A node's mesh: the cover's tones and materials only while that layer is on."""
+        return self.terrain.mesh(level, a, b, cover=self.layers.enabled(COVER))
+
 
     def _show_sea(self) -> None:
         """Spawn the sea plane while the terrain layer is on, or destroy it with the layer."""
@@ -151,7 +156,7 @@ class StreamApp:
         self._publish()
 
     def waiting(self) -> bool:
-        """Whether the camera's nodes are still building or uploading."""
+        """Whether the camera's nodes or trees are still building."""
         return self.streamer is not None and not self.streamer.settled
 
     # ------------------------------------------------------------ the frame
