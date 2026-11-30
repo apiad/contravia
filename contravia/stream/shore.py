@@ -73,6 +73,16 @@ def band(terrain, x0: float, z0: float, side: float, step: float = STEP) -> dict
     sea = np.maximum(h, bank) < SEA
     if not sea.any():
         return None
+    # the profiles' d is capped at REACH, so it cannot say which nodes are past the band: grow the water
+    # mask by the band's width instead, which is exact on this grid
+    near = sea.copy()
+    for _ in range(int(np.ceil(rules.REACH / step))):
+        grown = near.copy()
+        grown[1:] |= near[:-1]
+        grown[:-1] |= near[1:]
+        grown[:, 1:] |= near[:, :-1]
+        grown[:, :-1] |= near[:, 1:]
+        near = grown
     water = getattr(terrain, "water", None)
     s = inland = None
     if water is not None:
@@ -126,7 +136,7 @@ def band(terrain, x0: float, z0: float, side: float, step: float = STEP) -> dict
     rgb = (rules.colours(d, base, rough, deep) * w[..., None]).sum(axis=-2)
     # the node's own window: the margin stays out of the mesh
     c = slice(m, m + n + 1)
-    x, z, d, y, out, rgb, types = (a[c, c] for a in (x, z, d, y, out, rgb, types))
+    x, z, d, y, out, rgb, types, near = (a[c, c] for a in (x, z, d, y, out, rgb, types, near))
     sz, sx = np.gradient(y, step)
     nrm = np.stack([-sx, np.ones_like(sx), -sz], axis=-1)
     nrm /= np.linalg.norm(nrm, axis=-1, keepdims=True)
@@ -134,7 +144,7 @@ def band(terrain, x0: float, z0: float, side: float, step: float = STEP) -> dict
     k = n + 1
     a0 = (np.arange(n)[:, None] * k + np.arange(n)[None, :]).ravel()
     faces = np.concatenate([np.stack([a0, a0 + k, a0 + 1], 1), np.stack([a0 + 1, a0 + k, a0 + k + 1], 1)])
-    inside = np.abs(d).ravel() <= rules.REACH + step  # the band and a ring, so its edge is not ragged
+    inside = near.ravel()  # the band and a ring, so its edge is not ragged
     faces = faces[keep[faces].all(axis=1) & inside[faces].any(axis=1)]
     if not len(faces):
         return None
@@ -144,4 +154,5 @@ def band(terrain, x0: float, z0: float, side: float, step: float = STEP) -> dict
     remap[used] = np.arange(len(used))
     return {"positions": np.stack([x.ravel()[used] - x0, y.ravel()[used], z.ravel()[used] - z0], axis=1),
             "normals": nrm.reshape(-1, 3)[used], "colors": rgb.reshape(-1, 3)[used].astype(np.float32),
-            "faces": remap[faces].ravel().astype(np.uint32), "types": types.ravel()[used]}
+            "faces": remap[faces].ravel().astype(np.uint32), "types": types.ravel()[used],
+            "d": d.ravel()[used]}

@@ -41,7 +41,7 @@ def test_a_beach_a_cliff_and_a_mangrove(tmp_path):
     terrain = Terrain(island(tmp_path), cell=200.0)
     terrain.coast = Coast({"beach": shapely.box(-100, 1650, 1000, 1950)})
     try:
-        beach = band(terrain, 0.0, 1600.0, 200.0)
+        beach = band(terrain, 400.0, 1600.0, 200.0)
         cliff = band(terrain, 1000.0, 1600.0, 200.0)
         mangrove = band(terrain, 2000.0, 1600.0, 200.0)
         assert beach is not None and cliff is not None and mangrove is not None
@@ -54,6 +54,8 @@ def test_a_beach_a_cliff_and_a_mangrove(tmp_path):
             assert b["positions"][:, 0].min() >= -1e-3 and b["positions"][:, 0].max() <= 201
             assert b["positions"][:, 2].min() >= -1e-3 and b["positions"][:, 2].max() <= 201
             assert b["faces"].max() < len(b["positions"])
+            # the band is the strip near the water, not the node: the coast runs along x, so z stays narrow
+            assert b["positions"][:, 2].max() - b["positions"][:, 2].min() < 130
     finally:
         terrain.close()
 
