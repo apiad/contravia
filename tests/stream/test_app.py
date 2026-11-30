@@ -106,7 +106,7 @@ def test_the_camera_flies_up_to_the_map_and_down_to_the_ground(tmp_path, monkeyp
             if app.flight is None:
                 break
         assert app.mode == "map" and app.map is not None
-        assert rising[-1] > low and rising[-1] > 100_000.0  # the whole island from the map's height
+        assert rising[-1] > low and 150.0 < rising[-1] <= 250.0  # the map over the car, 200 m up
         assert any(low < h < rising[-1] for h in rising)  # one movement, not a cut
         here = (app.map.x, app.map.z)
         app._fly_down()
