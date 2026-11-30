@@ -16,13 +16,14 @@ from pathlib import Path
 
 import numpy as np
 
-from contravia import mapview
+from contravia import flight, mapview
 from contravia.camera import chase
 from contravia.car import CarState, Driven
 from contravia.geo import to_local
 from contravia.input import Driver
 from contravia.rules import handling
 from contravia.stream.layers import REGISTERED, TERRAIN, Layers
+from contravia.stream.materials import sea_material, sea_mesh
 from contravia.stream.world import Terrain
 
 CAPITOLIO = (23.13528, -82.35972)  # where a run starts unless --at says otherwise
@@ -51,7 +52,9 @@ class StreamApp:
         self.layers = Layers(REGISTERED, layers)
         self.material = StandardMaterial("#ffffff", roughness=0.95, vertex_colors=True, faded=True)
         self.streamer = None
+        self.sea = None
         self._show_streamer()
+        self._show_sea()
         # the car: the game's own model and handling, on the terrain as its ground
         self.model = build_car(CarParams())
         x, z = self._position(at)
@@ -72,6 +75,7 @@ class StreamApp:
         self.overlay_on = True
         self._overlay_panel = None
         self.camera_override = None  # (eye, target, far), for a scene that frames the island itself
+        self.flight = None  # the camera flying between the chase camera and the map (contravia/flight.py)
         self._last = None
         self.fps = 0.0
         self._frame = 0
@@ -111,6 +115,19 @@ class StreamApp:
             workers="thread", builders=2, material=self.material, crossfade=0.25, focus_radius=600.0,
         )
 
+    def _show_sea(self) -> None:
+        """Spawn the sea plane while the terrain layer is on, or destroy it with the layer."""
+        from manifoldx.components import Material, Mesh, Transform
+
+        if self.sea is not None:
+            self.sea.destroy()
+            self.sea = None
+        if not self.layers.enabled(TERRAIN):
+            return
+        cx, cz = self.terrain.centre
+        self.sea = self.engine.spawn(Mesh(sea_mesh()), Material(sea_material()),
+                                     Transform(pos=(cx, 0.0, cz)))
+
     def _layers_event(self, payload) -> None:
         """`manifoldx emit layers terrain=0` or `{"only": "none"}`: switch the systems while playing."""
         if not isinstance(payload, dict):
@@ -121,6 +138,7 @@ class StreamApp:
             if name in self.layers.on:
                 self.layers.on[name] = bool(int(value))
         self._show_streamer()
+        self._show_sea()
         self._publish()
 
     def _toggle_layer(self, number: int) -> None:
@@ -129,6 +147,7 @@ class StreamApp:
             return
         self.layers.toggle(name)
         self._show_streamer()
+        self._show_sea()
         self._publish()
 
     def waiting(self) -> bool:
@@ -152,13 +171,10 @@ class StreamApp:
             if inp.just_pressed(str(number)):
                 self._toggle_layer(number)
         if inp.just_pressed("m"):
-            self.mode = "map" if self.mode == "drive" else "drive"
-            if self.mode == "map":
-                self.map = mapview.MapCam(self.car.x, self.car.z, MAP_FALLBACK, 0.0)
-            else:
-                self._drop_car()
-            self._publish()
-        if self.mode == "map":
+            self._toggle_map()
+        if self.flight is not None:
+            self._flight_frame(dt)
+        elif self.mode == "map":
             self._map_frame(dt)
         else:
             self._drive_frame(dt)
@@ -227,9 +243,7 @@ class StreamApp:
             self.map = mapview.MapCam(self.map.x + move[0] * step, self.map.z + move[1] * step,
                                       self.map.h, self.map.yaw)
         if inp.just_pressed("g") or inp.just_pressed("Enter"):
-            self.mode = "drive"
-            self._drop_car()
-            self._publish()
+            self._fly_down()
             return
         eye, target = mapview.pose(self.map)
         far, _ = mapview.far_and_fog(self.map)
@@ -238,12 +252,66 @@ class StreamApp:
         if self.streamer is not None:
             self.streamer.focus(self.map.x, self.map.z, self.map.h)
 
-    def _drop_car(self) -> None:
-        """Put the car under the map's centre, on the decoded ground, facing where the map looks."""
-        from manifoldx.modeling.assets.car import place_car
+    # ------------------------------------------------------------ the camera's flights
 
+    def _toggle_map(self) -> None:
+        """`M`: fly from the chase camera up to the map, or from the map down to the ground under it."""
+        if self.flight is not None:
+            return  # one flight at a time: a key that would reverse it waits until it lands
+        if self.mode == "map":
+            self._fly_down()
+        else:
+            self._fly_up()
+
+    def _fly_up(self) -> None:
+        """Open the map over the car and fly the camera up to it: it never waits for the ground."""
+        self.mode = "map"
+        self.map = mapview.MapCam(self.car.x, self.car.z, MAP_FALLBACK, 0.0)
+        self.flight = flight.up((self.eye.copy(), self.target.copy()), mapview.pose(self.map))
+        self._publish()
+
+    def _fly_down(self) -> None:
+        """Leave the map for the ground under its centre: the camera descends and the car goes down on landing."""
         x, z = self.map.x, self.map.z
         yaw = -math.pi / 2 - self.map.yaw
+        car = CarState(x, z, yaw, 0.0, float(self.terrain.height(x, z)))
+        _, eye, target = chase(None, car, 0.0, self.terrain)
+        self.flight = flight.down(mapview.pose(self.map), (eye, target), (x, z))
+        self._yaw = yaw
+        self.mode = "drive"
+        self.map = None
+        self._publish()
+
+    def _flight_frame(self, dt: float) -> None:
+        """This frame's pose on the flight; a descent slows while the ground under it is still building."""
+        f = self.flight
+        end = mapview.pose(self.map) if f.dest is None and self.map is not None else None
+        ready = f.dest is None or self.streamer is None or self.streamer.settled
+        self.flight = flight.step(f, dt, ready=ready)
+        eye, target = self.flight.pose(end)
+        eye[1] = max(float(eye[1]), float(self.terrain.height(eye[0], eye[2])) + 1.5)
+        view = flight.view((eye, target))
+        far, _ = mapview.far_and_fog(view)
+        self._place_camera(eye, target, max(far, FAR_DRIVE))
+        self.engine.camera.vertical_scale = mapview.exaggeration(max(view.h, 1.0))
+        if self.streamer is not None:
+            self.streamer.focus(float(eye[0]), float(eye[2]), float(eye[1]))
+        if self.flight.done:
+            if self.flight.dest is None:
+                self.flight = None
+            else:
+                dest, self.flight = self.flight.dest, None
+                self._place_car(dest[0], dest[1], self._yaw)
+                self._publish()
+
+    def _drop_car(self) -> None:
+        """Put the car under the map's centre, on the decoded ground, facing where the map looks."""
+        self._place_car(self.map.x, self.map.z, -math.pi / 2 - self.map.yaw)
+
+    def _place_car(self, x: float, z: float, yaw: float) -> None:
+        """Stand the car on the decoded ground at (x, z) and let the chase camera start from there."""
+        from manifoldx.modeling.assets.car import place_car
+
         y = float(self.terrain.height(x, z))
         self.driven.place(x, z, yaw, y)
         self.car = self.driven.state
@@ -346,6 +414,9 @@ class StreamApp:
             "y": round(self.car.y, 2), "speed": round(self.car.speed, 2), "fps": round(self.fps, 1),
             "nodes": len(drawn), "by_level": {str(k): v for k, v in sorted(by_level.items())},
             "layers": self.layers.state(), "waiting": self.waiting(),
+            "flight": None if self.flight is None else {
+                "dest": None if self.flight.dest is None else [round(v, 2) for v in self.flight.dest],
+                "done": round(self.flight.s, 3)},
             "map": None if self.map is None else {"x": round(self.map.x, 2), "z": round(self.map.z, 2),
                                                   "h": round(self.map.h, 2)},
         }
@@ -355,6 +426,9 @@ class StreamApp:
         if getattr(self, "_closed", False):
             return
         self._closed = True
+        if self.sea is not None:
+            self.sea.destroy()
+            self.sea = None
         if self.streamer is not None:
             self.streamer.close()
             self.streamer = None

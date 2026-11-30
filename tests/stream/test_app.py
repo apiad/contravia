@@ -71,11 +71,49 @@ def test_the_map_opens_on_the_native_engine(tmp_path, monkeypatch):
             engine.render_frame(supersample=1)
         except NotImplementedError as error:  # the pinned manifoldx predates the native vertical scale
             pytest.skip(str(error))
-        for _ in range(2):
+        for _ in range(600):  # the first node lands in a build: the map is never drawn empty
             engine.render_frame(supersample=1)
+            if app.streamer is not None and app.streamer.drawn():
+                break
         assert app.mode == "map"
         assert engine.camera.vertical_scale > 1.0
         assert app.streamer is not None and app.streamer.drawn()
+    finally:
+        app.close()
+
+
+def test_the_camera_flies_up_to_the_map_and_down_to_the_ground(tmp_path, monkeypatch):
+    mx = native(monkeypatch)
+    from contravia.stream.entry import StreamApp
+
+    engine = mx.Engine("stream", width=160, height=90)
+    app = StreamApp(engine, packed(tmp_path), at=(1300.0, 1400.0))
+    try:
+        for _ in range(5):
+            engine.render_frame(supersample=1)
+        low = float(app.eye[1])
+        engine.input._record_key_down("m", ())  # as the window reports it
+        engine.render_frame(supersample=1)
+        engine.input._record_key_up("m", ())
+        assert app.flight is not None and app.mode == "map"
+        rising = []
+        for _ in range(600):
+            engine.render_frame(supersample=1)
+            rising.append(float(app.eye[1]))
+            if app.flight is None:
+                break
+        assert app.mode == "map" and app.map is not None
+        assert rising[-1] > low and rising[-1] > 100_000.0  # the whole island from the map's height
+        assert any(low < h < rising[-1] for h in rising)  # one movement, not a cut
+        here = (app.map.x, app.map.z)
+        app._fly_down()
+        for _ in range(600):
+            engine.render_frame(supersample=1)
+            if app.flight is None:
+                break
+        assert app.flight is None and app.mode == "drive"
+        assert math.hypot(app.car.x - here[0], app.car.z - here[1]) < 1.0  # the car went down where the map was
+        assert abs(app.car.y - float(app.terrain.height(app.car.x, app.car.z))) < 0.1
     finally:
         app.close()
 

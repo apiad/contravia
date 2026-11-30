@@ -10,6 +10,11 @@ Sampling is bilinear at world positions, and every node's edge samples the same 
 two nodes of one level meet exactly. A seam between two levels is covered by a narrow apron each node
 hangs outside its border, a few metres below it: a heightfield's LOD seam is a vertical gap, and the
 apron fills it from underneath.
+
+The mesh is the ground above the sea and nothing under it: each triangle that crosses the water level is
+cut exactly where it crosses it, so the shore is the line where the relief meets the water and not a
+staircase of whole cells. Each vertex takes the flat tone of the cover class under it (slice 2 brings the
+materials), read from the same level of the pyramid as its heights.
 """
 
 from __future__ import annotations
@@ -19,19 +24,21 @@ import math
 import numpy as np
 from manifoldx.streaming import MeshData
 
+from contravia.rules.ground import SEA
 from contravia.stream.ctr import Store
+from contravia.stream.materials import tone_table
 
 N = 16  # quads across a node: 17 samples each way, plus the apron
 APRON = 32.0  # metres: how far a node's apron reaches outside its border
 MIN_DROP, MAX_DROP = 3.0, 40.0  # metres a node's apron hangs below it
-GREY = (0.55, 0.55, 0.55)  # the flat tone slice 0 draws: no materials, no cover, no sea
 
 
 class Terrain:
     """The packed island: a height query, the node grid, and the tree the streamer walks."""
 
-    def __init__(self, path, cell: float = 200.0, levels: int = 13):
+    def __init__(self, path, cell: float = 200.0, levels: int = 13, when=None):
         self.store = Store(path)
+        self.tone = tone_table(when)
         self.cell, self.levels = float(cell), int(levels)
         self.ox, self.oz = self.store.ox, self.store.oz
         self.step = self.store.step
@@ -122,8 +129,10 @@ class Terrain:
         sample = max(side / N, self.step)
         return min(self.store.nlevels - 1, max(0, math.floor(math.log2(sample / self.step) + 1e-9)))
 
-    def mesh(self, level: int, a: int, b: int) -> MeshData:
-        """The node's mesh relative to its corner: a bilinear grid, its normals, and a dropped apron."""
+    def mesh(self, level: int, a: int, b: int) -> MeshData | None:
+        """The node's mesh relative to its corner: a bilinear grid, its normals, and a dropped apron.
+
+        None when every triangle of it is under the sea: the streamer keeps the square as an empty cell."""
         x0, z0, side = self.node_box(level, a, b)
         level_of_mip = self.mip(side)
         step = self.step * (1 << level_of_mip)
@@ -145,9 +154,12 @@ class Terrain:
         c1 = min(cols, math.ceil(u.max()) + 1)
         if r1 <= r0 or c1 <= c0:
             heights = np.zeros((N + 3, N + 3), np.float32)
+            codes = np.zeros((N + 3, N + 3), np.uint8)
         else:
             window = self.store.window(level_of_mip, r0, c0, r1, c1).astype(np.float32) / 10.0
             heights = _bilinear(window, v - r0, u - c0)
+            classes = self.store.classes(level_of_mip, r0, c0, r1, c1)
+            codes = _nearest(classes, v - r0, u - c0)
         # The apron: the outer ring drops, so a level's seam has no vertical gap to see through.
         drop = min(MAX_DROP, max(MIN_DROP, self.error(level)))
         heights[0, :] -= drop
@@ -161,17 +173,20 @@ class Terrain:
         normals = np.stack([-dy_dx, np.ones_like(ys), -dy_dz], axis=-1)
         normals /= np.linalg.norm(normals, axis=-1, keepdims=True)
         normals = normals.reshape(-1, 3).astype(np.float32)
-        colors = np.tile(np.float32(GREY), (len(positions), 1))
+        colors = self.tone[codes].reshape(-1, 3).astype(np.float32)
         k = N + 2
         a0 = (np.arange(k)[:, None] * (k + 1) + np.arange(k)[None, :]).ravel()
         b0 = a0 + 1
         c0i = a0 + (k + 1)
         d0 = c0i + 1
         faces = np.concatenate([np.stack([a0, c0i, b0], 1), np.stack([b0, c0i, d0], 1)]).astype(np.uint32)
+        at, faces = clip({"positions": positions, "normals": normals, "colors": colors}, faces, SEA)
+        if not len(faces):
+            return None  # open sea: the water plane draws it, and the streamer keeps an empty cell
         # MeshData.indices is the flat list of indices, as manifoldx's streamer packs it (a third of a
         # 2-D triangle list would be drawn if it were not).
-        return MeshData(positions=positions, normals=normals, colors=colors, indices=faces.ravel(),
-                        surfaces=np.zeros(len(positions), np.int32))
+        return MeshData(positions=at["positions"], normals=at["normals"], colors=at["colors"],
+                        indices=faces.ravel(), surfaces=np.zeros(len(at["positions"]), np.int32))
 
 
 def _bilinear(a: np.ndarray, v: np.ndarray, u: np.ndarray) -> np.ndarray:
@@ -188,3 +203,53 @@ def _bilinear(a: np.ndarray, v: np.ndarray, u: np.ndarray) -> np.ndarray:
     top = a[i0][:, j0] * (1 - tj) + a[i0][:, j1] * tj
     bottom = a[i1][:, j0] * (1 - tj) + a[i1][:, j1] * tj
     return top * (1 - ti) + bottom * ti
+
+
+def clip(at: dict[str, np.ndarray], faces: np.ndarray, level: float) -> tuple[dict, np.ndarray]:
+    """The triangles that stand at or above `level`, cut exactly where their edges cross it.
+
+    `at` maps a vertex attribute to an (n, k) array; a vertex on the cut interpolates every attribute
+    along its edge, so the ground's colour and normal continue to the waterline. Triangles wholly under
+    the level go, and the rest keep their winding."""
+    pos = at["positions"]
+    tri = pos[faces]
+    above = tri[:, :, 1] >= level
+    count = above.sum(axis=1)
+    solid = faces[count == 3]
+    cut = np.flatnonzero((count > 0) & (count < 3))
+    if not len(cut):
+        return at, solid
+    sub = faces[cut]
+    inside = above[cut]
+    nxt = np.array([1, 2, 0])
+    v = {k: a[sub] for k, a in at.items()}
+    y = v["positions"][..., 1]
+    dy = v["positions"][:, nxt, 1] - y
+    t = np.divide(level - y, dy, out=np.zeros_like(dy), where=np.abs(dy) > 1e-12)
+    cross = inside != inside[:, nxt]
+    cand = {}
+    for k, a in v.items():
+        edge = a + (a[:, nxt] - a) * t[..., None]
+        cand[k] = np.stack([a[:, 0], edge[:, 0], a[:, 1], edge[:, 1], a[:, 2], edge[:, 2]], axis=1)
+    keep = np.stack([inside[:, 0], cross[:, 0], inside[:, 1], cross[:, 1],
+                     inside[:, 2], cross[:, 2]], axis=1)
+    order = np.argsort(~keep, axis=1, kind="stable")
+    size = keep.sum(axis=1)
+    start = len(pos)
+    big = {k: np.concatenate([a, np.take_along_axis(
+        cand[k], order[:, :4, None], axis=1).reshape(-1, a.shape[1])]) for k, a in at.items()}
+    norm = np.linalg.norm(big["normals"][start:], axis=1, keepdims=True)
+    big["normals"][start:] /= np.maximum(norm, 1e-9)
+    base = start + 4 * np.arange(len(cut))
+    three = np.stack([base, base + 1, base + 2], axis=1)
+    four = size == 4
+    more = np.stack([base[four], base[four] + 2, base[four] + 3], axis=1)
+    return big, np.concatenate([solid, three, more]).astype(np.uint32)
+
+
+def _nearest(a: np.ndarray, v: np.ndarray, u: np.ndarray) -> np.ndarray:
+    """The nearest sample of a grid at fractional row v and column u (a categorical field stays whole)."""
+    rows, cols = a.shape
+    i = np.clip(np.rint(np.atleast_1d(v)).astype(np.int32), 0, rows - 1)
+    j = np.clip(np.rint(np.atleast_1d(u)).astype(np.int32), 0, cols - 1)
+    return a[np.ix_(i, j)]
