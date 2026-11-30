@@ -124,11 +124,11 @@ def blur(a: np.ndarray, k: int) -> np.ndarray:
     return a
 
 
-def signed(sea: np.ndarray) -> np.ndarray:
+def signed(sea: np.ndarray, step: float = STEP) -> np.ndarray:
     """Each node's signed distance to the waterline between sea and land nodes, capped at REACH: positive on
     land, negative at sea, half a step at the nodes either side of it, smoothed over three nodes."""
-    land_d = np.minimum(distance(sea), REACH + STEP) - STEP / 2
-    sea_d = np.minimum(distance(~sea), REACH + STEP) - STEP / 2
+    land_d = np.minimum(distance(sea, step), REACH + step) - step / 2
+    sea_d = np.minimum(distance(~sea, step), REACH + step) - step / 2
     d = np.where(sea, -sea_d, land_d)
     return np.clip(blur(d, 1), -REACH, REACH)
 

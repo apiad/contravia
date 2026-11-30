@@ -11,12 +11,15 @@ pack rounds metres to decimetres, the unit the format holds. It prints the size 
 total, and returns the same numbers, so a release can refuse a pack over the download ceiling.
 
 `cover.src`, when the built island has it, gives each land cell its WorldCover class (contravia.cover):
-the pack stores one class per level, the majority of the four under it, so the far ground colours itself
-from the level it already reads for its heights. Water is no class of the ground, since the sea draws it.
+the pack samples it over each cell of every level and stores the class that wins and, when there is a
+second, its class and share in one minority byte, so a node blends two tones instead of stepping between
+them and the far ground colours itself from the level it already reads for its heights. Water is no class
+of the ground, since the sea draws it.
 """
 
 from __future__ import annotations
 
+import math
 from pathlib import Path
 
 import numpy as np
@@ -114,37 +117,82 @@ def mosaic(provs: list[Province], origin: tuple[float, float], rows: int, cols: 
     return grid
 
 
-def cover_grid(cv: covermod.Cover | None, origin: tuple[float, float], rows: int, cols: int,
-               step: float, land: np.ndarray) -> np.ndarray:
-    """One WorldCover class per lattice cell, 0 over the sea, where the cover has no data and on water."""
-    out = np.zeros((rows, cols), np.uint8)
-    if cv is None:
-        return out
-    xs = origin[0] + np.arange(cols) * step
-    for r0 in range(0, rows, 256):
-        r1 = min(rows, r0 + 256)
-        zs = origin[1] + np.arange(r0, r1) * step
-        x, z = np.meshgrid(xs, zs)
-        codes = cv.sample(x, z)
-        codes[codes == 80] = 0  # water: the sea plane draws it, the ground keeps no tone
-        out[r0:r1] = np.where(land[r0:r1], codes, 0)
-    return out
+def cover_levels(cv: covermod.Cover | None, origin: tuple[float, float], step: float,
+                 shapes: list[tuple[int, int]], lands: list[np.ndarray],
+                 samples: int | None = None) -> tuple[list[np.ndarray], list[np.ndarray]]:
+    """The dominant class and the minority byte of every level, from samples of cover.src in each cell.
+
+    A cell is sampled `samples` x `samples` times, at the centre of an even split of its square, so a
+    cell that straddles two classes keeps both and the share of the second; by default a level gets
+    enough samples to see the 100 m cover cells inside it (two at 90 m, six from 3 km up). The minority byte packs the
+    second class's index into `cover.CLASSES` plus one in the high nibble and its share of the samples in
+    the low nibble; 0 means the cell has one class. The palette then blends the two tones instead of
+    stepping between them at a class boundary."""
+    classes, minors = [], []
+    for level, ((rows, cols), land) in enumerate(zip(shapes, lands, strict=True)):
+        cell = step * (1 << level)
+        k = samples or max(2, min(6, math.ceil(cell / 300.0)))
+        codes = np.zeros((rows, cols), np.uint8)
+        minor = np.zeros((rows, cols), np.uint8)
+        if cv is not None:
+            table = np.asarray(CLASSES, np.uint8)
+            xs = origin[0] + np.arange(cols) * cell
+            for r0 in range(0, rows, 256):
+                r1 = min(rows, r0 + 256)
+                zs = origin[1] + np.arange(r0, r1) * cell
+                x, z = np.meshgrid(xs, zs)
+                counts = np.zeros((len(CLASSES), r1 - r0, cols), np.uint8)
+                for dz in np.linspace(0.0, 1.0, k, endpoint=False) + 0.5 / k:
+                    for dx in np.linspace(0.0, 1.0, k, endpoint=False) + 0.5 / k:
+                        got = cv.sample(x + dx * cell, z + dz * cell)
+                        got[got == 80] = 0  # water: the sea plane draws it, the ground keeps no tone
+                        for i, code in enumerate(CLASSES):
+                            counts[i] += got == code
+                first = counts.argmax(axis=0)
+                top = np.take_along_axis(counts, first[None], axis=0)[0]
+                np.put_along_axis(counts, first[None], 0, axis=0)
+                second = counts.argmax(axis=0)
+                n2 = np.take_along_axis(counts, second[None], axis=0)[0]
+                share = np.clip(np.rint(n2 / float(k * k) * 15.0), 0, 15).astype(np.uint8)
+                # land with no cover (a causeway raised over the sea, a cay) is bare ground, not the sea's tone
+                here = np.where(top > 0, table[first], np.where(land[r0:r1], 60, 0)).astype(np.uint8)
+                mix = np.where((top > 0) & (n2 > 0) & (share > 0),
+                               (((second + 1) << 4) | share).astype(np.uint8), 0)
+                codes[r0:r1] = np.where(land[r0:r1], here, 0)
+                minor[r0:r1] = np.where(land[r0:r1], mix, 0)
+        classes.append(codes)
+        minors.append(minor)
+    return classes, minors
 
 
-def class_pyramid(classes: np.ndarray, shapes: list[tuple[int, int]]) -> list[np.ndarray]:
-    """One class grid per height level: the majority of each 2 x 2 block, 0 where none carries data."""
-    out = [np.ascontiguousarray(classes, np.uint8)]
-    for rows, cols in shapes[1:]:
-        a = out[-1]
-        r, c = a.shape[0] // 2, a.shape[1] // 2
-        b = a[:2 * r, :2 * c].reshape(r, 2, c, 2)
-        counts = np.zeros((len(CLASSES), r, c), np.uint8)
-        for k, code in enumerate(CLASSES):
-            counts[k] = (b == code).sum(axis=(1, 3))
-        idx = counts.argmax(axis=0)
-        tone = np.where(counts.sum(axis=0) > 0, np.asarray(CLASSES, np.uint8)[idx], 0)
-        out.append(tone[:rows, :cols])
-    return out
+def raise_causeways(grid: np.ndarray, origin: tuple[float, float], step: float, causeways) -> int:
+    """Raise the lattice under the causeways' banks to their crown, in decimetres; returns the cells raised.
+
+    A causeway is land the relief does not have: the sea under it reads 0, so without this the road stands
+    on water. Each segment's box, grown by the bank's reach, is measured and the lattice takes the higher
+    value, the same `Causeways.top` the game's ground uses."""
+    if causeways is None or not len(causeways.a):
+        return 0
+    rows, cols = grid.shape
+    reach = causeways.reach()
+    raised = 0
+    for k in range(len(causeways.a)):
+        x0 = min(causeways.a[k, 0], causeways.b[k, 0]) - reach
+        x1 = max(causeways.a[k, 0], causeways.b[k, 0]) + reach
+        z0 = min(causeways.a[k, 1], causeways.b[k, 1]) - reach
+        z1 = max(causeways.a[k, 1], causeways.b[k, 1]) + reach
+        c0, c1 = max(0, math.floor((x0 - origin[0]) / step)), min(cols, math.ceil((x1 - origin[0]) / step) + 1)
+        r0, r1 = max(0, math.floor((z0 - origin[1]) / step)), min(rows, math.ceil((z1 - origin[1]) / step) + 1)
+        if r1 <= r0 or c1 <= c0:
+            continue
+        x, z = np.meshgrid(origin[0] + np.arange(c0, c1) * step, origin[1] + np.arange(r0, r1) * step)
+        top = causeways.top(x, z)
+        dm = np.where(np.isfinite(top), np.rint(top * 10.0), 0).astype(np.int16)
+        sub = grid[r0:r1, c0:c1]
+        was = sub > 0
+        np.maximum(sub, dm, out=sub)
+        raised += int(((sub > 0) & ~was).sum())
+    return raised
 
 
 def pyramid(grid: np.ndarray, levels: int) -> list[np.ndarray]:
@@ -163,17 +211,21 @@ def pack(folder: str | Path, out: str | Path, step: float = STEP, levels: int = 
     provs = provinces(folder)
     origin, rows, cols = extent(provs, step)
     grid = mosaic(provs, origin, rows, cols, step)
+    from contravia.causeway import Causeways
+
+    raised = raise_causeways(grid, origin, step, Causeways.of(folder))
     mips = pyramid(grid, levels)
     cover_path = Path(folder) / covermod.NAME
-    classes = None
+    classes = minors = None
     if cover_path.exists():
         cv = covermod.load(cover_path)
-        classes = class_pyramid(cover_grid(cv, origin, rows, cols, step, grid > 0),
-                                [m.shape for m in mips])
-    info = Writer(origin, step, mips, classes).run(out, jobs=jobs)
+        classes, minors = cover_levels(cv, origin, step, [m.shape for m in mips], [m > 0 for m in mips])
+    info = Writer(origin, step, mips, classes, minors).run(out, jobs=jobs)
     info["files"] = [p.path.name for p in provs]
     info["land_cells"] = int((grid > 0).sum())
+    info["causeway_cells"] = raised
     info["cover_cells"] = 0 if classes is None else int((classes[0] > 0).sum())
+    info["cover_mixed"] = 0 if minors is None else int((minors[0] > 0).sum())
     if verbose:
         print(f"packed {len(provs)} provinces from {folder} onto one {step:.0f} m lattice, "
               f"{cols} x {rows} cells, {info['land_cells'] / 1e6:.1f} M of land")
@@ -182,7 +234,7 @@ def pack(folder: str | Path, out: str | Path, step: float = STEP, levels: int = 
                   f"raw {s['raw'] / 2**20:>7.2f} MB -> {s['bytes'] / 2**20:>6.2f} MB")
         if classes is not None:
             print(f"  cover: {info['cover_cells'] / 1e6:.1f} M land cells with a class, "
-                  f"{len(classes)} levels")
+                  f"{info['cover_mixed'] / 1e6:.1f} M with two, {len(classes)} levels")
         print(f"{Path(out)}: {info['bytes'] / 2**20:.2f} MB, "
               f"{info['bytes'] / CEILING * 100:.0f}% of the {CEILING >> 20} MB download ceiling")
     return info

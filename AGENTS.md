@@ -25,13 +25,17 @@ rules per zone, on manifoldx, for the desktop. It is a technical demo for studen
   from `https://copernicus-dem-30m.s3.amazonaws.com/<name>/<name>.tif` as needed and sampled through the island's
   projection (`terrain.read_terrain`): 30 m in La Habana, 90 m elsewhere. Without it the island is flat.
 - `contravia stream` is the port that removes the install build. `contravia stream pack` reads the built island's
-  `<slug>.npz` provinces and writes `data/stream/island.ctr` (about 14 MB at 90 m for the whole island, under the
-  100 MB download ceiling): one lattice, a pyramid, 100 km blocks of zstd residual chunks, and each land cell's
-  WorldCover class at every level (`cover.src`, when the island has it) so the ground takes the flat tone of what
-  covers it. `contravia stream play` opens that file and builds the terrain while the camera moves: the ground cut
-  exactly at the waterline, the sea plane at `rules.ground.WATER_Y`, `M` to fly up to the map and `G` to fly down to
-  the ground under it (`contravia/flight.py`; a descent waits for the ground it lands on), `--layers` (or the number
-  keys) for the systems and `F1` for the frame and node counters; nothing is baked first.
+  `<slug>.npz` provinces and writes `data/stream/island.ctr` (about 16 MB at 90 m for the whole island, under the
+  100 MB download ceiling): one lattice, a pyramid, 100 km blocks of zstd residual chunks, each land cell's two
+  WorldCover classes at every level (the second and its share in one byte, from `cover.src`) so the ground blends
+  their tones, and the causeways raised from `causeways.src` so a road over the sea is land. `contravia stream play`
+  opens that file and builds the terrain while the camera moves: the ground cut exactly at the waterline, the sea
+  plane at `rules.ground.WATER_Y`, the `cover` layer (the blended ground, the mottled material and the fine shore
+  band from `shore.src` and `water.src`: beach, cliff, mangrove and shallows; a node's trees are grown and baked in
+  `stream/forest.py` but wait for manifoldx to return every entity a frame spawn makes), `M` to fly up
+  to the map and `G` to fly down to the ground under it (`contravia/flight.py`; a descent waits for the ground it
+  lands on), `--layers` (or the number keys) for the systems and `F1` for the frame and node counters; nothing is
+  baked first.
   `contravia stream bench` times the three scenes of `bench/stream.json` and appends them to `bench/history.jsonl`.
   The port's slices are `docs/superpowers/plans/2026-11-29-runtime-streaming.html`; while it runs, `main` takes fixes
   only and the old `play` path stays whole until slice 10 deletes it.

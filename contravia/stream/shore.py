@@ -1,0 +1,158 @@
+"""The shore band of a streaming node: sand, rock, cliff and mangrove where the ground meets the water.
+
+Slice 1 cut the ground exactly at the waterline, but a 200 m node with 17 samples cannot hold a beach.
+This module draws a fine grid (5 m) over the band the game calls the shore, `rules.shore.REACH` metres
+either side of the waterline, and lays it over the node's ground: the signed distance to the water, the
+six type shares, the profile each type gives the ground, and the colours of sand, wet sand, rock, mud and
+the shallows. The rules are the game's own (`rules.shore`); what changes is the grid, one per node instead
+of one per 1 km cell, and the colours, which start from the streaming ground's two-class blend.
+
+The band is only built for a node that has water within the reach, at level 1 or finer, and only while the
+cover layer is on. Its outer edge blends back to the relief, so it meets the node's own ground without a
+step, and it is drawn over that ground rather than replacing it, so a shared edge cannot crack.
+"""
+
+from __future__ import annotations
+
+from pathlib import Path
+
+import numpy as np
+
+from contravia.rules.ground import SEA
+
+STEP = 5.0  # metres between the band's nodes: a beach's slope shows, and a node of 400 m is 81 across
+MARGIN = 55.0  # metres measured past the node, so every node edge sees the same water as its neighbour
+
+
+class Coast:
+    """What OSM says the shore is made of, in local metres, for the nodes near it."""
+
+    def __init__(self, features: dict | None = None):
+        import shapely
+
+        self.features = {k: g for k, g in (features or {}).items() if g is not None and not g.is_empty}
+        self.trees = {k: shapely.STRtree(shapely.get_parts(g)) for k, g in self.features.items()}
+
+    @classmethod
+    def load(cls, path: str | Path) -> Coast | None:
+        """The features in shore.src, or None when the built island has no shore."""
+        path = Path(path)
+        if not path.exists():
+            return None
+        from contravia import shore
+
+        return cls(shore.load(path))
+
+    def near(self, kind: str, box):
+        """The parts of OSM's kind of feature within box, as one geometry or None."""
+        import shapely
+
+        tree = self.trees.get(kind)
+        if tree is None:
+            return None
+        hit = tree.query(box)
+        return shapely.union_all(tree.geometries.take(hit)) if len(hit) else None
+
+
+def band(terrain, x0: float, z0: float, side: float, step: float = STEP) -> dict | None:
+    """The shore band mesh of a node at (x0, z0) of `side` metres, relative to its corner, or None.
+
+    None when no water comes within the reach: the node's own ground is enough."""
+    import shapely
+
+    from contravia.rules import shore as rules
+    from contravia.rules.noise import fbm
+
+    n = int(round(side / step))
+    m = int(np.ceil((rules.REACH + MARGIN) / step))
+    t = np.arange(-m, n + m + 1) * step
+    x, z = np.meshgrid(x0 + t, z0 + t)
+    h = terrain.height(x, z)
+    causeways = getattr(terrain, "causeways", None)
+    bank = causeways.top(x, z) if causeways is not None else np.full(x.shape, -np.inf)
+    sea = np.maximum(h, bank) < SEA
+    if not sea.any():
+        return None
+    # the profiles' d is capped at REACH, so it cannot say which nodes are past the band: grow the water
+    # mask by the band's width instead, which is exact on this grid
+    near = sea.copy()
+    for _ in range(int(np.ceil(rules.REACH / step))):
+        grown = near.copy()
+        grown[1:] |= near[:-1]
+        grown[:-1] |= near[1:]
+        grown[:, 1:] |= near[:, :-1]
+        grown[:, :-1] |= near[:, 1:]
+        near = grown
+    water = getattr(terrain, "water", None)
+    s = inland = None
+    if water is not None:
+        wet, level = water.raster(x, z)
+        wet = np.asarray(wet, bool) & ~sea & ~np.isfinite(bank)
+        if wet.any():
+            passes = int(rules.REACH / step) + 2
+            s = rules.spread(np.where(wet, np.maximum(level - rules.WATER_Y, 0.0), 0.0), wet | sea, passes)
+            inland = rules.spread(wet.astype(float), wet | sea, passes) > 0.5
+            sea = sea | wet
+    d = rules.signed(sea, step)
+    gz, gx = np.gradient(d, step)
+    g = np.hypot(gx, gz)
+    ux = np.where(g > 1e-6, gx / np.maximum(g, 1e-9), 0.0)
+    uz = np.where(g > 1e-6, gz / np.maximum(g, 1e-9), 0.0)
+    reach = np.maximum(rules.CLIFF_W - d, 0.0)  # from each node to the point CLIFF_W inland of the water
+    top = terrain.height(x + ux * reach, z + uz * reach)
+    near = np.abs(d) < rules.REACH
+    steep = near & (top >= rules.SHALLOW_Y + rules.CLIFF_RISE)
+    marks = {k: np.zeros(x.shape, bool) for k in ("cliff", "beach", "mangrove")}
+    coast = getattr(terrain, "coast", None)
+    if coast is not None:
+        box = shapely.box(x.min() - 60, z.min() - 60, x.max() + 60, z.max() + 60)
+        pts = None
+        for kind, mark in marks.items():
+            geom = coast.near(kind, box)
+            if geom is None:
+                continue
+            if pts is None:
+                pts = shapely.points(x[near], z[near])
+            mark[near] = shapely.distance(geom, pts) <= rules.NEAR[kind]
+    codes = terrain.codes(x, z)
+    marks["mangrove"] |= near & np.isin(codes, (90, 95))
+    riprap = rules.blur(np.isfinite(bank).astype(float), max(1, round(rules.BLUR / step / 2))) > 0
+    types = rules.kind(marks["cliff"], marks["beach"], marks["mangrove"], steep, riprap, inland)
+    w = rules.shares(types)
+    top = np.where(marks["cliff"], np.maximum(top, rules.SHALLOW_Y + rules.CLIFF_MIN), top)
+    rough = fbm(x.ravel(), z.ravel(), 3.0, seed=11).reshape(x.shape)
+    h = np.maximum(h, bank)
+    if s is not None:
+        h = h - s  # measured from the nearest water, as the profiles are; put back once they are mixed
+    ys = rules.profiles(d, h, top, rough)
+    y = (ys * w).sum(axis=-1)
+    out = d < -rules.shallows(w)
+    deep = rules.SEA_COLOUR
+    if s is not None:
+        y, h = y + s, h + s
+        out = out & (s <= 0)  # water over the sea has no plane under it: the grid draws it
+        deep = rules.SEA_COLOUR + (rules.RIVER_COLOUR - rules.SEA_COLOUR) * rules.smooth(0.0, rules.RIVER_FADE, s)
+    base = terrain.colour(x, z)
+    rgb = (rules.colours(d, base, rough, deep) * w[..., None]).sum(axis=-2)
+    # the node's own window: the margin stays out of the mesh
+    c = slice(m, m + n + 1)
+    x, z, d, y, out, rgb, types, near = (a[c, c] for a in (x, z, d, y, out, rgb, types, near))
+    sz, sx = np.gradient(y, step)
+    nrm = np.stack([-sx, np.ones_like(sx), -sz], axis=-1)
+    nrm /= np.linalg.norm(nrm, axis=-1, keepdims=True)
+    keep = ~out.ravel()
+    k = n + 1
+    a0 = (np.arange(n)[:, None] * k + np.arange(n)[None, :]).ravel()
+    faces = np.concatenate([np.stack([a0, a0 + k, a0 + 1], 1), np.stack([a0 + 1, a0 + k, a0 + k + 1], 1)])
+    inside = near.ravel()  # the band and a ring, so its edge is not ragged
+    faces = faces[keep[faces].all(axis=1) & inside[faces].any(axis=1)]
+    if not len(faces):
+        return None
+    # only the band's own vertices are wanted: drop the rest and renumber
+    used = np.unique(faces)
+    remap = np.full(len(x.ravel()), -1, np.int64)
+    remap[used] = np.arange(len(used))
+    return {"positions": np.stack([x.ravel()[used] - x0, y.ravel()[used], z.ravel()[used] - z0], axis=1),
+            "normals": nrm.reshape(-1, 3)[used], "colors": rgb.reshape(-1, 3)[used].astype(np.float32),
+            "faces": remap[faces].ravel().astype(np.uint32), "types": types.ravel()[used],
+            "d": d.ravel()[used]}

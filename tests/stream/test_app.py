@@ -11,7 +11,7 @@ pytest.importorskip("manifoldx._core_native")
 from contravia.stream.ctr import Writer
 
 
-def packed(tmp_path, rows=64, cols=80):
+def packed(tmp_path, rows=64, cols=80, wood=False):
     """A small packed island at 90 m: a plateau at 20 m, a 70 m hill and the sea around it."""
     h = np.zeros((rows, cols), np.int16)
     h[8:56, 8:72] = 200
@@ -21,7 +21,10 @@ def packed(tmp_path, rows=64, cols=80):
         a = mips[-1]
         r, c = a.shape[0] // 2, a.shape[1] // 2
         mips.append(np.round(a[:2 * r, :2 * c].reshape(r, 2, c, 2).mean(axis=(1, 3))).astype(np.int16))
-    Writer((0.0, 0.0), 90.0, mips).run(tmp_path / "island.ctr", jobs=1)
+    classes = [np.where(m > 0, 30, 0).astype(np.uint8) for m in mips]
+    if wood:
+        classes[0][12:20, 12:20] = 10  # woods where the car starts, around (1300, 1400)
+    Writer((0.0, 0.0), 90.0, mips, classes).run(tmp_path / "island.ctr", jobs=1)
     return tmp_path
 
 
@@ -103,7 +106,7 @@ def test_the_camera_flies_up_to_the_map_and_down_to_the_ground(tmp_path, monkeyp
             if app.flight is None:
                 break
         assert app.mode == "map" and app.map is not None
-        assert rising[-1] > low and rising[-1] > 100_000.0  # the whole island from the map's height
+        assert rising[-1] > low and 150.0 < rising[-1] <= 250.0  # the map over the car, 200 m up
         assert any(low < h < rising[-1] for h in rising)  # one movement, not a cut
         here = (app.map.x, app.map.z)
         app._fly_down()
