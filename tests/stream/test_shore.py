@@ -106,3 +106,22 @@ def test_riprap_candidates_do_not_repeat_at_a_stream_node_boundary():
     assert len(left) and len(right)
     assert left[:, 0].max() < 200 <= right[:, 0].min()
     assert not np.intersect1d(seeds, next_seeds).size
+
+
+def test_an_inland_water_band_keeps_its_level_and_blends_colours(tmp_path):
+    class Lake:
+        def raster(self, x, z):
+            wet = (x > 500) & (x < 575)
+            return wet, np.where(wet, 1.5, np.nan)
+
+    terrain = Terrain(island(tmp_path), cell=200.0)
+    terrain.water = Lake()
+    try:
+        node = (0, 2, 4)  # entirely inland, with a strip of water above sea level
+        field, types = surface(terrain, *terrain.node_box(*node))
+        assert rules.BANK in types
+        assert np.isclose(field.level([530], [900])[0], 1.5)
+        mesh = terrain.mesh(*node, nature=True)
+        assert np.isfinite(mesh.colors).all() and len(mesh.indices) > 0
+    finally:
+        terrain.close()

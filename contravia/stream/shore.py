@@ -128,7 +128,8 @@ def surface(terrain, x0: float, z0: float, side: float, step: float = STEP):
     if s is not None:
         y, h = y + s, h + s
         out = out & (s <= 0)  # water over the sea has no plane under it: the grid draws it
-        deep = rules.SEA_COLOUR + (rules.RIVER_COLOUR - rules.SEA_COLOUR) * rules.smooth(0.0, rules.RIVER_FADE, s)
+        fade = rules.smooth(0.0, rules.RIVER_FADE, s)[..., None]
+        deep = rules.SEA_COLOUR + np.subtract(rules.RIVER_COLOUR, rules.SEA_COLOUR) * fade
     base = terrain.colour(x, z)
     rgb = (rules.colours(d, base, rough, deep) * w[..., None]).sum(axis=-2)
     # the node's own window: the margin stays out of the mesh
