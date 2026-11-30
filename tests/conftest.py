@@ -1,10 +1,11 @@
 import os
 
+os.environ.setdefault("MANIFOLDX_CORE", "python")  # the game is written against the Python reference
+
 import pytest
 
 from contravia.citydata import CityData
 from contravia.prepare import build_city, read_osm
-
 
 _KNOBS = (("forest", "LOD_AT"), ("rules.foliage", "NEAR"), ("graveyard", "LOD_AT"), ("grass", "NEAR"), ("grass", "FAR"),
           ("grass", "BLADES"), ("rain", "POOL"), ("atmosphere", "FOG_CLEAR"))
