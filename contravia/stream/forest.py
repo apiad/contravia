@@ -12,7 +12,7 @@ from contravia.forest import Stand, levels, linear
 from contravia.grass import patch
 from contravia.rules import foliage, shore, trees
 from contravia.rules.ground import SEA
-from contravia.rules.species import SPECIES
+from contravia.rules.species import SPECIES, TRUNK_R
 from contravia.rules.treegrammar import PARTS, meshes
 from contravia.stream import canopy
 from contravia.stream.shore import surface
@@ -27,6 +27,7 @@ GRASS_STEP = 4.0
 GRASS_REACH = 85.0
 GRASS_HOLD = 5.0
 MANGLE = "mangle"
+TRUNK_RADII = np.array([TRUNK_R[species] for species in SPECIES])
 
 
 @dataclass
@@ -129,11 +130,12 @@ def _prepare(plants, eye, old_lod, old_near, old_grass):
 class Forest:
     """Own the trees, mangroves and grass of the terrain nodes that are close and drawn."""
 
-    def __init__(self, engine, terrain, day=None, workers: int = 2):
+    def __init__(self, engine, terrain, day=None, workers: int = 2, *, scatter_clear=None):
         from manifoldx.resources import StandardMaterial
 
         self.engine, self.terrain = engine, terrain
         self.day = day or trees.today()
+        self.scatter_clear = scatter_clear
         base = dict(roughness=0.9, vertex_colors=True)
         self.material = StandardMaterial("#ffffff", tinted=True, **base)
         self.grass_material = StandardMaterial("#ffffff", sway=0.08, sway_reach=0.8, **base)
@@ -213,8 +215,35 @@ class Forest:
         field = surface(self.terrain, *self.terrain.node_box(*node))
         f = field[0] if field is not None else None
         rows = self.rows(*node, field=f)
-        plants = Stand(rows, self.day) if rows is not None else None, self._grass(node, f)
+        grass = self._grass(node, f)
+        if self.scatter_clear is not None:
+            rows, grass = self._clear_streets(rows, grass)
+        plants = Stand(rows, self.day) if rows is not None else None, grass
         return plants, _prepare(plants, eye, None, None, None)
+
+    def _clear_streets(self, rows, grass):
+        """Filter seed-stable placements before creating or refreshing any LOD batches."""
+        vertices = _grass_geometry()["positions"]
+        # The blades sway a little beyond their static footprint.
+        grass_radius = np.linalg.norm(vertices[:, [0, 2]], axis=1).max() + 0.08
+        grass_height = vertices[:, 1].max()
+        xz, y = grass[:, [0, 2]], grass[:, 1]
+        radius = np.full(len(grass), grass_radius)
+        height = np.full(len(grass), grass_height)
+        if rows is not None:
+            xz = np.concatenate((xz, rows.xz))
+            y = np.concatenate((y, rows.y))
+            trunk_radius = TRUNK_RADII[rows.species] * rows.scale * np.sqrt(2) + trees.TRUNK_CLEAR
+            radius = np.concatenate((radius, trunk_radius))
+            # Check the road-level part of the trunk so a deck can pass over the woodland.
+            height = np.concatenate((height, np.full(len(rows), 1.5)))
+        keep = self.scatter_clear(xz, y, radius, height)
+        if rows is not None:
+            retained = keep[len(grass):]
+            rows = trees.Trees(rows.xz[retained], rows.y[retained], rows.species[retained],
+                               rows.scale[retained], rows.yaw[retained], rows.shift[retained],
+                               rows.tone[retained]) if retained.any() else None
+        return rows, grass[keep[:len(grass)]]
 
     def _refresh(self, plants, eye, lod, near, grass):
         return plants, _prepare(plants, eye, lod, near, grass)

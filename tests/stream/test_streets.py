@@ -322,3 +322,97 @@ def test_industria_keeps_both_real_loop_junctions_full_width():
             _assert_cross_section(surface, node["xz"], tangent[0], graph.profile(through)["width_m"])
     finally:
         with_terrain.close()
+
+
+def test_scatter_checks_the_footprint_and_the_height_of_each_deck():
+    graph = Graph([(0, 10), (80, 10), (80, 90), (0, 40), (40, 40), (0, 65), (40, 65)],
+                  [(0, 1, [], {}), (1, 2, [], {"layer": 1}),
+                   (3, 4, [], {"layer": 1}), (5, 6, [], {"layer": -1})])
+    surface = StreetSurface(Ground(), graph)
+    xz = np.array([
+        [12, 10],  # asphalt
+        [12, 15],  # trunk reaches over the road edge
+        [12, 16],  # verge
+        [20, 40],  # below an isolated bridge
+        [20, 65],  # above an isolated tunnel
+        [36, 10],  # low end of the ramp
+        [74, 10],  # high end of the same approach
+        [20, 40],  # at the bridge deck
+    ], dtype=float)
+    y = Ground().height(*xz.T)
+    y[-1] += 5
+    radii = [0, 1.2, 1.2, 0, 0, 0, 0, 0]
+    expected = [False, False, True, True, True, False, True, False]
+    np.testing.assert_array_equal(surface.scatter_clear(xz, y, radii, 1.5), expected)
+
+
+def test_granma_drive_scatter():
+    """Run with CONTRAVIA_GRANMA_DATA and CONTRAVIA_GRANMA_ROUTE, using the recorded drive JSON."""
+    import json
+    from time import perf_counter
+
+    from contravia.stream.forest import Forest, TRUNK_RADII
+    from contravia.stream.world import Terrain
+
+    data = os.environ.get("CONTRAVIA_GRANMA_DATA")
+    route_file = os.environ.get("CONTRAVIA_GRANMA_ROUTE")
+    if not data or not route_file:
+        pytest.skip("Set CONTRAVIA_GRANMA_DATA and CONTRAVIA_GRANMA_ROUTE to replay the recorded Granma drive")
+    route = np.asarray(json.loads(Path(route_file).read_text())["Granma"])
+    assert len(route) == 57
+    ground = Terrain(Path(data) / "island.ctr")
+    surface = StreetSurface(ground, ground.streets)
+    forest = Forest(None, ground)
+    try:
+        # A one-node halo includes plants rooted beside the route's node boundaries.
+        x0, z0 = np.floor(route.min(axis=0) / ground.cell).astype(int) - ground.origin - 1
+        x1, z1 = np.floor(route.max(axis=0) / ground.cell).astype(int) - ground.origin + 1
+        nodes = [(0, a, b) for a in range(x0, x1 + 1) for b in range(z0, z1 + 1)]
+        assert len(nodes) <= 24
+        eye = (603869, ground.height(603869, 300474), 300474)
+        drive = shapely.LineString(route)
+        mesh = [surface.mesh(*node) for node in nodes]
+        road = shapely.union_all(np.concatenate([
+            shapely.polygons(road_mesh.positions[road_mesh.indices].reshape(-1, 3, 3)[..., [0, 2]]
+                             + ground.node_box(*node)[:2])
+            for node, road_mesh in zip(nodes, mesh) if road_mesh is not None
+        ]))
+
+        def scatter(clear):
+            forest.scatter_clear = clear
+            started = perf_counter()
+            plants = [forest._grow(node, eye)[0] for node in nodes]
+            elapsed = (perf_counter() - started) * 1000
+            trees = [stand.t for stand, _ in plants if stand is not None]
+            trunks = np.concatenate([t.xz for t in trees])
+            radii = np.concatenate([TRUNK_RADII[t.species] * t.scale for t in trees])
+            grass = np.concatenate([g[:, [0, 2]] for _, g in plants])
+            return trunks, radii, grass, elapsed
+
+        # Warm the shared mesh and vegetation resources equally before measuring.
+        scatter(None)
+        before, after = scatter(None), scatter(surface.scatter_clear)
+        stats = []
+        for trunks, radii, grass, elapsed in (before, after):
+            tree_points, grass_points = shapely.points(trunks), shapely.points(grass)
+            tree_near = shapely.distance(drive, tree_points) < 15
+            grass_near = shapely.distance(drive, grass_points) < 15
+            tree_dist = shapely.distance(road, tree_points)
+            grass_dist = shapely.distance(road, grass_points)
+            # Compare to the generated road mesh independently of the scatter query.
+            stats.append((np.count_nonzero(tree_near & (tree_dist <= radii)),
+                          np.count_nonzero(grass_near & (grass_dist < 0.001)),
+                          np.count_nonzero(tree_near & (tree_dist > 4)),
+                          np.count_nonzero(grass_near & (grass_dist > 2))))
+            print(f"{len(nodes)} nodes: {len(trunks)} trees, {len(grass)} grass patches, {elapsed:.1f} ms; "
+                  f"trunk and grass hits, then clear verge counts: {stats[-1]}")
+        assert min(stats[0][:2]) > 0
+        assert stats[1][:2] == (0, 0)
+        assert stats[1][2:] == stats[0][2:]
+        assert min(stats[1][2:]) > 0
+        again = scatter(surface.scatter_clear)
+        for actual, expected in zip(again[:3], after[:3]):
+            np.testing.assert_array_equal(actual, expected)
+    finally:
+        forest.close()
+        ground.close()

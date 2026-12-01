@@ -199,20 +199,50 @@ class StreetSurface:
                     result.extend(_raised_pieces(quads[:, corners], heights[:, corners], band.color, layer))
         return result
 
-    def _pieces(self, bounds, level):
+    def _pieces(self, bounds, level, *, detailed=True):
         refs = self.graph.query(_expand(bounds, REACH * 2), level)
         patches = []
         nodes = set()
         for ref in refs:
             edge = self.graph.edge(ref)
             nodes.update((edge["a"], edge["b"]))
-            patches.extend(self._ribbon(ref, bounds, detailed=level == 0))
+            patches.extend(self._ribbon(ref, bounds, detailed=detailed and level == 0))
         for node in sorted(nodes):
             x, z = self.graph.nodes[node]["xz"]
             x0, z0, x1, z1 = _expand(bounds, REACH * 2)
             if x0 <= x <= x1 and z0 <= z <= z1:
                 patches.extend(self._junction(node)[1])
         return patches
+
+    def scatter_clear(self, xz, y, radius, height):
+        """Return the placements whose footprint and low profile clear the local streets."""
+        keep = np.ones(len(xz), dtype=bool)
+        if not len(xz):
+            return keep
+        bounds = (*xz.min(axis=0), *xz.max(axis=0))
+        pieces = self._pieces(_expand(bounds, np.max(radius)), level=0, detailed=False)
+        if not pieces:
+            return keep
+        shapes = shapely.make_valid(np.asarray([piece[0] for piece in pieces]))
+        points = shapely.points(xz)
+        plant, patch = shapely.STRtree(shapes).query(points, predicate="dwithin", distance=radius)
+        if not len(plant):
+            return keep
+
+        # On the verge, sample at the road edge reached by the footprint.
+        lines = shapely.shortest_line(points[plant], shapes[patch])
+        contact = shapely.get_coordinates(shapely.get_point(lines, 1))
+        cells = np.floor(contact / GRADE_STEP).astype(int)
+        road_y = self._grade(contact[:, None], cells)[:, 0]
+        offsets = np.asarray([
+            (*rise[0], rise[1] + layer * STRUCTURE_HEIGHT) if rise is not None
+            else (0, 0, layer * STRUCTURE_HEIGHT)
+            for _, _, layer, rise in pieces
+        ])[patch]
+        road_y += np.sum(contact * offsets[:, :2], axis=1) + offsets[:, 2]
+        hit = (road_y >= y[plant] - 0.30) & (road_y <= y[plant] + np.broadcast_to(height, y.shape)[plant])
+        keep[plant[hit]] = False
+        return keep
 
     def _triangles(self, bounds, level):
         """Assign same-grade overlaps once, then cut on the shared terrain planes."""
