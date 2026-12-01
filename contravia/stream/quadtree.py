@@ -27,12 +27,20 @@ class TerrainStreamer(QuadStreamer):
         super().focus(x, z, height)
 
     def _plan(self, selected, x, z, height):
-        show, wanted, parked = super()._plan(selected, x, z, height)
-        self._street_blocked = False
         # Keep the final local tile warm while the visible cut refines through
         # its ancestors. A distant or intermediate build must not take its slot.
         self.street_focus = selected[0] if selected and selected[0][0] == 0 else None
         local = () if self.street_focus is None else (self.street_focus,)
+        # A cold ground view can start with the local cut. Drawing the island
+        # root first would make it wait through every covered street transition.
+        use_root = self.root_fallback
+        if self._streets is not None and local:
+            self.root_fallback = False
+        try:
+            show, wanted, parked = super()._plan(selected, x, z, height)
+        finally:
+            self.root_fallback = use_root
+        self._street_blocked = False
         if not self._drawn or not selected:
             self.street_prefetch = tuple(dict.fromkeys([*local, *wanted]))
             return show, wanted, parked
@@ -127,26 +135,42 @@ class TerrainStreamer(QuadStreamer):
 class StreetStreamer(QuadStreamer):
     """Stream the street cut without overlapping road meshes during LOD switches."""
 
-    def __init__(self, *args, **kwargs):
+    def __init__(self, *args, style, **kwargs):
         super().__init__(*args, **kwargs)
+        self.style = style
         self._terrain_cut = None
         self._prefetch = ()
         self._priority = None
         self._street_selection = []
+        self._show_cut = True
 
     def follow(self, terrain, x, z, height):
         """Follow the resident terrain cut and warm its next nodes before their transition."""
         cut = None if terrain is None else terrain.drawn()
         prefetch = () if terrain is None else terrain.street_prefetch
         priority = None if terrain is None else terrain.street_focus
+        self._follow(cut, prefetch, priority, True, x, z, height)
+
+    def stage(self, cut, x, z, height):
+        """Upload a complete replacement cut without publishing its entities."""
+        self._follow(cut, (), None, False, x, z, height)
+        return all(self.ready(node) for node in cut)
+
+    @property
+    def drained(self):
+        return not (self._pending or self._abandoned)
+
+    def _follow(self, cut, prefetch, priority, show_cut, x, z, height):
         if (cut is None) != (self._terrain_cut is None):
             self._cut = self._order = None
             self._pass_at = self._sel = None
             self._pass_started = self._cut_changed = False
             self._queue.clear()
-        if cut != self._terrain_cut or prefetch != self._prefetch or priority != self._priority:
+        if (cut != self._terrain_cut or prefetch != self._prefetch or priority != self._priority
+                or show_cut != self._show_cut):
             self._terrain_cut, self._prefetch = cut, prefetch
             self._priority = priority
+            self._show_cut = show_cut
             self._street_selection = [] if cut is None else list(dict.fromkeys([*sorted(cut), *prefetch]))
             self._shown_for = None
             self._quiet = False
@@ -171,7 +195,7 @@ class StreetStreamer(QuadStreamer):
         show, wanted = set(), []
         for node in selected:
             if self.ready(node):
-                if node in self._terrain_cut:
+                if self._show_cut and node in self._terrain_cut:
                     show.add(node)
             else:
                 wanted.append(node)

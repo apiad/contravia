@@ -233,8 +233,9 @@ def test_player_keeps_the_map_street_cut_until_near_roads_are_ready(junction, mo
     if not hasattr(resources, "SURFACE_WATER"):
         pytest.skip("requires the streaming engine with the native water material")
 
+    from contravia import mapview
     from contravia.stream.entry import StreamApp
-    from contravia.stream.street_map import MIN_LEVEL
+    from contravia.stream.street_map import MIN_LEVEL, map_style
     from contravia.stream.streets import StreetSurface
 
     entered, release = Event(), Event()
@@ -250,10 +251,10 @@ def test_player_keeps_the_map_street_cut_until_near_roads_are_ready(junction, mo
     engine = mx.Engine("street map cut", width=160, height=90)
     x, z = 1150, 1300
     app = StreamApp(engine, junction, at=(x, z), layers="terrain,streets", screen="map", height=300_000)
-    streets = app.street_streamer
     has_road = False
 
     def road_here():
+        streets = app.street_streamer
         return [level for level, a, b in streets.drawn()
                 if streets._drawn[level, a, b] is not None
                 and a == int(x // (app.terrain.cell * (1 << level)))
@@ -262,13 +263,18 @@ def test_player_keeps_the_map_street_cut_until_near_roads_are_ready(junction, mo
     def frame():
         engine.input._begin_frame()
         app.frame(None, 1 / 60)
+        streets = app.street_streamer
         assert streets.drawn() <= app.streamer.drawn()
+        if app._street_staging is not None:
+            assert not app._street_staging.drawn()
         assert len(road_here()) <= 1
         if has_road:
             assert road_here()
 
     try:
         until(frame, lambda: any(level > 6 for level in road_here()))
+        country = app.street_streamer
+        assert country.style == map_style(mapview.metres_per_pixel(app.map, engine.h)) > 0
         has_road = True
         app.map = type(app.map)(x, z, 32, 0)
 
@@ -286,9 +292,16 @@ def test_player_keeps_the_map_street_cut_until_near_roads_are_ready(junction, mo
             assert road_here()[0] >= MIN_LEVEL
             sleep(0.01)
         release.set()
-        until(frame, lambda: road_here() == [0])
+        until(frame, lambda: road_here() == [0] and app.street_streamer.style == 0)
+        assert not country.drawn()
         app.map = type(app.map)(x, z, 300_000, 0)
-        until(frame, lambda: any(level > 6 for level in road_here()))
+        until(frame, lambda: any(level > 6 for level in road_here()) and app.street_streamer.style == country.style)
+        last = app.street_streamer
+        app._layers_event({"streets": 0})
+        assert not last.drawn() and app._street_staging is None
+        app._layers_event({"streets": 1})
+        has_road = False
+        until(frame, lambda: road_here() and app.street_streamer.style == country.style)
     finally:
         release.set()
         app.close()
