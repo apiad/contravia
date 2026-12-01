@@ -21,7 +21,9 @@ the classes come from the same level of the pyramid as the heights.
 from __future__ import annotations
 
 import math
+from functools import cached_property
 from pathlib import Path
+from threading import Lock
 
 import numpy as np
 from manifoldx.streaming import MeshData
@@ -44,6 +46,7 @@ class Terrain:
 
     def __init__(self, path, cell: float = 200.0, levels: int = 13, when=None):
         self.store = Store(path)
+        self._streets_lock = Lock()
         self.blend = blend_table(when)
         self.cell, self.levels = float(cell), int(levels)
         self.ox, self.oz = self.store.ox, self.store.oz
@@ -55,7 +58,7 @@ class Terrain:
         self.origin = (math.floor(self.ox / self.cell), math.floor(self.oz / self.cell))
         self.centre = self._centre()
         # what the shore is made of, if this build has it; a data folder without shore.src has no band
-        folder = Path(path).parent
+        self.folder = folder = Path(path).parent
         self.coast = Coast.load(folder / "shore.src")
         from contravia.causeway import Causeways
         from contravia.water import Water
@@ -63,7 +66,22 @@ class Terrain:
         self.water = Water.of(folder)
         self.causeways = Causeways.of(folder)
 
+    @cached_property
+    def streets(self):
+        """Open the optional street graph when a streaming consumer first needs it."""
+        from contravia.stream.street_graph import StreetGraph
+
+        # cached_property can enter this getter on several threads before it caches
+        # the result. Publish the shared connection while still holding the lock.
+        with self._streets_lock:
+            if "streets" not in self.__dict__:
+                self.streets = StreetGraph.discover(self.folder)
+            return self.streets
+
     def close(self) -> None:
+        streets = self.__dict__.get("streets")
+        if streets is not None:
+            streets.close()
         self.store.close()
 
     def _centre(self) -> tuple[float, float]:
@@ -185,7 +203,8 @@ class Terrain:
         return np.where(tx + tz <= 1, y00 + tx * (y01 - y00) + tz * (y10 - y00),
                         y11 + (1 - tx) * (y10 - y11) + (1 - tz) * (y01 - y11))
 
-    def mesh(self, level: int, a: int, b: int, cover: bool = True, *, nature: bool = False) -> MeshData | None:
+    def mesh(self, level: int, a: int, b: int, cover: bool = True, *, nature: bool = False,
+             scatter_clear=None) -> MeshData | None:
         """The node's mesh relative to its corner: a bilinear grid, its normals, and a dropped apron.
 
         With cover off the ground is the game's flat grey, same heights, the way the layer switch promises;
@@ -297,7 +316,7 @@ class Terrain:
             from contravia.rules import shore as rules
 
             builder = MeshBuilder()
-            rules.dress(builder, field[0])
+            rules.dress(builder, field[0], scatter_clear=scatter_clear)
             rocks = builder.to_meshdata(x0, z0)
             base = len(positions)
             positions = np.concatenate([positions, rocks.positions])

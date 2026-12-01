@@ -1,5 +1,7 @@
 """Visible terrain survives missing uploads and moves through adjacent levels."""
 
+import gc
+import weakref
 from types import SimpleNamespace
 
 import numpy as np
@@ -22,6 +24,23 @@ def streamer():
 def plan(s, target):
     s._selected = set(target)
     return s._plan(list(target), 100., 100., 1000.)[:2]
+
+
+def test_cut_plan_releases_its_working_sets_without_cyclic_gc():
+    s = streamer()
+    root = (6, 0, 0)
+    s._drawn[root] = s._ready[root] = object()
+    was_enabled = gc.isenabled()
+    gc.disable()
+    try:
+        show, _ = plan(s, (root,))
+        assert show == {root}
+        cut = weakref.ref(show)
+        del show
+        assert cut() is None
+    finally:
+        if was_enabled:
+            gc.enable()
 
 
 def test_coarsening_keeps_visible_detail_when_another_branch_is_missing():

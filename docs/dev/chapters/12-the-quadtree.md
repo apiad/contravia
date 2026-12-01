@@ -169,3 +169,95 @@ a node samples the level whose cell is about a sixteenth of its side, so a far n
 near one reads the 90 m relief at full detail. There is no summary built from its children; the coarse node is the
 packed mean, which is what makes a whole-island view cheap. `contravia stream play` runs the cut with the car on
 the decoded heights, `contravia stream bench` times its three scenes, and the number keys switch each layer off.
+
+### Street graph sidecar
+
+Build the whole-island street graph from the same Cuban OSM extract used for the installed terrain.
+Run this with the packer's `prepare` dependencies installed.
+
+```bash
+contravia stream pack --data data/cuba --out data/stream/island.ctr --osm cuba-latest.osm.pbf
+# Add the graph to a terrain directory that already exists.
+contravia stream pack --out data/stream/island.ctr --osm cuba-latest.osm.pbf --streets-only
+```
+
+Install `streets.ctg` next to `island.ctr` in the directory passed to `contravia stream play --data`.
+Play and bench both stream the road meshes against the resident terrain cut and use the same road height
+sampler for vehicle contact. A terrain-only pack still runs. Press `4` to hide or show street meshes while
+keeping vehicle contact and navigation. Press `M` to open the map, pan its center cross to a destination and
+press `P` to route there over public motor roads. `Backspace` clears the route, and `G` or `Enter` lands at the
+map center. The `F1` panel shows the visible street node count. The bench reports the resident street LODs
+and can be run with `--scene route` for a focused drive and `--layers terrain,cover,nature` for a
+street-rendering comparison.
+Keep the existing shore, water and causeway files there as well. A terrain-only installation returns
+`None` from `Terrain.streets`. A corrupt or incompatible header or manifest raises a
+path-specific error when opened. Running the terrain packer without `--osm` leaves any installed sidecar
+in place.
+
+The packer writes CTG version 3 as a single SQLite file with R*Trees over the edge bounds.
+The widest width band and the country map each have their own spatial index and packed line records.
+The country index is built from motorway, trunk and primary roads and their links. It keeps
+secondary paths connected between those roads, including connecting links, bridges, tunnels and
+roundabouts. For gaps tagged tertiary or unclassified, the packer also keeps public spans of an
+individual OSM way up to 1 km when they connect two corridor nodes. This uses shared nodes, so roads
+that cross at different heights stay separate when OSM gives them separate nodes. The map can fetch
+these lines without loading routing or node records.
+The file holds the PBF SHA-256, projection, alignment and stationing versions, OSM source IDs,
+packed knots, shared profiles, junction mouths and turn rules. It contains street data only.
+The reader opens the manifest and fetches records as needed. Its read-only connection shares an
+8 MiB SQLite page cache across the worker threads using that graph. Query results and decoded
+records are allocated for the caller. Stop the workers before closing a `Terrain` or
+`StreetGraph`. Publish completed packs by atomic replacement. An existing reader keeps the old
+file until it closes. For downloads, compress the finished file with zstd if needed.
+Decompress it to a temporary file beside the installed pack, verify its SHA-256, then rename it
+to `streets.ctg` before starting play.
+
+Version 1 gzip packs remain readable and still decompress and validate the whole graph on open.
+Version 2 SQLite packs remain read-only and use batched record lookups. Their country map filters
+classes and tagged connectors within the query bounds and lacks version 3's pack-time pruning.
+Version 1 applies the same country class filter to the decoded graph.
+Install the updated reader before replacing the sidecar with a version 3 pack. All formats use the
+same path and public graph methods. Treat record dictionaries as read-only values and compare edges by
+stable ID. All lengths are metres in Contravía's x/z coordinates.
+Read the sidecar through `contravia.stream.street_graph.StreetGraph` or `Terrain.streets`.
+`query((x0, z0, x1, z1), level)` returns positive one-based edge references from
+conservative alignment boxes. `cell(level, a, b, origin=terrain.origin, cell=terrain.cell)` queries
+a terrain node. Level zero includes every physical edge. Higher levels apply the summary width
+bands. Edges retain their IDs, connectivity and station frame at all levels.
+`map_edges(bounds, level)` yields `(ref, points, width, surface, layer, joins_start, joins_end)`.
+Points include both ends and all knots in original OSM order. Width is the full physical width,
+surface is the raw OSM tag or `None`, and layer is the signed bridge or tunnel grade, zero on
+the ground. A join flag means a different physical edge shares that mouth. Levels 2–8 use the
+same width bands and conservative bounds as `query`. Level 9 and higher use the country selection.
+The order of map rows is unspecified.
+
+To compare query CPU and peak RSS on the same terrain cells with two pack versions, run
+the probe once per sidecar from a checkout with the game's dependencies installed.
+
+```bash
+PYTHONPATH=. python bench/map_graph.py data/stream/streets.ctg data/stream/island.ctr
+```
+
+The first query uses a fresh SQLite reader and the warm measurements reuse that reader.
+Operating-system disk caches are shared across runs. For a reproducible pack, run
+`stream pack --streets-only` twice with the same PBF and packer environment, to different output
+directories. Compare the resulting files with `cmp` and record their SHA-256 before compressing.
+
+
+`edge(ref)` accepts a signed reference or the stable string ID (way/start/end/occurrence).
+Its `a` and `b` follow OSM order. A positive mouth leaves `a` and a negative one leaves `b`.
+The mouths at a node are sorted by angle from +x toward +z. A signed turn arrival terminates at the
+via node and a signed departure starts there. Unresolved restrictions retain source members and a
+reason. The port supports ordinary via-node relations and records via-way and conditional forms
+for later routing work. `profile(ref)` separates physical presence, directional travel, the
+general-access flag, raw tags and inferred dimensions. Consumers can inspect node barriers and
+conditional or vehicle-specific tags when applying routing rules.
+
+Request `alignment(ref)` once per full edge. `length` is measured forward from its OSM start.
+`spans(bounds)` gives the exact curve's positive-length intervals as pairs of global stations.
+A span endpoint inside the full edge is a cut continuation. Key it by the full edge ID and its
+station when joining adjacent cells. `stations(step, start, end)` uses multiples of the step from
+the full-edge origin and includes the cuts. `position(station)` evaluates a world x/z point.
+`sample(stations)` batches evaluation and returns two N×2 arrays containing positions and unit
+tangents in original OSM direction. For a zero-length edge it returns zero tangents.
+Reversing travel changes the order of samples, while the origin stays attached to the OSM start.

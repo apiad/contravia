@@ -1,0 +1,431 @@
+"""Verify the world-space street top through meshes and the driving height API."""
+
+import os
+from concurrent.futures import ThreadPoolExecutor
+from math import cos, radians, sin
+from pathlib import Path
+
+import numpy as np
+import pytest
+import shapely
+
+from contravia.street_alignment import Alignment
+from contravia.stream.streets import StreetSurface, _hits
+
+
+class Ground:
+    cell = 20
+    origin = (0, 0)
+
+    def node_box(self, level, a, b):
+        side = self.cell * (1 << level)
+        return a * side, b * side, side
+
+    def height(self, x, z, near=None):
+        return 2 + np.asarray(x) * 0.02 + np.asarray(z) * 0.01 + np.asarray(x) * np.asarray(z) * 0.0007
+
+
+class Graph:
+    """A small in-memory graph implementing the same signed mouth contract."""
+
+    def __init__(self, nodes, lines):
+        self.nodes = {str(i): {"xz": p, "mouths": []} for i, p in enumerate(nodes)}
+        self.lines = {}
+        for ref, (i, j, knots, tags) in enumerate(lines, 1):
+            tags = dict(tags)
+            width = tags.pop("width", 8)
+            layer = tags.pop("layer", 0)
+            structure = "bridge" if layer > 0 else "tunnel" if layer < 0 else "none"
+            osm = {"highway": "secondary", "shoulder": "no", **tags}
+            profile = dict(width_m=width, lanes_forward_osm=None, lanes_backward_osm=None, lanes_osm=None,
+                           lanes_forward=1, lanes_backward=1, structure=structure, layer=layer, osm=osm)
+            self.lines[ref] = ({"a": str(i), "b": str(j)}, Alignment([nodes[i], *knots, nodes[j]]), profile)
+            self.nodes[str(i)]["mouths"].append(ref)
+            self.nodes[str(j)]["mouths"].append(-ref)
+
+    def alignment(self, ref):
+        return self.lines[abs(ref)][1]
+
+    def edge(self, ref):
+        return self.lines[abs(ref)][0]
+
+    def profile(self, ref):
+        return self.lines[abs(ref)][2]
+
+    def query(self, bounds, level):
+        return tuple(self.lines)
+
+
+def triangles(surface, level, a, b):
+    mesh = surface.mesh(level, a, b)
+    assert mesh is not None
+    assert np.isfinite(mesh.normals).all()
+    assert (mesh.normals[:, 1] > 0).all()
+    x, z, _ = surface.terrain.node_box(level, a, b)
+    return mesh.positions[mesh.indices].reshape(-1, 3, 3).astype(float) + [x, 0, z]
+
+
+def assert_single_ownership(mesh):
+    polys = shapely.polygons(mesh[..., [0, 2]])
+    assert sum(shapely.area(polys)) == pytest.approx(shapely.union_all(polys).area, abs=1e-4)
+
+
+@pytest.mark.parametrize("fine, coarse, border", [(0, 0, 20), (0, 1, 40), (1, 2, 80)])
+def test_shared_border_at_multiple_lods(fine, coarse, border):
+    graph = Graph([(0, 12), (130, 9)], [(0, 1, [(24, 16), (39, 12), (80, 14)], {})])
+    surface = StreetSurface(Ground(), graph)
+    left = triangles(surface, fine, border // (20 << fine) - 1, 0)
+    right = triangles(surface, coarse, border // (20 << coarse), 0)
+    matched = 0
+    for z in np.arange(5, 23, 0.05):
+        a = _hits(left, (border, z))
+        b = _hits(right, (border, z))
+        assert bool(len(a)) == bool(len(b))
+        if len(a):
+            matched += 1
+            assert np.max(abs(a - b[0])) < 0.001
+            assert surface.height(border, z) == pytest.approx(a[0], abs=0.001)
+    assert matched > 100
+
+
+@pytest.mark.parametrize("angles", [(0, 90, 180), (0, 90, 180, 270), (8, 63, 180, 240),
+                                     (11, 34, 141, 230, 327), (8, 15, 73, 176, 230, 300)])
+def test_ordered_intersections_have_one_continuous_top(angles):
+    center = (20, 20)
+    nodes = [center] + [(20 + 55 * cos(radians(a)), 20 + 55 * sin(radians(a))) for a in angles]
+    surface = StreetSurface(Ground(), Graph(nodes, [(0, i, [], {}) for i in range(1, len(nodes))]))
+    assert_single_ownership(triangles(surface, 2, 0, 0))
+    for ref in range(1, len(nodes)):
+        curve = surface.graph.alignment(ref)
+        s = surface._cut(ref)
+        xz, _ = curve.sample([s - 0.001, s, s + 0.001])
+        y = surface.height(*xz.T)
+        assert np.max(abs(np.diff(y))) < 0.001
+        assert np.all(y > Ground().height(*xz.T))
+    assert surface.height(*center) == pytest.approx(Ground().height(*center) + 0.1)
+
+
+def test_detached_carriageways_cross_via_a_distinct_link():
+    graph = Graph([(5, 12), (20, 12), (55, 12), (5, 43), (20, 43), (55, 43), (20, 5), (20, 55)],
+                  [(0, 1, [], {}), (1, 2, [], {}), (3, 4, [], {}), (4, 5, [], {}),
+                   (6, 1, [], {}), (1, 4, [], {}), (4, 7, [], {})])
+    surface = StreetSurface(Ground(), graph)
+    assert_single_ownership(triangles(surface, 2, 0, 0))
+    assert surface.height(20, 25) > Ground().height(20, 25)
+    assert surface.height(37, 25) == Ground().height(37, 25)
+
+
+def test_ring_keeps_its_island_and_joins_the_access():
+    from math import tau
+
+    ring = [(40 + 25 * cos(i * tau / 8), 40 + 25 * sin(i * tau / 8)) for i in range(8)]
+    graph = Graph([*ring, (95, 40)], [(i, (i + 1) % 8, [], {"junction": "roundabout"}) for i in range(8)]
+                  + [(0, 8, [], {})])
+    surface = StreetSurface(Ground(), graph)
+    assert_single_ownership(triangles(surface, 3, 0, 0))
+    assert surface.height(40, 40) == Ground().height(40, 40)
+    assert surface.height(65, 40) > Ground().height(65, 40)
+    assert surface.height(95, 40) > Ground().height(95, 40)
+    assert surface.height(95.01, 40) == Ground().height(95.01, 40)
+
+
+def test_height_selects_a_deck_and_can_sample_arrays_in_parallel():
+    graph = Graph([(0, 10), (40, 10), (20, 0), (20, 40), (20, 0), (20, 40)],
+                  [(0, 1, [], {}), (2, 3, [], {"layer": 1}), (4, 5, [], {"layer": -1})])
+    surface = StreetSurface(Ground(), graph)
+    ground = Ground().height(20, 10)
+    with ThreadPoolExecutor(max_workers=3) as pool:
+        result = list(pool.map(lambda y: surface.height(20, 10, near=ground + y), [-5, 0, 5]))
+    np.testing.assert_allclose(result, ground + np.array([-4.9, 0.1, 5.1]))
+    assert surface.height(20, 10) == pytest.approx(result[-1])
+    np.testing.assert_allclose(surface.height([[20], [60]], [10, 12], near=ground),
+                               [np.array([surface.height(20, z, near=ground) for z in [10, 12]]),
+                                Ground().height(60, np.array([10, 12]))])
+
+
+def test_wide_bands_enter_cells_with_no_centerline():
+    graph = Graph([(2, 12), (2, 76)], [(0, 1, [], {"width": 42, "sidewalk": "both"})])
+    surface = StreetSurface(Ground(), graph)
+    mesh = triangles(surface, 0, 1, 2)
+    assert _hits(mesh, (21, 43)).size
+    assert surface.height(21, 43) == pytest.approx(_hits(mesh, (21, 43))[0], abs=0.001)
+    assert surface.height(30, 43) == Ground().height(30, 43)
+
+
+@pytest.fixture(scope="module")
+def varadero():
+    from contravia.stream.world import Terrain
+
+    path = os.environ.get("CONTRAVIA_STREET_PILOT")
+    if not path:
+        pytest.skip("Set CONTRAVIA_STREET_PILOT to the folder containing island.ctr and streets.ctg")
+    ground = Terrain(Path(path) / "island.ctr")
+    try:
+        yield StreetSurface(ground, ground.streets)
+    finally:
+        ground.close()
+
+
+def _assert_matches_mesh(surface, points, heights):
+    ground = surface.terrain
+    cells = np.floor(points / ground.cell - ground.origin).astype(int)
+    meshes = {(a, b): triangles(surface, 0, a, b) for a, b in set(map(tuple, cells))}
+    for p, y, (a, b) in zip(points, heights, cells):
+        assert min(abs(_hits(meshes[a, b], p) - y)) < 0.001
+
+
+def test_varadero_six_mouth_crossing_preserves_the_real_short_link(varadero):
+    graph = varadero.graph
+    mouths = graph.nodes["353819520"]["mouths"]
+    assert len(mouths) == 6
+    ref = min(mouths, key=lambda ref: graph.alignment(ref).length)
+    curve = graph.alignment(ref)
+    assert curve.length == pytest.approx(5.81, abs=0.01)
+    assert curve.length - varadero._cut(ref) - varadero._cut(-ref) > 2
+    points, _ = curve.sample(np.linspace(0, curve.length, 121))
+    ys = varadero.height(*points.T)
+    _assert_matches_mesh(varadero, points, ys)
+    assert np.max(abs(np.diff(ys))) < 0.05
+
+
+def test_varadero_bascule_approaches_and_underpasses(varadero):
+    graph = varadero.graph
+    refs = graph.query((110180, -400, 110600, 30), 0)
+    decks = [ref for ref in refs if graph.profile(ref)["osm"].get("bridge") == "movable"]
+    assert len(decks) == 2
+
+    def inside_mouth(ref):
+        curve = graph.alignment(ref)
+        s = 0.01 if ref > 0 else curve.length - 0.01
+        return curve.sample([s])[0][0]
+
+    for ref in decks:
+        edge = graph.edge(ref)
+        for node, mouth in ((edge["a"], ref), (edge["b"], -ref)):
+            approach, = [r for r in graph.nodes[node]["mouths"] if r != mouth]
+            points = np.array([inside_mouth(approach), graph.nodes[node]["xz"], inside_mouth(mouth)])
+            ys = varadero.height(*points.T)
+            assert np.ptp(ys) < 0.05
+            _assert_matches_mesh(varadero, points, ys)
+
+        curve = graph.alignment(ref)
+        axis = shapely.LineString(curve.sample(curve.stations(0.5))[0])
+        crossings = []
+        for other in graph.query(axis.bounds, 0):
+            if graph.profile(other)["structure"] != "none":
+                continue
+            curve = graph.alignment(other)
+            underpass = shapely.LineString(curve.sample(curve.stations(0.5))[0])
+            crossing = axis.intersection(underpass)
+            if axis.crosses(underpass) and crossing.geom_type == "Point":
+                crossings.append((crossing.x, crossing.y))
+        assert len(crossings) == 2
+        for x, z in crossings:
+            ground = varadero.terrain.height(x, z)
+            low = varadero.height(x, z, near=ground)
+            high = varadero.height(x, z, near=ground + 5)
+            assert low == pytest.approx(ground, abs=0.2)
+            assert high - low > 4.9
+            _assert_matches_mesh(varadero, np.array([[x, z], [x, z]]), [low, high])
+
+
+@pytest.mark.parametrize("layer", [1, -1])
+def test_structure_joins_explicit_approaches_at_shared_nodes(layer):
+    graph = Graph([(0, 10), (40, 10), (80, 10), (120, 10), (60, 0), (60, 20)],
+                  [(0, 1, [], {}), (1, 2, [], {"layer": layer}), (2, 3, [], {}), (4, 5, [], {})])
+    surface = StreetSurface(Ground(), graph)
+    for endpoint in (40, 80):
+        xs = np.asarray([endpoint - 0.01, endpoint, endpoint + 0.01])
+        ys = surface.height(xs, 10)
+        assert np.ptp(ys) < 0.05
+        for x, y in zip(xs, ys):
+            mesh = triangles(surface, 0, int(x // 20), 0)
+            assert np.min(np.abs(_hits(mesh, (x, 10)) - y)) < 0.001
+    base = Ground().height(60, 10) + 0.1
+    assert surface.height(60, 10, near=base) == pytest.approx(base)
+    assert surface.height(60, 10, near=base + layer * 5) == pytest.approx(base + layer * 5)
+
+
+def test_tagged_section_boxes_measured_width_and_slopes_kerbs_at_both_lods():
+    from contravia.stream.street_section import MEDIAN, PAVEMENT
+
+    graph = Graph([(0, 10), (100, 10)], [(0, 1, [], {"width": 10, "median": "raised", "sidewalk": "right"})])
+    surface = StreetSurface(Ground(), graph)
+    bands, _ = surface._section(1)
+    assert bands[0].left == -5
+    assert bands[-1].right == pytest.approx(6.8)
+    assert any(band.color == MEDIAN for band in bands)
+    mesh = surface.mesh(0, 2, 0)
+    assert np.any(np.all(np.isclose(mesh.colors, PAVEMENT), axis=1))
+    fine = triangles(surface, 0, 1, 0)
+    coarse = triangles(surface, 1, 1, 0)
+    for z in np.arange(14.98, 16.799, 0.01):
+        a = _hits(fine, (40, z))[0]
+        b = _hits(coarse, (40, z))[0]
+        assert a == pytest.approx(b, abs=0.001)
+    zs = np.arange(14.98, 15.18, 0.01)
+    assert np.max(abs(np.diff(surface.height(40, zs)))) < 0.05
+
+    graph.profile(1)["lanes_backward"] = 0
+    assert all(band.color != MEDIAN for band in StreetSurface(Ground(), graph)._section(1)[0])
+
+
+def test_route_height_follows_the_approach_and_selects_the_routed_deck():
+    graph = Graph([(0, 10), (40, 10), (80, 10), (60, 0), (60, 20)],
+                  [(0, 1, [], {}), (1, 2, [], {"layer": 1}), (3, 4, [], {})])
+    surface = StreetSurface(Ground(), graph)
+    for ref, stations in ((1, [0, 20, 40]), (2, [0, 20, 40]), (3, [0, 10, 20])):
+        positions, _ = graph.alignment(ref).sample(stations)
+        route = surface.route_height(-ref, stations, positions)
+        mesh = surface.height(*positions.T, near=route)
+        np.testing.assert_allclose(route, mesh, atol=0.001)
+    same_xz = np.array([[60, 10]])
+    upper = surface.route_height(2, [20], same_xz)
+    lower = surface.route_height(3, [10], same_xz)
+    np.testing.assert_allclose(upper - lower, 5)
+    assert surface.route_height(2, [], np.empty((0, 2))).size == 0
+
+
+def _assert_cross_section(surface, center, outward, width):
+    normal = np.array([-outward[1], outward[0]])
+    center = np.asarray(center)
+    points = center + np.linspace(-width / 2 + 0.06, width / 2 - 0.06, 41)[:, None] * normal
+    ground = surface.terrain
+    cells = np.floor(points / ground.cell - ground.origin).astype(int)
+    meshes = {(a, b): triangles(surface, 0, a, b) for a, b in set(map(tuple, cells))}
+    for point, (a, b) in zip(points, cells):
+        assert len(_hits(meshes[a, b], point)), f"Missing road coverage at {point}"
+
+
+def test_oblique_tee_keeps_the_through_road_full_width():
+    graph = Graph([(10, 10), (55, 10), (-45, 11), (20, 50)],
+                  [(0, 1, [], {}), (0, 2, [], {}), (0, 3, [], {})])
+    _assert_cross_section(StreetSurface(Ground(), graph), (10, 10), (1, 0), 8)
+
+
+def test_industria_keeps_both_real_loop_junctions_full_width():
+    from contravia.stream.world import Terrain
+
+    path = os.environ.get("CONTRAVIA_INDUSTRIA_PILOT")
+    if not path:
+        pytest.skip("Set CONTRAVIA_INDUSTRIA_PILOT to an island pack with the Industria junctions")
+    with_terrain = Terrain(Path(path) / "island.ctr")
+    try:
+        graph = with_terrain.streets
+        surface = StreetSurface(with_terrain, graph)
+        for node_id in ("258739885", "258739882"):
+            node = graph.nodes[node_id]
+            assert len(node["mouths"]) == 3
+            through, = [ref for ref in node["mouths"] if ref > 0 and graph.profile(ref)["osm"].get("name") == "Industria"]
+            curve = graph.alignment(through)
+            _, tangent = curve.sample([0])
+            _assert_cross_section(surface, node["xz"], tangent[0], graph.profile(through)["width_m"])
+    finally:
+        with_terrain.close()
+
+
+def test_grade_offset_uses_supplied_stations_and_length_without_terrain_or_alignment(monkeypatch):
+    graph = Graph([(0, 10), (40, 10), (80, 10)],
+                  [(0, 1, [], {}), (1, 2, [], {"layer": -1})])
+    surface = StreetSurface(None, graph)
+
+    def unexpected_alignment(_):
+        pytest.fail("The map supplies the alignment length")
+
+    monkeypatch.setattr(surface, "_alignment", unexpected_alignment)
+    np.testing.assert_allclose(surface.grade_offset(-1, [0, 20, 40], 40), [0, -2.5, -5])
+    np.testing.assert_allclose(surface.grade_offset(2, [0, 20, 40], 40), [-5, -5, -5])
+
+
+def test_scatter_checks_the_footprint_and_the_height_of_each_deck():
+    graph = Graph([(0, 10), (80, 10), (80, 90), (0, 40), (40, 40), (0, 65), (40, 65)],
+                  [(0, 1, [], {}), (1, 2, [], {"layer": 1}),
+                   (3, 4, [], {"layer": 1}), (5, 6, [], {"layer": -1})])
+    surface = StreetSurface(Ground(), graph)
+    xz = np.array([
+        [12, 10],  # asphalt
+        [12, 15],  # trunk reaches over the road edge
+        [12, 16],  # verge
+        [20, 40],  # below an isolated bridge
+        [20, 65],  # above an isolated tunnel
+        [36, 10],  # low end of the ramp
+        [74, 10],  # high end of the same approach
+        [20, 40],  # at the bridge deck
+    ], dtype=float)
+    y = Ground().height(*xz.T)
+    y[-1] += 5
+    radii = [0, 1.2, 1.2, 0, 0, 0, 0, 0]
+    expected = [False, False, True, True, True, False, True, False]
+    np.testing.assert_array_equal(surface.scatter_clear(xz, y, radii, 1.5), expected)
+
+
+def test_granma_drive_scatter():
+    """Run with CONTRAVIA_GRANMA_DATA and CONTRAVIA_GRANMA_ROUTE, using the recorded drive JSON."""
+    import json
+    from time import perf_counter
+
+    from contravia.stream.forest import Forest, TRUNK_RADII
+    from contravia.stream.world import Terrain
+
+    data = os.environ.get("CONTRAVIA_GRANMA_DATA")
+    route_file = os.environ.get("CONTRAVIA_GRANMA_ROUTE")
+    if not data or not route_file:
+        pytest.skip("Set CONTRAVIA_GRANMA_DATA and CONTRAVIA_GRANMA_ROUTE to replay the recorded Granma drive")
+    route = np.asarray(json.loads(Path(route_file).read_text())["Granma"])
+    assert len(route) == 57
+    ground = Terrain(Path(data) / "island.ctr")
+    surface = StreetSurface(ground, ground.streets)
+    forest = Forest(None, ground)
+    try:
+        # A one-node halo includes plants rooted beside the route's node boundaries.
+        x0, z0 = np.floor(route.min(axis=0) / ground.cell).astype(int) - ground.origin - 1
+        x1, z1 = np.floor(route.max(axis=0) / ground.cell).astype(int) - ground.origin + 1
+        nodes = [(0, a, b) for a in range(x0, x1 + 1) for b in range(z0, z1 + 1)]
+        assert len(nodes) <= 24
+        eye = (603869, ground.height(603869, 300474), 300474)
+        drive = shapely.LineString(route)
+        mesh = [surface.mesh(*node) for node in nodes]
+        road = shapely.union_all(np.concatenate([
+            shapely.polygons(road_mesh.positions[road_mesh.indices].reshape(-1, 3, 3)[..., [0, 2]]
+                             + ground.node_box(*node)[:2])
+            for node, road_mesh in zip(nodes, mesh) if road_mesh is not None
+        ]))
+
+        def scatter(clear):
+            forest.scatter_clear = clear
+            started = perf_counter()
+            plants = [forest._grow(node, eye)[0] for node in nodes]
+            elapsed = (perf_counter() - started) * 1000
+            trees = [stand.t for stand, _ in plants if stand is not None]
+            trunks = np.concatenate([t.xz for t in trees])
+            radii = np.concatenate([TRUNK_RADII[t.species] * t.scale for t in trees])
+            grass = np.concatenate([g[:, [0, 2]] for _, g in plants])
+            return trunks, radii, grass, elapsed
+
+        # Warm the shared mesh and vegetation resources equally before measuring.
+        scatter(None)
+        before, after = scatter(None), scatter(surface.scatter_clear)
+        stats = []
+        for trunks, radii, grass, elapsed in (before, after):
+            tree_points, grass_points = shapely.points(trunks), shapely.points(grass)
+            tree_near = shapely.distance(drive, tree_points) < 15
+            grass_near = shapely.distance(drive, grass_points) < 15
+            tree_dist = shapely.distance(road, tree_points)
+            grass_dist = shapely.distance(road, grass_points)
+            # Compare to the generated road mesh independently of the scatter query.
+            stats.append((np.count_nonzero(tree_near & (tree_dist <= radii)),
+                          np.count_nonzero(grass_near & (grass_dist < 0.001)),
+                          np.count_nonzero(tree_near & (tree_dist > 4)),
+                          np.count_nonzero(grass_near & (grass_dist > 2))))
+            print(f"{len(nodes)} nodes: {len(trunks)} trees, {len(grass)} grass patches, {elapsed:.1f} ms; "
+                  f"trunk and grass hits, then clear verge counts: {stats[-1]}")
+        assert min(stats[0][:2]) > 0
+        assert stats[1][:2] == (0, 0)
+        assert stats[1][2:] == stats[0][2:]
+        assert min(stats[1][2:]) > 0
+        again = scatter(surface.scatter_clear)
+        for actual, expected in zip(again[:3], after[:3]):
+            np.testing.assert_array_equal(actual, expected)
+    finally:
+        forest.close()
+        ground.close()

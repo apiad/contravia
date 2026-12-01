@@ -40,6 +40,8 @@ rules per zone, on manifoldx, for the desktop. It is a technical demo for studen
   `contravia stream bench` times the three scenes of `bench/stream.json` and appends them to `bench/history.jsonl`.
   The port's slices are `docs/superpowers/plans/2026-11-29-runtime-streaming.html`; while it runs, `main` takes fixes
   only and the old `play` path stays whole until slice 10 deletes it.
+- Add `--osm <cuba-latest.osm.pbf>` to `contravia stream pack` to write the physical street graph as
+  `streets.ctg` beside `island.ctr`. `--streets-only` adds it to an existing terrain pack.
 - The old game (`contravia play`, which the port's slice 10 deletes) runs on manifoldx's Python reference
   engine: `contravia/__init__.py` and the tests set `MANIFOLDX_CORE=python`. `contravia stream play` and
   `stream bench` select manifoldx's native Rust engine (`contravia/stream/cli.py`; `CONTRAVIA_CORE=python`

@@ -198,3 +198,24 @@ def test_narrow_stream_keeps_water_and_the_dry_bank_uses_ground_detail(tmp_path,
             assert len(outer) and all(lookup[tuple(pos)][:2].sum() > .99 for pos in outer)
     finally:
         terrain.close()
+
+
+def test_rock_clearance_keeps_the_seed_and_geometry_of_the_adjacent_rock():
+    from contravia.mesh import MeshBuilder
+
+    xz = np.array([[10., 12.], [14., 12.]])
+    seeds = np.array([3, 5], dtype=np.uint64)
+    y = np.array([2., 2.])
+    filtered, adjacent = MeshBuilder(), MeshBuilder()
+
+    def clear(points, base, radius, height):
+        np.testing.assert_array_equal(points, xz)
+        np.testing.assert_array_equal(base, y)
+        assert np.all(radius > height)
+        return np.array([False, True])
+
+    rules.rock_mesh(filtered, xz, seeds, y, scatter_clear=clear)
+    rules.rock_mesh(adjacent, xz[1:], seeds[1:], y[1:])
+    actual, expected = filtered.to_meshdata(0, 0), adjacent.to_meshdata(0, 0)
+    for attr in ("positions", "normals", "colors", "indices"):
+        np.testing.assert_array_equal(getattr(actual, attr), getattr(expected, attr))

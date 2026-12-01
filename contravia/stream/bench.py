@@ -46,13 +46,7 @@ def _summary(times: list[float]) -> dict:
 def _place(app, at: tuple[float, float]) -> tuple[float, float]:
     """Put the car on the ground at a LAT,LON and return its world (x, z)."""
     x, z = (float(v) for v in to_local(np.array([at[0]]), np.array([at[1]]))[0])
-    from manifoldx.modeling.assets.car import place_car
-
-    ground = float(app.terrain.height(x, z))
-    app.driven.place(x, z, app.car.yaw, ground)
-    app.car = app.driven.state
-    place_car(app.handles, app.model, **app.driven.pose())
-    app.rig = None
+    app._place_car(x, z, app.car.yaw)
     return x, z
 
 
@@ -75,7 +69,7 @@ def _scene(engine, app, scene: dict) -> tuple[list[float], float]:
         app.map = mapview.MapCam(x, z, float(scene.get("from_m", 300_000.0)), 0.0)
     elif screen == "ground":
         app.mode = "drive"
-        ground = float(app.terrain.height(x, z))
+        ground = float(app.surface.height(x, z))
         dx, dz = (float(v) for v in scene.get("look", [1, 0]))
         length = math.hypot(dx, dz) or 1.0
         height = float(scene.get("height", 2.0))
@@ -105,11 +99,13 @@ def _scene(engine, app, scene: dict) -> tuple[list[float], float]:
 
 
 def main(data: str = "data/stream", scenes: str | Path = SCENES, out: str | Path = HISTORY,
-         size: tuple[int, int] = (1920, 1080), layers: str = "all") -> dict:
+         size: tuple[int, int] = (1920, 1080), layers: str = "all", scene: str | None = None) -> dict:
     """Render the scenes, print their numbers and append the run to the history."""
     import manifoldx as mx
 
     spec = json.loads(Path(scenes).read_text())
+    if scene is not None:
+        spec = {scene: spec[scene]}
     engine = mx.Engine("contravia", width=size[0], height=size[1])
     engine.background_color = (0.42, 0.62, 0.82)
     app = StreamApp(engine, data, layers=layers)
@@ -120,7 +116,8 @@ def main(data: str = "data/stream", scenes: str | Path = SCENES, out: str | Path
         if name not in spec:
             continue
         times, wait = _scene(engine, app, spec[name])
-        result["scenes"][name] = {**_summary(times), "frames": len(times), "settle_s": wait}
+        result["scenes"][name] = {**_summary(times), "frames": len(times), "settle_s": wait,
+                                   "streets": engine.state.stream["streets"]}
         frames += times
         waits.append(wait)
         print(f"{name:<7} {result['scenes'][name]}", flush=True)
@@ -129,6 +126,8 @@ def main(data: str = "data/stream", scenes: str | Path = SCENES, out: str | Path
     result["frames"] = len(frames)
     result["worst_wait_s"] = max(waits, default=0.0)
     result["artefact_mb"] = round(info.stat().st_size / 2**20, 2) if info.exists() else None
+    graph_file = info.with_name("streets.ctg")
+    result["streets_mb"] = round(graph_file.stat().st_size / 2**20, 2) if graph_file.is_file() else None
     result.update(_machine(engine))
     app.close()
     path = Path(out)

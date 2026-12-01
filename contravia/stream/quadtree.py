@@ -10,16 +10,39 @@ from manifoldx.streaming import QuadStreamer
 class TerrainStreamer(QuadStreamer):
     """Advance the visible cut by one level per completed fade."""
 
-    def focus(self, x, z, height=0.0):
+    street_prefetch = ()
+    street_focus = None
+    _streets = None
+    _street_progress = None
+    _street_blocked = False
+
+    def focus(self, x, z, height=0.0, *, streets=None):
         now = perf_counter()
-        if any(now - started >= self.crossfade for _, started, _ in self._fading.values()):
+        progress = None if streets is None else streets.progress
+        if (streets is not self._streets or (self._street_blocked and progress != self._street_progress)
+                or any(now - started >= self.crossfade for _, started, _ in self._fading.values())):
             self._shown_for = None
             self._quiet = False
+        self._streets, self._street_progress = streets, progress
         super().focus(x, z, height)
 
     def _plan(self, selected, x, z, height):
-        show, wanted, parked = super()._plan(selected, x, z, height)
+        # Keep the final local tile warm while the visible cut refines through
+        # its ancestors. A distant or intermediate build must not take its slot.
+        self.street_focus = selected[0] if selected and selected[0][0] == 0 else None
+        local = () if self.street_focus is None else (self.street_focus,)
+        # A cold ground view can start with the local cut. Drawing the island
+        # root first would make it wait through every covered street transition.
+        use_root = self.root_fallback
+        if self._streets is not None and local:
+            self.root_fallback = False
+        try:
+            show, wanted, parked = super()._plan(selected, x, z, height)
+        finally:
+            self.root_fallback = use_root
+        self._street_blocked = False
         if not self._drawn or not selected:
+            self.street_prefetch = tuple(dict.fromkeys([*local, *wanted]))
             return show, wanted, parked
 
         current = set(self._drawn)
@@ -30,10 +53,20 @@ class TerrainStreamer(QuadStreamer):
         fading = set(self._fading)
         fading_inside = {a for node in fading for a in self._ancestors(node)} | fading
         staged = set()
+        street_staged = set()
         result = set()
 
         def ready(node):
             return node in self._ready and self._on_gpu(node)
+
+        def transition_ready(nodes):
+            # Keep the old common cut until both replacements can be drawn.
+            if self._streets is not None:
+                street_staged.update(nodes)
+                if not all(self._streets.ready(node) for node in nodes):
+                    self._street_blocked = True
+                    return False
+            return all(ready(node) for node in nodes)
 
         def fading_here(node):
             return node in fading_inside or any(a in fading for a in self._ancestors(node))
@@ -60,7 +93,7 @@ class TerrainStreamer(QuadStreamer):
                     elif child in current:
                         result.add(child)
                 return
-            if ready(node) and not fading_here(node):
+            if transition_ready((node,)) and not fading_here(node):
                 result.add(node)
             else:
                 result.update(child for child in children if child in current)
@@ -73,7 +106,7 @@ class TerrainStreamer(QuadStreamer):
                     children = self._children(node)
                     missing = [child for child in children if not ready(child)]
                     staged.update(missing)
-                    if not missing and not fading_here(node):
+                    if transition_ready(children) and not fading_here(node):
                         result.update(children)
                         return
                 result.add(node)
@@ -86,7 +119,12 @@ class TerrainStreamer(QuadStreamer):
             elif node in target or node in target_inside:
                 fresh(node)
 
-        visit((self.levels, 0, 0))
+        try:
+            visit((self.levels, 0, 0))
+        finally:
+            # Each recursive helper captures itself. Drop those references so
+            # the cut's working sets can be freed as soon as planning finishes.
+            del visit, merge, fresh
         wanted = list(dict.fromkeys([*staged, *wanted]))
         if wanted and staged:
             focal = self.engine.h / (2 * math.tan(math.radians(self.engine.camera.fov) / 2))
@@ -94,4 +132,98 @@ class TerrainStreamer(QuadStreamer):
             error /= self._distances(wanted, x, z, height)
             order = np.lexsort((-error, [node not in staged for node in wanted], self._tiers(wanted, x, z, height)))
             wanted = [wanted[index] for index in order]
+        transitions = sorted(street_staged, key=lambda node: (self._distance(node, x, z, height), node))
+        self.street_prefetch = tuple(dict.fromkeys([*local, *transitions, *wanted]))
         return result, wanted, parked
+
+
+class StreetStreamer(QuadStreamer):
+    """Stream the street cut without overlapping road meshes during LOD switches."""
+
+    def __init__(self, *args, style, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.style = style
+        self._terrain_cut = None
+        self._prefetch = ()
+        self._priority = None
+        self._street_selection = []
+        self._show_cut = True
+
+    def follow(self, terrain, x, z, height):
+        """Follow the resident terrain cut and warm its next nodes before their transition."""
+        cut = None if terrain is None else terrain.drawn()
+        prefetch = () if terrain is None else terrain.street_prefetch
+        priority = None if terrain is None else terrain.street_focus
+        self._follow(cut, prefetch, priority, True, x, z, height)
+
+    def stage(self, cut, x, z, height):
+        """Upload a complete replacement cut without publishing its entities."""
+        self._follow(cut, (), None, False, x, z, height)
+        return all(self.ready(node) for node in cut)
+
+    @property
+    def drained(self):
+        return not (self._pending or self._abandoned)
+
+    def _follow(self, cut, prefetch, priority, show_cut, x, z, height):
+        if (cut is None) != (self._terrain_cut is None):
+            self._cut = self._order = None
+            self._pass_at = self._sel = None
+            self._pass_started = self._cut_changed = False
+            self._queue.clear()
+        if (cut != self._terrain_cut or prefetch != self._prefetch or priority != self._priority
+                or show_cut != self._show_cut):
+            self._terrain_cut, self._prefetch = cut, prefetch
+            self._priority = priority
+            self._show_cut = show_cut
+            self._street_selection = [] if cut is None else list(dict.fromkeys([*sorted(cut), *prefetch]))
+            self._shown_for = None
+            self._quiet = False
+        super().focus(x, z, height)
+
+    @property
+    def progress(self):
+        """Track mesh completion, including empty cells, and GPU uploads."""
+        return self._stats["built"], self._landed
+
+    def ready(self, node):
+        return node in self._ready and self._on_gpu(node)
+
+    def _select(self, x, z, height):
+        if self._terrain_cut is None:
+            return super()._select(x, z, height)
+        return self._street_selection
+
+    def _plan(self, selected, x, z, height):
+        if self._terrain_cut is None:
+            return super()._plan(selected, x, z, height)
+        show, wanted = set(), []
+        for node in selected:
+            if self.ready(node):
+                if self._show_cut and node in self._terrain_cut:
+                    show.add(node)
+            else:
+                wanted.append(node)
+        # Resident work comes first, nearest to the player or map center. Prefetch
+        # retains the ground streamer's priority among nodes not yet visible.
+        resident = [node for node in wanted if node in self._terrain_cut]
+        resident.sort(key=lambda node: self._distance(node, x, z, height))
+        wanted = resident + [node for node in wanted if node not in self._terrain_cut]
+        if self._priority in wanted:
+            wanted.remove(self._priority)
+            wanted.insert(0, self._priority)
+        return show, wanted, []
+
+    def clear_visible(self):
+        """Cancel queued work and remove old entities immediately after a teleport."""
+        self.cancel()
+        for node in tuple(self._drawn):
+            self._undraw(node)
+
+    def visible_levels(self):
+        """Count the visible meshes, excluding cells with no streets."""
+        levels = {}
+        for (level, _, _), handle in self._drawn.items():
+            if handle is not None:
+                levels[level] = levels.get(level, 0) + 1
+        return levels

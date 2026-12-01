@@ -38,10 +38,14 @@ def main(argv: list[str] | None = None) -> None:
     p.add_argument("--step", type=float, default=90.0, help="the one lattice's step in metres (90 by default)")
     p.add_argument("--levels", type=int, default=9, help="levels of the pyramid (9 by default)")
     p.add_argument("--jobs", type=int, default=4, help="chunks compressed at once")
+    p.add_argument("--osm", help="the whole-island OSM PBF to pack into streets.ctg beside the terrain")
+    p.add_argument("--streets-only", action="store_true", help="write streets.ctg without rebuilding terrain")
 
-    p = sub.add_parser("play", help="drive the island built from island.ctr while you drive")
-    p.add_argument("--data", default="data/stream", help="the folder holding island.ctr")
-    p.add_argument("--at", type=_point, help="LAT,LON where the car starts (the Malecón by default)")
+    p = sub.add_parser("play", help="drive the island built from packed terrain and streets",
+                       epilog="M opens the map. Pan to your destination and press P to route there. "
+                              "Backspace clears the route, G lands, and 4 toggles street visibility.")
+    p.add_argument("--data", default="data/stream", help="the folder holding island.ctr and optional streets.ctg")
+    p.add_argument("--at", type=_point, help="exact LAT,LON where the car starts (near the Capitolio by default)")
     p.add_argument("--layers", default="all", help='"all", "none", or a comma-separated list of layers')
     p.add_argument("--screen", choices=["drive", "map"], default="drive", help="open driving or on the map")
     p.add_argument("--height", type=float, help="with --screen map: the camera's height over the island, in metres")
@@ -51,8 +55,9 @@ def main(argv: list[str] | None = None) -> None:
     p.add_argument("--size", type=_size, default=(1280, 720), help="the frame, as 1280x720")
 
     p = sub.add_parser("bench", help="time the three streaming scenes and append them to bench/history.jsonl")
-    p.add_argument("--data", default="data/stream", help="the folder holding island.ctr")
-    p.add_argument("--scenes", default="bench/stream.json", help="the scenes to render")
+    p.add_argument("--data", default="data/stream", help="the folder holding island.ctr and optional streets.ctg")
+    p.add_argument("--scenes", default="bench/stream.json", help="the scene definitions to load")
+    p.add_argument("--scene", choices=("map", "ground", "route"), help="time only the named scene")
     p.add_argument("--out", default="bench/history.jsonl", help="where a run's line is appended")
     p.add_argument("--size", type=_size, default=(1920, 1080), help="the frame, as 1920x1080")
     p.add_argument("--layers", default="all", help="the layers to draw, as in play")
@@ -63,7 +68,16 @@ def main(argv: list[str] | None = None) -> None:
     if args.command == "pack":
         from contravia.stream.pack import pack
 
-        pack(args.data, args.out, step=args.step, levels=args.levels, jobs=args.jobs)
+        if args.streets_only:
+            if not args.osm:
+                parser.error("--streets-only requires --osm")
+            from pathlib import Path
+
+            from contravia.stream.pack import pack_streets
+
+            pack_streets(args.osm, Path(args.out).parent)
+        else:
+            pack(args.data, args.out, step=args.step, levels=args.levels, jobs=args.jobs, osm=args.osm)
     elif args.command == "play":
         from contravia.stream.entry import main as play
 
@@ -72,7 +86,7 @@ def main(argv: list[str] | None = None) -> None:
     else:
         from contravia.stream.bench import main as bench
 
-        bench(args.data, scenes=args.scenes, out=args.out, size=args.size, layers=args.layers)
+        bench(args.data, scenes=args.scenes, out=args.out, size=args.size, layers=args.layers, scene=args.scene)
 
 
 def _point(text: str) -> tuple[float, float]:
