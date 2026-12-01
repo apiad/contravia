@@ -15,24 +15,25 @@ BLUE = (0.04, 0.57, 1.0, 1.0)
 
 
 class Navigation:
-    def __init__(self, engine, terrain, graph):
-        self.engine, self.terrain = engine, terrain
+    def __init__(self, engine, terrain, graph, surface):
+        self.engine, self.terrain, self.surface = engine, terrain, surface
         self.router = Router(graph)
         self.worker = ThreadPoolExecutor(max_workers=1, thread_name_prefix="street-route")
         self.job = self.cancelled = self.points = self.destination = self.drawn = None
         self.status = "idle"
 
+    def _height(self, ref, stations, points):
+        grade = self.surface.route_height(ref, stations, points)
+        if self.router.graph.profile(ref)["structure"] == "tunnel":
+            # Keep underground portions readable from above the terrain.
+            for i in range(0, len(points), 128):
+                part = points[i:i + 128]
+                ground = self.terrain.height(part[:, 0], part[:, 1])
+                grade[i:i + len(part)] = np.maximum(grade[i:i + len(part)], ground)
+        return grade + 3.0
+
     def _route(self, start, destination, cancelled):
-        points = self.router.route(start, destination, cancelled.is_set)
-        if points is None:
-            return None
-        y = np.empty(len(points))
-        for i in range(0, len(points), 128):
-            if cancelled.is_set():
-                return None
-            part = points[i:i + 128]
-            y[i:i + len(part)] = self.terrain.height(part[:, 0], part[:, 1])
-        return np.c_[points[:, 0], y + 3.0, points[:, 1]]
+        return self.router.route(start, destination, cancelled.is_set, height=self._height)
 
     def request(self, start, destination):
         self.clear()
