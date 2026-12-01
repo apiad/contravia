@@ -288,6 +288,19 @@ class StreetSurface:
                         np.repeat(colors, 3, axis=0).astype(np.float32),
                         np.arange(len(positions), dtype=np.uint32))
 
+    def grade_offset(self, ref, stations, length):
+        """Return the edge's vertical offset at original-direction stations.
+
+        The caller supplies the alignment length. Only local graph metadata is
+        needed, so this also works with a different terrain sampling level.
+        """
+        stations = np.asarray(stations, dtype=float)
+        if length <= EPS:
+            layer = self._node_layer(self.graph.edge(ref)["a"])
+            return np.full(stations.shape, layer * STRUCTURE_HEIGHT)
+        grade = self._grade_ramp(ref, length)
+        return self._layer(ref) * STRUCTURE_HEIGHT + self._ramp_at(stations, length, grade)
+
     def route_height(self, ref, stations, positions):
         """Return the centreline grade at original-direction stations and world x/z.
 
@@ -300,13 +313,7 @@ class StreetSurface:
             return np.empty(0)
         cells = np.floor(positions / GRADE_STEP).astype(int)
         y = self._grade(positions[:, None, :], cells)[:, 0]
-        layer = self._layer(ref)
-        curve = self._alignment(abs(ref))
-        if curve.length <= EPS:
-            edge = self.graph.edge(ref)
-            return y + self._node_layer(edge["a"]) * STRUCTURE_HEIGHT
-        return y + layer * STRUCTURE_HEIGHT + self._ramp_at(stations, curve.length,
-                                                             self._grade_ramp(ref, curve.length))
+        return y + self.grade_offset(ref, stations, self._alignment(abs(ref)).length)
 
     def _build_height_tile(self, a, b):
         x, z = a * HEIGHT_TILE, b * HEIGHT_TILE
