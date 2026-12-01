@@ -5,18 +5,27 @@ from __future__ import annotations
 import gzip
 import json
 import math
+import sqlite3
 from collections import defaultdict
-from itertools import batched
 from pathlib import Path
 
+from contravia.stream.street_store import (
+    COARSE_WIDTH,
+    SQLITE_MAGIC,
+    VERSION,
+    NodeRecords,
+    Records,
+    StreetStore,
+    write,
+)
 from contravia.street_alignment import ALIGNMENT, STATIONING, Alignment
 
 NAME = "streets.ctg"
-VERSION = 1
+LEGACY_VERSION = 1
 INDEX_CELL = 2000  # metres, anchored at world (0, 0)
 PROJECTION = "contravia.geo.to_local"
 # Same width bands as summary.min_width, with all streets kept at level zero.
-LOD_WIDTHS = (0, 6, 6, 8, 8, 8, 10)
+LOD_WIDTHS = (0, 6, 6, 8, 8, 8, COARSE_WIDTH)
 
 
 def _cells(bounds):
@@ -58,77 +67,115 @@ class StreetGraph:
             return None
 
     def __init__(self, path: str | Path):
+        path = Path(path)
+        self._store = None
         try:
-            with gzip.open(path, "rt", encoding="utf-8") as stream:
-                data = json.load(stream)
-            if data.get("format") != "CTG" or data.get("version") != VERSION:
+            with path.open("rb") as stream:
+                magic = stream.read(len(SQLITE_MAGIC))
+            if magic == SQLITE_MAGIC:
+                self._store = store = StreetStore(path)
+                data = store.manifest
+                if data["format"] != "CTG" or data["version"] != VERSION:
+                    raise ValueError("unsupported format or version")
+                self._metadata(data)
+                counts = data["counts"]
+                self.nodes = NodeRecords(store, counts["nodes"])
+                self.edges = Records(store, "edges", counts["edges"])
+                self.profiles = Records(store, "profiles", counts["profiles"])
+                self.turn_rules = Records(store, "turn_rules", counts["turn_rules"])
+                if not self.edges:
+                    raise ValueError("empty street graph")
+            elif magic.startswith(b"\x1f\x8b"):
+                self._open_legacy(path)
+            else:
                 raise ValueError("unsupported format or version")
-            if (data["projection"], data["alignment"], data["stationing"], data["index_cell"]) != (
-                PROJECTION, ALIGNMENT, STATIONING, INDEX_CELL
-            ):
-                raise ValueError("unsupported coordinate, station or index contract")
-            self.nodes = data["nodes"]
-            self.edges = data["edges"]
-            self.profiles = data["profiles"]
-            self.turn_rules = data["turn_rules"]
-            self.source_sha256 = data["source_sha256"]
-            self.source_bounds = data["bounds_wsen"]
-            if not self.edges or len(bytes.fromhex(self.source_sha256)) != 32:
-                raise ValueError("empty graph or invalid source digest")
-            for profile in self.profiles:
-                if not math.isfinite(profile["width_m"]) or profile["width_m"] <= 0:
-                    raise ValueError("invalid edge width")
-                if any(type(profile[direction]) is not bool for direction in ("forward", "backward")):
-                    raise ValueError("invalid edge directions")
-            self._index = {}
-            references = set()
-            for x, z, refs in data["index"]:
-                if (type(x) is not int or type(z) is not int or (x, z) in self._index
-                        or any(type(i) is not int or not 1 <= i <= len(self.edges) for i in refs)):
-                    raise ValueError("invalid cell posting")
-                self._index[x, z] = refs
-                references.update(refs)
-            if len(references) != len(self.edges):
-                raise ValueError("index omits edges")
-            self._extent = _bounds([(x * INDEX_CELL, z * INDEX_CELL) for x, z in self._index])
-            self._extent[2] += INDEX_CELL
-            self._extent[3] += INDEX_CELL
-            self._by_id = {}
-            for i, edge in enumerate(self.edges, 1):
-                _rectangle(edge["bbox"])
-                knots = edge["knots"]
-                if len(edge["osm_nodes"]) != len(knots) + 2 or any(
-                    len(point) != 2 or not all(math.isfinite(v) for v in point) for point in knots
-                ):
-                    raise ValueError("invalid edge knots or source nodes")
-                if edge["osm_nodes"][0] != edge["a"] or edge["osm_nodes"][-1] != edge["b"]:
-                    raise ValueError("invalid edge source endpoints")
-                profile = edge["profile"]
-                if type(profile) is not int or not 0 <= profile < len(self.profiles) or edge["id"] in self._by_id:
-                    raise ValueError("invalid edge ID or profile")
-                self._by_id[edge["id"]] = i
-                for end, ref in (("a", i), ("b", -i)):
-                    if ref not in self.nodes[edge[end]]["mouths"]:
-                        raise ValueError("missing edge endpoint incidence")
-            for node_id, node in self.nodes.items():
-                x, z = node["xz"]
-                if not math.isfinite(x) or not math.isfinite(z) or len(set(node["mouths"])) != len(node["mouths"]):
-                    raise ValueError("invalid node")
-                if any(self.edge(ref)["a" if ref > 0 else "b"] != node_id for ref in node["mouths"]):
-                    raise ValueError("invalid node incidence")
-            for rule in self.turn_rules:
-                if rule["status"] == "resolved":
-                    mouths = self.nodes[rule["via"]]["mouths"]
-                    if -rule["arrival"] not in mouths or rule["departure"] not in mouths:
-                        raise ValueError("invalid signed restriction")
         except FileNotFoundError:
             raise
-        except (OSError, EOFError, ValueError, TypeError, KeyError, IndexError, AttributeError) as exc:
+        except (OSError, EOFError, ValueError, TypeError, KeyError, IndexError, AttributeError,
+                sqlite3.Error) as exc:
+            self.close()
             raise ValueError(f"{path}: invalid streets.ctg ({exc})") from exc
+
+    def close(self):
+        """Close the indexed file after its workers have finished using the graph."""
+        if self._store is not None:
+            self._store.close()
+
+    def _metadata(self, data):
+        if (data["projection"], data["alignment"], data["stationing"], data["index_cell"]) != (
+            PROJECTION, ALIGNMENT, STATIONING, INDEX_CELL
+        ):
+            raise ValueError("unsupported coordinate, station or index contract")
+        self.source_sha256 = data["source_sha256"]
+        self.source_bounds = data["bounds_wsen"]
+        if len(bytes.fromhex(self.source_sha256)) != 32:
+            raise ValueError("invalid source digest")
+
+    def _open_legacy(self, path):
+        with gzip.open(path, "rt", encoding="utf-8") as stream:
+            data = json.load(stream)
+        if data.get("format") != "CTG" or data.get("version") != LEGACY_VERSION:
+            raise ValueError("unsupported format or version")
+        self._metadata(data)
+        self.nodes = data["nodes"]
+        self.edges = data["edges"]
+        self.profiles = data["profiles"]
+        self.turn_rules = data["turn_rules"]
+        if not self.edges:
+            raise ValueError("empty street graph")
+        for profile in self.profiles:
+            if not math.isfinite(profile["width_m"]) or profile["width_m"] <= 0:
+                raise ValueError("invalid edge width")
+            if any(type(profile[direction]) is not bool for direction in ("forward", "backward")):
+                raise ValueError("invalid edge directions")
+        self._index = {}
+        references = set()
+        for x, z, refs in data["index"]:
+            if (type(x) is not int or type(z) is not int or (x, z) in self._index
+                    or any(type(i) is not int or not 1 <= i <= len(self.edges) for i in refs)):
+                raise ValueError("invalid cell posting")
+            self._index[x, z] = refs
+            references.update(refs)
+        if len(references) != len(self.edges):
+            raise ValueError("index omits edges")
+        self._extent = _bounds([(x * INDEX_CELL, z * INDEX_CELL) for x, z in self._index])
+        self._extent[2] += INDEX_CELL
+        self._extent[3] += INDEX_CELL
+        self._by_id = {}
+        for i, edge in enumerate(self.edges, 1):
+            _rectangle(edge["bbox"])
+            knots = edge["knots"]
+            if len(edge["osm_nodes"]) != len(knots) + 2 or any(
+                len(point) != 2 or not all(math.isfinite(v) for v in point) for point in knots
+            ):
+                raise ValueError("invalid edge knots or source nodes")
+            if edge["osm_nodes"][0] != edge["a"] or edge["osm_nodes"][-1] != edge["b"]:
+                raise ValueError("invalid edge source endpoints")
+            profile = edge["profile"]
+            if type(profile) is not int or not 0 <= profile < len(self.profiles) or edge["id"] in self._by_id:
+                raise ValueError("invalid edge ID or profile")
+            self._by_id[edge["id"]] = i
+            for end, ref in (("a", i), ("b", -i)):
+                if ref not in self.nodes[edge[end]]["mouths"]:
+                    raise ValueError("missing edge endpoint incidence")
+        for node_id, node in self.nodes.items():
+            x, z = node["xz"]
+            if not math.isfinite(x) or not math.isfinite(z) or len(set(node["mouths"])) != len(node["mouths"]):
+                raise ValueError("invalid node")
+            if any(self.edge(ref)["a" if ref > 0 else "b"] != node_id for ref in node["mouths"]):
+                raise ValueError("invalid node incidence")
+        for rule in self.turn_rules:
+            if rule["status"] == "resolved":
+                mouths = self.nodes[rule["via"]]["mouths"]
+                if -rule["arrival"] not in mouths or rule["departure"] not in mouths:
+                    raise ValueError("invalid signed restriction")
 
     def edge(self, ref: int | str) -> dict:
         """Resolve a stable ID or a signed one-based reference to its original-direction edge."""
-        i = self._by_id[ref] if isinstance(ref, str) else abs(ref)
+        if isinstance(ref, str):
+            i = self._by_id[ref] if self._store is None else self._store.edge_ref(ref)
+        else:
+            i = abs(ref)
         if not 1 <= i <= len(self.edges):
             raise IndexError("Street edge reference is outside this pack")
         return self.edges[i - 1]
@@ -150,6 +197,9 @@ class StreetGraph:
         _rectangle(bounds)
         if level < 0:
             raise ValueError("Street LOD must be nonnegative")
+        width = LOD_WIDTHS[min(level, len(LOD_WIDTHS) - 1)]
+        if self._store is not None:
+            return self._store.query(bounds, width)
         x0, z0, x1, z1 = bounds
         a, b, c, d = self._extent
         if not _overlaps(bounds, self._extent):
@@ -157,7 +207,6 @@ class StreetGraph:
         candidates = set()
         for cell in _cells((max(a, x0), max(b, z0), min(c, x1), min(d, z1))):
             candidates.update(self._index.get(cell, ()))
-        width = LOD_WIDTHS[min(level, len(LOD_WIDTHS) - 1)]
         return tuple(i for i in sorted(candidates)
                      if self.profile(i)["width_m"] >= width and _overlaps(self.edge(i)["bbox"], bounds))
 
@@ -232,29 +281,23 @@ def build(pbf: str | Path, path: str | Path) -> dict:
                 stationing=STATIONING, index_cell=INDEX_CELL, source_sha256=digest)
     data["profiles"] = [_profile(profile) for profile in data["profiles"]]
     nodes, edges = data["nodes"], data["edges"]
-    index, mouths = defaultdict(list), defaultdict(list)
+    mouths = defaultdict(list)
     for i, edge in enumerate(edges, 1):
         a, b = edge["a"], edge["b"]
         points = [nodes[a]["xz"], *edge["knots"], nodes[b]["xz"]]
         edge["bbox"] = _bounds(points)
-        for key in _cells(edge["bbox"]):
-            index[key].append(i)
         for node, ref, line in ((a, i, points), (b, -i, points[::-1])):
             x, z = line[0]
             u, v = next((point for point in line[1:] if point != line[0]), line[0])
             mouths[node].append((math.atan2(v - z, u - x), ref))
     for node, outgoing in mouths.items():
         nodes[node]["mouths"] = [ref for _, ref in sorted(outgoing)]
-    data["index"] = [[x, z, refs] for (x, z), refs in sorted(index.items())]
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
     with NamedTemporaryFile(dir=path.parent, delete=False) as temp:
         temporary = Path(temp.name)
     try:
-        encoder = json.JSONEncoder(separators=(",", ":"), sort_keys=True, ensure_ascii=False, allow_nan=False)
-        with temporary.open("wb") as target, gzip.GzipFile(filename="", fileobj=target, mode="wb", mtime=0) as stream:
-            for fragments in batched(encoder.iterencode(data), 8192):
-                stream.write("".join(fragments).encode())
+        write(temporary, data)
         temporary.chmod(0o644)
         os.replace(temporary, path)
     finally:

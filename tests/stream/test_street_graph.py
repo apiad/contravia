@@ -2,12 +2,25 @@
 
 import gzip
 import json
+import sqlite3
+from collections import defaultdict
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing
 
 import numpy as np
 import pytest
 
 from contravia.stream.pack import pack, pack_streets
-from contravia.stream.street_graph import NAME, StreetGraph
+from contravia.stream.street_graph import (
+    ALIGNMENT,
+    INDEX_CELL,
+    NAME,
+    PROJECTION,
+    STATIONING,
+    VERSION,
+    StreetGraph,
+    _cells,
+)
 from contravia.stream.world import Terrain
 from contravia.street_alignment import Alignment
 
@@ -82,7 +95,7 @@ def test_long_edge_cell_queries_and_station_cuts(tmp_path, roads):
     x, z = a.position(a.length / 2)
     left = (x - 100, z - 10, x, z + 10)
     right = (x, z - 10, x + 100, z + 10)
-    assert all(any(g.edge(ref) is edge for ref in g.query(box, 3)) for box in (left, right))
+    assert all(any(g.edge(ref)["id"] == edge["id"] for ref in g.query(box, 3)) for box in (left, right))
     assert not g.query(left, 6)
     (l0, l1), = a.spans(left)
     (r0, r1), = g.alignment(edge["id"]).spans(right)
@@ -114,25 +127,83 @@ def test_normal_pack_discovery_old_pack_and_invalid_sidecars(tmp_path, roads):
     world.close()
     info = pack(terrain, out, levels=2, jobs=1, verbose=False, osm=roads)
     path = out.with_name(NAME)
-    with gzip.open(path, "rt") as source:
-        payload = json.load(source)
     world = Terrain(out)
-    assert len(world.streets.edges) == info["streets"]["edges"]
+    with ThreadPoolExecutor(max_workers=4) as threads:
+        graphs = list(threads.map(lambda _: world.streets, range(16)))
+        assert all(g is graphs[0] for g in graphs)
+        g = graphs[0]
+        assert len(g.edges) == info["streets"]["edges"]
+        assert g.edges[-1] == g.edges[::-1][0]
+        assert g.nodes.get("missing") is None
+        bounds = g.edges[0]["bbox"]
+        expected = g.query(bounds), g.alignment(1).length
+        assert list(threads.map(lambda _: (g.query(bounds), g.alignment(-1).length), range(32))) == [
+            expected
+        ] * 32
+    assert sorted(p.name for p in out.parent.glob("streets.ctg*")) == [NAME]
     world.close()
+    with pytest.raises(sqlite3.ProgrammingError, match="closed database"):
+        g.edge(1)
+    with closing(sqlite3.connect(path)) as db:
+        assert db.execute("PRAGMA user_version").fetchone() == (VERSION,)
+        db.execute("PRAGMA user_version = 999")
+    with pytest.raises(ValueError, match="unsupported format or version"):
+        StreetGraph.discover(out.parent)
+    path.write_bytes(b"CTG")
+    with pytest.raises(ValueError, match="invalid streets.ctg"):
+        StreetGraph.discover(out.parent)
+
+
+def test_open_reader_keeps_original_pack_after_atomic_replacement(tmp_path, roads):
+    pack_streets(roads, tmp_path)
+    old = StreetGraph(tmp_path / NAME)
+    roads.write_text(roads.read_text().replace('v="9 m"', 'v="10 m"'))
+    pack_streets(roads, tmp_path)
+    new = StreetGraph(tmp_path / NAME)
+    ref = "10/2/1/0"
+    assert old.profile(ref)["width_m"] == 9
+    assert new.profile(ref)["width_m"] == 10
+    assert old.source_sha256 != new.source_sha256
+    old.close()
+    new.close()
+
+
+def test_legacy_and_indexed_queries_match_including_exact_bbox(tmp_path, roads):
+    pack_streets(roads, tmp_path)
+    indexed = StreetGraph(tmp_path / NAME)
+    cells = defaultdict(list)
+    for ref, edge in enumerate(indexed.edges, 1):
+        for cell in _cells(edge["bbox"]):
+            cells[cell].append(ref)
+    payload = {
+        "format": "CTG", "version": 1, "projection": PROJECTION, "alignment": ALIGNMENT, "stationing": STATIONING,
+        "index_cell": INDEX_CELL, "source_sha256": indexed.source_sha256, "bounds_wsen": indexed.source_bounds,
+        "nodes": dict(indexed.nodes), "edges": list(indexed.edges), "profiles": list(indexed.profiles),
+        "turn_rules": list(indexed.turn_rules), "index": [[x, z, refs] for (x, z), refs in cells.items()],
+    }
+    path = tmp_path / "legacy.ctg"
+    with gzip.open(path, "wt") as target:
+        json.dump(payload, target)
+    legacy = StreetGraph(path)
+    for ref, edge in enumerate(legacy.edges, 1):
+        assert indexed.edge(edge["id"]) == indexed.edge(-ref) == edge
+        assert indexed.profile(ref) == legacy.profile(ref)
+        _x0, z0, x1, z1 = edge["bbox"]
+        for bounds in (edge["bbox"], (x1, z0, x1, z1), (x1 + 1e-6, z0, x1 + 1e-6, z1)):
+            for level in range(7):
+                assert indexed.query(bounds, level) == legacy.query(bounds, level)
+    indexed.close()
     payload["version"] = -1
     with gzip.open(path, "wt") as target:
         json.dump(payload, target)
     with pytest.raises(ValueError, match="unsupported format or version"):
-        StreetGraph.discover(out.parent)
+        StreetGraph(path)
     payload["version"] = 1
     payload["index"][0][2].append(0)
     with gzip.open(path, "wt") as target:
         json.dump(payload, target)
     with pytest.raises(ValueError, match="invalid cell posting"):
-        StreetGraph.discover(out.parent)
-    path.write_bytes(b"CTG")
-    with pytest.raises(ValueError, match="invalid streets.ctg"):
-        StreetGraph.discover(out.parent)
+        StreetGraph(path)
 
 
 def test_batched_stations_and_tangents_agree_at_reverse_bend_and_cuts():
