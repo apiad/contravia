@@ -85,7 +85,37 @@ def test_vegetation_batches_share_meshes_and_select_lods(tmp_path):
             assert np.isfinite(batch.pos).all()
             if key[0] == "tree":
                 assert np.array_equal(batch.pos, stand.pos[batch.ids])
-                assert batch.tint.shape == batch.pos.shape
+                if batch.tint is None:
+                    assert batch.tile[0] in ("frond", "spray")
+                    assert batch.geometry["uvs"].shape[1] == 2
+                else:
+                    assert batch.tint.shape == batch.pos.shape
+        wood = np.concatenate([b.ids for key, b in near.items() if key[-1] == "wood"])
+        assert np.array_equal(np.sort(wood), np.arange(len(stand.t)))
+        assert all(b.tile is None for b in far.values())
     finally:
         forest.close()
         terrain.close()
+
+
+def test_textured_crowns_keep_seasons_and_tree_contact():
+    from PIL import Image
+
+    from contravia.forest import linear
+    from contravia.stream import canopy
+
+    tint = np.array([.18, .4, .15])
+    tone = np.array([0., .5, 1.])
+    encoded = linear(tint[None, :] * (.85 + .3*tone[:, None]))
+    assert np.all(canopy.palette(encoded, tone) == np.rint(tint*255))
+    for species, tile in (("laurel", "spray"), ("palma", "frond")):
+        with Image.open(canopy.TILES / (tile+".png")) as photo:
+            mask = np.asarray(photo)[:, :, 3] >= 128
+        assert .1 < mask.mean() < .9
+        for level in (0, 1):
+            assert not canopy.crowns(species, level, "bare", 0)
+            leaf = canopy.crowns(species, level, "full", 0)["leaf"]
+            assert leaf["uvs"].min() == 0 and leaf["uvs"].max() == 1
+            assert np.isfinite(leaf["positions"][leaf["indices"]]).all()
+        trunk = canopy.wood(species, "full", 0)["wood"]
+        assert trunk["positions"][:, 1].min() < 0

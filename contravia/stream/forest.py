@@ -14,6 +14,7 @@ from contravia.rules import foliage, shore, trees
 from contravia.rules.ground import SEA
 from contravia.rules.species import SPECIES
 from contravia.rules.treegrammar import PARTS, meshes
+from contravia.stream import canopy
 from contravia.stream.shore import surface
 
 REACH = 520.0  # metres to the nearest point of a node
@@ -38,6 +39,7 @@ class Batch:
     rot: np.ndarray | None = None
     scale: np.ndarray | None = None
     tint: np.ndarray | None = None
+    tile: tuple | None = None
 
 
 @dataclass
@@ -78,11 +80,26 @@ def _prepare(plants, eye, old_lod, old_near, old_grass):
         lod = levels(d, old_lod)
         idx = np.arange(len(stand.t))
         for (species, var, crown, level), group in _groups(stand, idx, np.where(lod == 0, stand.variant, 0), lod):
-            for p, part in enumerate(PARTS):
-                geo = meshes(species, level, crown, var).get(part)
-                if geo is not None:
-                    batches["tree", species, var, crown, level, part] = Batch(
-                        group, geo, stand.pos[group], stand.rot[group], stand.scale[group], stand.tint[group, p])
+            geometry = meshes(species, level, crown, var)
+            if level < 2:
+                trunks = canopy.wood(species, crown, var) if level == 0 else {"wood": geometry["wood"]}
+                geometry = {**trunks, **canopy.crowns(species, level, crown, var)}
+            palm = species in ("palma", "coco")
+            for part, geo in geometry.items():
+                p = PARTS.index(part) if part != "cap" else 0
+                tile = None
+                if level < 2 and p:
+                    colors = canopy.palette(stand.tint[group, p], stand.t.tone[group])
+                    for color in np.unique(colors, axis=0):
+                        rows = group[(colors == color).all(axis=1)]
+                        tile = ("frond" if palm else "spray", tuple(color))
+                        batches["tree", species, var, crown, tile, level, part] = Batch(
+                            rows, geo, stand.pos[rows], stand.rot[rows], stand.scale[rows], tile=tile)
+                else:
+                    if level == 0 and part == "wood":
+                        tile = ("palm" if palm else "bark", ())
+                    batches["tree", species, var, crown, tile, level, part] = Batch(
+                        group, geo, stand.pos[group], stand.rot[group], stand.scale[group], stand.tint[group, p], tile)
         near = foliage.near(d, old_near) & (lod == 0)
         idx = np.flatnonzero(near)
         for (species, var, crown, _), group in _groups(stand, idx, stand.variant[idx], lod[idx]):
@@ -119,6 +136,7 @@ class Forest:
         self._pool = ThreadPoolExecutor(workers, thread_name_prefix="stream-nature")
         self._jobs: set[Future] = set()
         self._meshes = {}
+        self._tile_materials = {}
 
     def rows(self, level: int, a: int, b: int, field=None):
         """Grow one node's woodland, sparse grassland trees and shore mangroves."""
@@ -248,6 +266,10 @@ class Forest:
                 kind = key[0]
                 material = (self.leaf_material[key[-1][0]] if kind == "leaf" else
                             self.grass_material if kind == "grass" else self.material)
+                if batch.tile is not None:
+                    if batch.tile not in self._tile_materials:
+                        self._tile_materials[batch.tile] = canopy.material(self.engine, *batch.tile)
+                    material = self._tile_materials[batch.tile]
                 components = [mesh, Material(material), Transform(pos=batch.pos, rot=batch.rot, scale=batch.scale)]
                 if batch.tint is not None:
                     components.append(Tint(rgb=batch.tint))
@@ -285,14 +307,12 @@ class Forest:
         lod = [0, 0, 0]
         grass = mangles = leaves = 0
         for plot in self.plots.values():
-            seen = set()
             for key, (idx, handle) in plot.live.items():
                 if key[0] == "grass":
                     grass += len(idx)
                 elif key[0] == "leaf":
                     leaves += len(handle.indices)
-                elif key[:-1] not in seen:
-                    seen.add(key[:-1])
+                elif key[-1] == "wood":
                     lod[key[-2]] += len(idx)
                     if key[1] == MANGLE:
                         mangles += len(idx)
