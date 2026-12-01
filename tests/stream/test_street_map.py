@@ -5,7 +5,7 @@ import pytest
 import shapely
 
 from contravia.stream.ctr import Writer
-from contravia.stream.street_map import CLEARANCE, MIN_LEVEL, StreetMap, map_style
+from contravia.stream.street_map import CLEARANCE, MIN_LEVEL, StreetMap, _atlas_resolution, map_style
 from contravia.stream.streets import StreetSurface, _hits
 from contravia.stream.world import Terrain
 from tests.stream.test_streets import Graph
@@ -127,7 +127,10 @@ def test_country_width_follows_view_scale_at_l6(ground):
     assert map_style(500) == 512
     assert map_style(15) == 0
     map_view = world_triangles(roads, node, style=style)
-    assert np.ptp(map_view[..., 2]) == pytest.approx(1.4 * style, abs=1e-4)
+    side = ground.node_box(*node)[2]
+    pitch = side / _atlas_resolution(side, style)
+    assert np.ptp(map_view[..., 2]) == pytest.approx(1.4 * style, abs=2 * pitch)
+    assert pitch <= style / 4
     assert len(_hits(map_view, (400, 900)))
     assert edges.calls[-1][1] == 9
     assert StreetMap(ground, Edges()).mesh(*node, style=style) is None
@@ -164,3 +167,17 @@ def test_country_overlap_coalesces_without_joining_grades(ground):
     assert np.sum(shapely.area(polys)) == pytest.approx(2 * area, rel=1e-6)
     hits = np.unique(_hits(triangles, (452, 273)))
     assert np.ptp(hits) == pytest.approx(5, abs=1e-5)
+
+
+
+def test_country_scale_blends_linked_axes_through_a_mixed_terrain_rim(ground):
+    # L6 and L7 have the same atlas lattice pitch here, independent of which
+    # height mesh the current terrain cut draws.
+    edges = Edges((1, [(23000, 3000), (25600, 3400)], 8),
+                  (2, [(25600, 3400), (27500, 3750)], 7))
+    roads = StreetMap(ground, edges)
+    fine = world_triangles(roads, (6, 1, 0), style=1024)
+    coarse = world_triangles(roads, (7, 1, 0), style=1024)
+    for z in np.linspace(3000, 3800, 9):
+        assert len(_hits(fine, (25600, z)))
+        assert len(_hits(coarse, (25600, z)))
