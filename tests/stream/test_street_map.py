@@ -153,3 +153,14 @@ def test_country_simplification_keeps_closed_roundabout(ground):
     roads = StreetMap(ground, Edges((1, ring, 8)))
     triangles = world_triangles(roads, (6, 0, 0), style=1024)
     assert len(triangles) > 0
+
+
+def test_country_overlap_coalesces_without_joining_grades(ground):
+    points = [(40, 260), (750, 260)]
+    roads = StreetMap(ground, Edges((1, points, 10), (2, points, 10), (3, points, 10, 1)))
+    triangles = world_triangles(roads, (2, 0, 0), style=128)
+    polys = shapely.polygons(triangles[..., [0, 2]])
+    area = shapely.area(shapely.union_all(polys))
+    assert np.sum(shapely.area(polys)) == pytest.approx(2 * area, rel=1e-6)
+    hits = np.unique(_hits(triangles, (452, 273)))
+    assert np.ptp(hits) == pytest.approx(5, abs=1e-5)
