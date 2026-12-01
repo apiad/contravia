@@ -280,6 +280,19 @@ class Terrain:
             faces = np.concatenate([faces.ravel(), fine["faces"] + base])
             if fine["inland_water"]:
                 positions, normals, colors, surf, faces = _river_skirts(positions, normals, colors, surf, faces, side, drop)
+        # Surface IDs are categories. Interpolating 0 to 11 across a bank used to draw
+        # every intervening pattern (including pavement). Interpolate layer weights instead.
+        weights = None
+        surf = np.zeros(len(positions), np.int32)
+        if cover and level <= 1:
+            from manifoldx.resources import SURFACE_TERRAIN
+            from contravia.stream.materials import ground_weights
+
+            col = np.clip(np.rint(positions[:, 0] / q).astype(int) + 1, 0, quads + 2)
+            row = np.clip(np.rint(positions[:, 2] / q).astype(int) + 1, 0, quads + 2)
+            weights = ground_weights(codes[row, col], None if field is None else field[0],
+                                     x0 + positions[:, 0], z0 + positions[:, 2])
+            surf.fill(SURFACE_TERRAIN)
         if nature and field is not None:
             from contravia.mesh import MeshBuilder
             from contravia.rules import shore as rules
@@ -292,13 +305,15 @@ class Terrain:
             normals = np.concatenate([normals, rocks.normals])
             colors = np.concatenate([colors, rocks.colors])
             surf = np.concatenate([surf, np.zeros(len(rocks.positions), np.int32)])
+            if weights is not None and len(rocks.positions):
+                weights = np.pad(weights, ((0, len(rocks.positions)), (0, 0)))
             faces = np.concatenate([faces.ravel(), rocks.indices + base])
         if not len(faces):
             return None  # open sea: the water plane draws it, and the streamer keeps an empty cell
         # MeshData.indices is the flat list of indices, as manifoldx's streamer packs it (a third of a
         # 2-D triangle list would be drawn if it were not).
         return MeshData(positions=positions, normals=normals, colors=colors,
-                        indices=np.asarray(faces, np.uint32).ravel(), surfaces=surf.astype(np.int32))
+                        indices=np.asarray(faces, np.uint32).ravel(), surfaces=surf, facade=weights)
 
 
 def _river_skirts(positions, normals, colors, surfaces, faces, side, drop):

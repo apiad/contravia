@@ -1,14 +1,4 @@
-"""What the streaming ground is drawn with: the sea, and the material the ground's vertices ask for.
-
-The tone of a vertex is not here: `stream.cover` mixes the two classes its cell carries and hands the
-ground's mottled surface to the material. The material is manifoldx's `StandardMaterial` with
-`detail=True`, which draws grass, soil and tufts up close and fades to the flat tone with distance, the
-same detail the game's cells use. A cell with no class falls back to the game's ground tone.
-
-The sea is the game's open water (`manifoldx.resources.SeaMaterial`) as one large plane at the water
-level: ripples, the sky in it and the sun's glitter. A manifoldx without it still draws the plane, flat
-and blue, so the app never depends on the shader being there.
-"""
+"""Materials for the close terrain, its banks and the open sea."""
 
 from __future__ import annotations
 
@@ -36,3 +26,39 @@ def sea_material():
     except ImportError:
         return StandardMaterial("#0b2438", roughness=0.2)
     return SeaMaterial(color=SEA_COLOUR)
+
+
+def ground_material(engine):
+    """Four tileable scans in one mipmapped array, shared by every terrain node."""
+    from importlib.resources import files
+
+    from manifoldx.resources import StandardMaterial
+    from manifoldx.textures import texture_array, write_layer
+
+    with files("contravia.stream").joinpath("ground_tiles.npz").open("rb") as source, np.load(source) as pack:
+        levels = [pack[key] for key in sorted(pack.files, key=int, reverse=True)]
+    count, size = levels[0].shape[:2]
+    tiles = texture_array(engine, count, size)
+    for layer in range(count):
+        write_layer(engine, tiles, layer, [level[layer] for level in levels])
+    return StandardMaterial("#ffffff", roughness=0.95, vertex_colors=True, faded=True, baked=tiles)
+
+
+def ground_weights(codes, field, x, z):
+    """Linear weights for litter, grass, mud and sand. Underwater and rock retain the mesh colour."""
+    from contravia.rules import shore
+
+    forest = np.isin(codes, (10, 95))
+    grass = np.isin(codes, (20, 30, 40, 90, 100))
+    weights = np.zeros((len(codes), 4), np.float32)
+    weights[:, 0] = forest
+    weights[:, 1] = grass
+    if field is not None:
+        d = field.sample(field.d, x, z)
+        kind = field.sample(field.w, x, z)
+        land = sum(kind[:, i] * shore.smooth(a, b, d) for i, (a, b) in enumerate(shore.BAND))
+        weights *= land[:, None]
+        exposed = (1 - land) * shore.smooth(-0.2, 0.6, d)
+        weights[:, 2] = exposed * (kind[:, shore.BANK] + kind[:, shore.MANGROVE])
+        weights[:, 3] = exposed * kind[:, shore.BEACH]
+    return weights
