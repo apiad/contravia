@@ -30,6 +30,19 @@ def _cross(a, b):
     return a[..., 0] * b[..., 1] - a[..., 1] * b[..., 0]
 
 
+def _raised_pieces(triangles, heights, color, layer):
+    """Attach the affine height correction to each nondegenerate footprint."""
+    if not np.any(heights):
+        return [(poly, color, layer, None) for poly in shapely.polygons(triangles)]
+    delta = triangles[:, 1:] - triangles[:, :1]
+    valid = abs(_cross(delta[:, 0], delta[:, 1])) > EPS
+    dz = heights[valid, 1:] - heights[valid, :1]
+    gradient = np.linalg.solve(delta[valid], dz[..., None])[..., 0]
+    base = heights[valid, 0] - np.sum(gradient * triangles[valid, 0], axis=1)
+    return [(poly, color, layer, (g, h))
+            for poly, g, h in zip(shapely.polygons(triangles[valid]), gradient, base)]
+
+
 class StreetSurface:
     """Supply node-local meshes and heights from one world-space road surface."""
 
@@ -40,6 +53,7 @@ class StreetSurface:
         # a concurrent miss can safely compute the same result twice.
         self._alignment = lru_cache(maxsize=1024)(graph.alignment)
         self._section = lru_cache(maxsize=1024)(lambda ref: section(graph.profile(ref)))
+        self._node_layer = lru_cache(maxsize=1024)(self._make_node_layer)
         self._junction = lru_cache(maxsize=512)(self._make_junction)
         self._height_tile = lru_cache(maxsize=64)(self._build_height_tile)
 
@@ -51,15 +65,37 @@ class StreetSurface:
         layer = profile["layer"]
         return max(1, layer) if structure == "bridge" else min(-1, layer)
 
+    def _make_node_layer(self, node):
+        layers = {self._layer(ref) for ref in self.graph.nodes[node]["mouths"]} - {0}
+        # Carry the deck height to the tagged abutment. An underpass can cross
+        # only a few metres past it, so the adjacent approach carries the ramp.
+        return next(iter(layers)) if len(layers) == 1 else 0
+
+    def _grade_ramp(self, ref, length):
+        edge = self.graph.edge(ref)
+        layer = self._layer(ref)
+        start = (self._node_layer(edge["a"]) - layer) * STRUCTURE_HEIGHT
+        end = (self._node_layer(edge["b"]) - layer) * STRUCTURE_HEIGHT
+        ramp = min(length / 2 if start and end else length, 45.0)
+        return start, end, ramp
+
+    @staticmethod
+    def _ramp_at(stations, length, grade):
+        start, end, ramp = grade
+        if start * end > 0 and length <= 2 * ramp:
+            return start + stations / length * (end - start)
+        return (start * np.maximum(0, 1 - stations / ramp)
+                + end * np.maximum(0, 1 - (length - stations) / ramp))
+
     def _cut(self, ref):
         edge = self.graph.edge(ref)
         return self._junction(edge["a" if ref > 0 else "b"])[0].get(ref, 0.0)
 
     def _make_junction(self, node_id):
-        """Allocate trim per mouth and construct separate crossings for each grade."""
+        """Allocate trim per mouth and join roads that share the same graph node."""
         node = self.graph.nodes[node_id]
         center = np.asarray(node["xz"])
-        by_level = defaultdict(list)
+        mouths = []
         for ref in node["mouths"]:
             curve = self._alignment(abs(ref))
             if curve.length <= EPS:
@@ -67,36 +103,43 @@ class StreetSurface:
             _, tangent = curve.sample([0 if ref > 0 else curve.length])
             outward = tangent[0] if ref > 0 else -tangent[0]
             bands, color = self._section(abs(ref))
-            by_level[self._layer(ref)].append((atan2(outward[1], outward[0]), ref, bands, color))
+            mouths.append((atan2(outward[1], outward[0]), ref, bands, color))
         cuts, patches = {}, []
-        for layer, mouths in by_level.items():
-            if len(mouths) < 2:
-                continue
-            mouths.sort(key=lambda mouth: mouth[:2])
-            ends = []
-            for i, (angle, ref, bands, color) in enumerate(mouths):
-                before = (angle - mouths[i - 1][0]) % (2 * pi)
-                after = (mouths[(i + 1) % len(mouths)][0] - angle) % (2 * pi)
-                curve = self._alignment(abs(ref))
-                width = max(abs(bands[0].left), bands[-1].right)
-                gap = max(0.35, min(pi / 2, before, after))
-                # Both ends together may consume at most 60% of a physical link.
-                cut = min(curve.length * 0.30, REACH, width / tan(gap / 2))
-                cuts[ref] = cut
-                edge_end = cut if ref > 0 else curve.length - cut
-                position, tangent = curve.sample([edge_end])
-                normal = np.array([-tangent[0, 1], tangent[0, 0]])
-                left = position[0] + normal * bands[0].left
-                right = position[0] + normal * bands[-1].right
-                if ref < 0:
-                    left, right = right, left
-                patches.append((Polygon((center, left, right)), color, layer, None))
-                ring = self.graph.profile(ref)["osm"].get("junction") in {"roundabout", "circular"}
-                ends.append((angle, left, right, color, ring))
-            for (angle, _, right, color, ring), (next_angle, left, _, _, next_ring) in pairwise(ends + ends[:1]):
-                gap = (next_angle - angle) % (2 * pi)
-                if EPS < gap < 0.75 * pi and not (ring and next_ring):
-                    patches.append((Polygon((center, right, left)), color, layer, None))
+        if len(mouths) < 2:
+            return cuts, tuple(patches)
+        mouths.sort(key=lambda mouth: mouth[:2])
+        layer = self._node_layer(node_id)
+        ends = []
+        for i, (angle, ref, bands, color) in enumerate(mouths):
+            before = (angle - mouths[i - 1][0]) % (2 * pi)
+            after = (mouths[(i + 1) % len(mouths)][0] - angle) % (2 * pi)
+            curve = self._alignment(abs(ref))
+            width = max(abs(bands[0].left), bands[-1].right)
+            gap = max(0.35, min(pi / 2, before, after))
+            # Both ends together may consume at most 60% of a physical link.
+            cut = min(curve.length * 0.30, REACH, width / tan(gap / 2))
+            cuts[ref] = cut
+            edge_end = cut if ref > 0 else curve.length - cut
+            position, tangent = curve.sample([edge_end])
+            normal = np.array([-tangent[0, 1], tangent[0, 0]])
+            left = position[0] + normal * bands[0].left
+            right = position[0] + normal * bands[-1].right
+            if ref < 0:
+                left, right = right, left
+            grade = self._grade_ramp(ref, curve.length)
+            rise = (self._layer(ref) - layer) * STRUCTURE_HEIGHT + self._ramp_at(edge_end, curve.length, grade)
+            points = np.array([[center, left, right]])
+            patches.extend(_raised_pieces(points, np.array([[0, rise, rise]]), color, layer))
+            ends.append((angle, left, right, color, rise))
+        for previous, following in pairwise(ends + ends[:1]):
+            angle, _, right, color, rise = previous
+            next_angle, left, _, _, next_rise = following
+            gap = (next_angle - angle) % (2 * pi)
+            # A two-mouth bend needs both outer corners. A junction with more
+            # mouths leaves an empty sector when no road uses it.
+            if EPS < gap and (len(ends) == 2 or gap <= pi):
+                points = np.array([[center, right, left]])
+                patches.extend(_raised_pieces(points, np.array([[0, rise, next_rise]]), color, layer))
         return cuts, tuple(patches)
 
     def _ribbon(self, ref, bounds, detailed):
@@ -118,8 +161,12 @@ class StreetSurface:
                     steps.append((a, b))
         layer = self._layer(ref)
         result = []
+        grade = self._grade_ramp(ref, curve.length)
         for a, b in steps:
-            stations = np.asarray(curve.stations(STEP, a, b))
+            regular = curve.stations(STEP, a, b)
+            anchors = (grade[2], curve.length - grade[2]) if grade[0] or grade[1] else ()
+            stations = np.asarray(sorted(set(regular).union(s for s in anchors if a < s < b)))
+            deck_rise = self._ramp_at(stations, curve.length, grade)
             points, tangents = curve.sample(stations)
             normal = np.stack((-tangents[:, 1], tangents[:, 0]), axis=1)
             if not detailed:
@@ -137,7 +184,7 @@ class StreetSurface:
             for band in draw_bands:
                 sides = points[:, None] + normal[:, None] * np.asarray([band.left, band.right])[None, :, None]
                 quads = sides[rows, [0, 0, 1, 1]]
-                if not band.rise:
+                if not band.rise and not np.any(deck_rise):
                     for i, quad in enumerate(shapely.polygons(quads)):
                         color = band.color
                         if band.marking and (stations[i] < start + STEP or stations[i + 1] > end - STEP
@@ -148,14 +195,8 @@ class StreetSurface:
                 # A nonplanar sweep has two affine patches. Keep their common
                 # station edge at one height even as the tangent rotates.
                 for corners in ([0, 1, 2], [0, 2, 3]):
-                    triangles = quads[:, corners]
-                    delta = triangles[:, 1:] - triangles[:, :1]
-                    dz = band.rise * faded[rows[:, corners]]
-                    valid = abs(_cross(delta[:, 0], delta[:, 1])) > EPS
-                    gradient = np.linalg.solve(delta[valid], (dz[valid, 1:] - dz[valid, :1])[..., None])[..., 0]
-                    base = dz[valid, 0] - np.sum(gradient * triangles[valid, 0], axis=1)
-                    result.extend((poly, band.color, layer, (g, h))
-                                  for poly, g, h in zip(shapely.polygons(triangles[valid]), gradient, base))
+                    heights = (deck_rise + band.rise * faded)[rows[:, corners]]
+                    result.extend(_raised_pieces(quads[:, corners], heights, band.color, layer))
         return result
 
     def _pieces(self, bounds, level):
@@ -278,8 +319,6 @@ class StreetSurface:
             result[misses] = self.terrain.height(x[misses], z[misses], near=hint)
         return result.item() if result.ndim == 0 else result
 
-
-Polygon = shapely.Polygon
 
 
 def _parts(geometries, owners):

@@ -152,7 +152,8 @@ def test_wide_bands_enter_cells_with_no_centerline():
     assert surface.height(30, 43) == Ground().height(30, 43)
 
 
-def test_varadero_six_mouth_crossing_preserves_the_real_short_link():
+@pytest.fixture(scope="module")
+def varadero():
     from contravia.stream.world import Terrain
 
     path = os.environ.get("CONTRAVIA_STREET_PILOT")
@@ -160,20 +161,86 @@ def test_varadero_six_mouth_crossing_preserves_the_real_short_link():
         pytest.skip("Set CONTRAVIA_STREET_PILOT to the folder containing island.ctr and streets.ctg")
     ground = Terrain(Path(path) / "island.ctr")
     try:
-        graph = ground.streets
-        surface = StreetSurface(ground, graph)
-        mouths = graph.nodes["353819520"]["mouths"]
-        assert len(mouths) == 6
-        ref = min(mouths, key=lambda ref: graph.alignment(ref).length)
-        curve = graph.alignment(ref)
-        assert curve.length == pytest.approx(5.81, abs=0.01)
-        assert curve.length - surface._cut(ref) - surface._cut(-ref) > 2
-        points, _ = curve.sample(np.linspace(0, curve.length, 121))
-        cells = np.floor(points / ground.cell - ground.origin).astype(int)
-        meshes = {(a, b): triangles(surface, 0, a, b) for a, b in set(map(tuple, cells))}
-        ys = surface.height(*points.T)
-        for p, y, (a, b) in zip(points, ys, cells):
-            assert min(abs(_hits(meshes[a, b], p) - y)) < 0.001
-        assert np.max(abs(np.diff(ys))) < 0.05
+        yield StreetSurface(ground, ground.streets)
     finally:
         ground.close()
+
+
+def _assert_matches_mesh(surface, points, heights):
+    ground = surface.terrain
+    cells = np.floor(points / ground.cell - ground.origin).astype(int)
+    meshes = {(a, b): triangles(surface, 0, a, b) for a, b in set(map(tuple, cells))}
+    for p, y, (a, b) in zip(points, heights, cells):
+        assert min(abs(_hits(meshes[a, b], p) - y)) < 0.001
+
+
+def test_varadero_six_mouth_crossing_preserves_the_real_short_link(varadero):
+    graph = varadero.graph
+    mouths = graph.nodes["353819520"]["mouths"]
+    assert len(mouths) == 6
+    ref = min(mouths, key=lambda ref: graph.alignment(ref).length)
+    curve = graph.alignment(ref)
+    assert curve.length == pytest.approx(5.81, abs=0.01)
+    assert curve.length - varadero._cut(ref) - varadero._cut(-ref) > 2
+    points, _ = curve.sample(np.linspace(0, curve.length, 121))
+    ys = varadero.height(*points.T)
+    _assert_matches_mesh(varadero, points, ys)
+    assert np.max(abs(np.diff(ys))) < 0.05
+
+
+def test_varadero_bascule_approaches_and_underpasses(varadero):
+    graph = varadero.graph
+    refs = graph.query((110180, -400, 110600, 30), 0)
+    decks = [ref for ref in refs if graph.profile(ref)["osm"].get("bridge") == "movable"]
+    assert len(decks) == 2
+
+    def inside_mouth(ref):
+        curve = graph.alignment(ref)
+        s = 0.01 if ref > 0 else curve.length - 0.01
+        return curve.sample([s])[0][0]
+
+    for ref in decks:
+        edge = graph.edge(ref)
+        for node, mouth in ((edge["a"], ref), (edge["b"], -ref)):
+            approach, = [r for r in graph.nodes[node]["mouths"] if r != mouth]
+            points = np.array([inside_mouth(approach), graph.nodes[node]["xz"], inside_mouth(mouth)])
+            ys = varadero.height(*points.T)
+            assert np.ptp(ys) < 0.05
+            _assert_matches_mesh(varadero, points, ys)
+
+        curve = graph.alignment(ref)
+        axis = shapely.LineString(curve.sample(curve.stations(0.5))[0])
+        crossings = []
+        for other in graph.query(axis.bounds, 0):
+            if graph.profile(other)["structure"] != "none":
+                continue
+            curve = graph.alignment(other)
+            underpass = shapely.LineString(curve.sample(curve.stations(0.5))[0])
+            crossing = axis.intersection(underpass)
+            if axis.crosses(underpass) and crossing.geom_type == "Point":
+                crossings.append((crossing.x, crossing.y))
+        assert len(crossings) == 2
+        for x, z in crossings:
+            ground = varadero.terrain.height(x, z)
+            low = varadero.height(x, z, near=ground)
+            high = varadero.height(x, z, near=ground + 5)
+            assert low == pytest.approx(ground, abs=0.2)
+            assert high - low > 4.9
+            _assert_matches_mesh(varadero, np.array([[x, z], [x, z]]), [low, high])
+
+
+@pytest.mark.parametrize("layer", [1, -1])
+def test_structure_joins_explicit_approaches_at_shared_nodes(layer):
+    graph = Graph([(0, 10), (40, 10), (80, 10), (120, 10), (60, 0), (60, 20)],
+                  [(0, 1, [], {}), (1, 2, [], {"layer": layer}), (2, 3, [], {}), (4, 5, [], {})])
+    surface = StreetSurface(Ground(), graph)
+    for endpoint in (40, 80):
+        xs = np.asarray([endpoint - 0.01, endpoint, endpoint + 0.01])
+        ys = surface.height(xs, 10)
+        assert np.ptp(ys) < 0.05
+        for x, y in zip(xs, ys):
+            mesh = triangles(surface, 0, int(x // 20), 0)
+            assert np.min(np.abs(_hits(mesh, (x, 10)) - y)) < 0.001
+    base = Ground().height(60, 10) + 0.1
+    assert surface.height(60, 10, near=base) == pytest.approx(base)
+    assert surface.height(60, 10, near=base + layer * 5) == pytest.approx(base + layer * 5)
