@@ -268,3 +268,19 @@ def test_tagged_section_boxes_measured_width_and_slopes_kerbs_at_both_lods():
 
     graph.profile(1)["lanes_backward"] = 0
     assert all(band.color != MEDIAN for band in StreetSurface(Ground(), graph)._section(1)[0])
+
+
+def test_route_height_follows_the_approach_and_selects_the_routed_deck():
+    graph = Graph([(0, 10), (40, 10), (80, 10), (60, 0), (60, 20)],
+                  [(0, 1, [], {}), (1, 2, [], {"layer": 1}), (3, 4, [], {})])
+    surface = StreetSurface(Ground(), graph)
+    for ref, stations in ((1, [0, 20, 40]), (2, [0, 20, 40]), (3, [0, 10, 20])):
+        positions, _ = graph.alignment(ref).sample(stations)
+        route = surface.route_height(-ref, stations, positions)
+        mesh = surface.height(*positions.T, near=route)
+        np.testing.assert_allclose(route, mesh, atol=0.001)
+    same_xz = np.array([[60, 10]])
+    upper = surface.route_height(2, [20], same_xz)
+    lower = surface.route_height(3, [10], same_xz)
+    np.testing.assert_allclose(upper - lower, 5)
+    assert surface.route_height(2, [], np.empty((0, 2))).size == 0

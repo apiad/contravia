@@ -288,6 +288,26 @@ class StreetSurface:
                         np.repeat(colors, 3, axis=0).astype(np.float32),
                         np.arange(len(positions), dtype=np.uint32))
 
+    def route_height(self, ref, stations, positions):
+        """Return the centreline grade at original-direction stations and world x/z.
+
+        This samples the edge's grade and shared approach ramp directly. Route
+        lines need no kerb, median, or crossing-polygon height corrections.
+        """
+        stations = np.asarray(stations, dtype=float)
+        positions = np.asarray(positions, dtype=float)
+        if not len(stations):
+            return np.empty(0)
+        cells = np.floor(positions / GRADE_STEP).astype(int)
+        y = self._grade(positions[:, None, :], cells)[:, 0]
+        layer = self._layer(ref)
+        curve = self._alignment(abs(ref))
+        if curve.length <= EPS:
+            edge = self.graph.edge(ref)
+            return y + self._node_layer(edge["a"]) * STRUCTURE_HEIGHT
+        return y + layer * STRUCTURE_HEIGHT + self._ramp_at(stations, curve.length,
+                                                             self._grade_ramp(ref, curve.length))
+
     def _build_height_tile(self, a, b):
         x, z = a * HEIGHT_TILE, b * HEIGHT_TILE
         return self._triangles((x, z, x + HEIGHT_TILE, z + HEIGHT_TILE), 0)[0]
