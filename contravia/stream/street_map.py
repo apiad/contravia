@@ -105,13 +105,46 @@ def _drape(triangles, heights):
 
     if flat:
         return result, np.full(result.shape[:2], heights[0, 0]), rows
+    return result, _plane_y(result, heights, plane_ids), rows
+
+
+def _plane_y(xz, heights, plane_ids):
     iz, ix = np.divmod(plane_ids // 2, N)
-    u, v = (result - np.column_stack((ix, iz))[:, None]).transpose(2, 0, 1)
+    u, v = (xz - np.column_stack((ix, iz))[:, None]).transpose(2, 0, 1)
     a, b = heights[iz, ix, None], heights[iz, ix + 1, None]
     c, d = heights[iz + 1, ix, None], heights[iz + 1, ix + 1, None]
-    y = np.where((plane_ids % 2)[:, None], d + (1 - u) * (c - d) + (1 - v) * (b - d),
-                 a + u * (b - a) + v * (c - a))
-    return result, y, rows
+    return np.where((plane_ids % 2)[:, None], d + (1 - u) * (c - d) + (1 - v) * (b - d),
+                    a + u * (b - a) + v * (c - a))
+
+
+def _drape_atlas(triangles, heights, grades):
+    """Coalesce visible overlap within a batch, separately at each grade."""
+    chunks, all_y = [], []
+    flat = np.all(heights == heights[0, 0])
+    tree = None if flat else _plane_grid()
+    frame = shapely.box(0, 0, N, N)
+    polygons = shapely.polygons(triangles)
+    for grade in np.unique(grades):
+        footprint = shapely.union_all(polygons[grades == grade])
+        pieces = shapely.get_parts(shapely.intersection(footprint, frame))
+        if tree is None:
+            plane_ids = np.zeros(len(pieces), dtype=int)
+        else:
+            sources, plane_ids = tree.query(pieces, predicate="intersects")
+            pieces = shapely.intersection(pieces[sources], tree.geometries[plane_ids])
+        faces, owners = shapely.get_parts(shapely.constrained_delaunay_triangles(pieces), return_index=True)
+        if not len(faces):
+            continue
+        xz = shapely.get_coordinates(faces).reshape(-1, 4, 2)[:, :3]
+        y = heights[0, 0] if flat else _plane_y(xz, heights, plane_ids[owners])
+        y = np.broadcast_to(y + grade, xz.shape[:2])
+        if grade >= CLEARANCE:
+            y = np.maximum(y, WATER_Y + CLEARANCE)
+        chunks.append(xz)
+        all_y.append(y)
+    if not chunks:
+        return np.empty((0, 3, 2)), np.empty((0, 3))
+    return np.concatenate(chunks), np.concatenate(all_y)
 
 
 def _near_rim(xz, y, owners, origin, step, terrain):
@@ -290,33 +323,35 @@ class StreetMap:
         triangles = triangles[keep]
         # An alignment can double back. Remove collapsed triangles before GEOS.
         keep_area = _cross(triangles[:, 1] - triangles[:, 0], triangles[:, 2] - triangles[:, 0]) != 0
-        xz, y, rows = _drape(triangles[keep_area], heights)
-        if near_rim:
-            xz, y, rows = _near_rim(xz, y, rows, origin, step, self.terrain)
+        triangles = triangles[keep_area]
+        grade = np.asarray(grades)[keep][keep_area]
+        if style >= COUNTRY_SCALE:
+            xz, y = _drape_atlas(triangles, heights, grade[:, 0])
+        else:
+            xz, y, rows = _drape(triangles, heights)
+            if near_rim:
+                xz, y, rows = _near_rim(xz, y, rows, origin, step, self.terrain)
+            grade = grade[rows]
+            y += grade[:, :1]
+            varying = np.ptp(grade, axis=1) > 0
+            if varying.any():
+                a, b, c = np.moveaxis(triangles[rows[varying]], 1, 0)
+                delta = xz[varying] - a[:, None]
+                den = _cross(b - a, c - a)[:, None]
+                u = _cross(delta, (c - a)[:, None]) / den
+                v = _cross((b - a)[:, None], delta) / den
+                ga, gb, gc = grade[varying].T
+                y[varying] += u * (gb - ga)[:, None] + v * (gc - ga)[:, None]
+            if style:
+                y = np.where(grade[:, :1] >= CLEARANCE, np.maximum(y, WATER_Y + CLEARANCE), y)
+
         # MeshData is float32. Reject zero-area slivers in that representation.
         local = (xz * step).astype(np.float32)
         signed = _cross(local[:, 1] - local[:, 0], local[:, 2] - local[:, 0])
         valid = signed != 0
         if not valid.any():
             return None
-        local, y, rows = local[valid], y[valid], rows[valid]
-        parents = np.flatnonzero(keep)[keep_area][rows]
-        grade = np.asarray(grades)[parents]
-        offset = grade[:, :1]
-        varying = np.ptp(grade, axis=1) > 0
-        if varying.any():
-            original = triangles[keep_area][rows[varying]]
-            a, b, c = np.moveaxis(original, 1, 0)
-            delta = xz[valid][varying] - a[:, None]
-            den = _cross(b - a, c - a)[:, None]
-            u = _cross(delta, (c - a)[:, None]) / den
-            v = _cross((b - a)[:, None], delta) / den
-            y[varying] += u * (grade[varying, 1:2] - offset[varying]) + v * (grade[varying, 2:] - offset[varying])
-        y += offset
-        # A narrow causeway can disappear from the coarse terrain mip. Keep
-        # its map trace visible over the sea plane, excluding tunnels.
-        if visual_width:
-            y = np.where(offset >= CLEARANCE, np.maximum(y, WATER_Y + CLEARANCE), y)
+        local, y = local[valid], y[valid]
         positions = np.stack((local[..., 0], y, local[..., 1]), axis=-1).astype(np.float32)
         flip = signed[valid] > 0
         positions[flip] = positions[flip][:, [0, 2, 1]]
@@ -326,7 +361,8 @@ class StreetMap:
             ink = ATLAS_MAIN if style >= COUNTRY_SCALE else ATLAS_STREETS
             colors = np.broadcast_to(np.float32(ink), (len(positions), 3))
         else:
-            colors = np.where(np.asarray(surfaces)[parents, None], GRAVEL, ASPHALT).astype(np.float32)
+            gravel = np.asarray(surfaces)[keep][keep_area][rows[valid]]
+            colors = np.where(gravel[:, None], GRAVEL, ASPHALT).astype(np.float32)
         return positions.reshape(-1, 3), np.repeat(norm, 3, axis=0), np.repeat(colors, 3, axis=0)
 
     def mesh(self, level, a, b, *, style=0):
