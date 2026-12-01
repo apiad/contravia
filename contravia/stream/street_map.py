@@ -2,7 +2,7 @@
 
 from functools import lru_cache
 from itertools import batched, chain, groupby, pairwise
-from math import ceil, floor, hypot
+from math import ceil, floor, hypot, log2
 
 import numpy as np
 import shapely
@@ -10,13 +10,26 @@ from manifoldx.streaming import MeshData
 
 from contravia.rules.ground import WATER_Y
 from contravia.stream.street_section import ASPHALT, GRAVEL, REACH
+from contravia.stream.streets import GRADE_STEP
 from contravia.stream.world import APRON, N, _bilinear
 
 MIN_LEVEL = 2
-COUNTRY_LEVEL = 9
+COUNTRY_LEVEL = 9  # Graph prominence query, independent of the drawn terrain level.
+COUNTRY_SCALE = 128  # metres per pixel
+STYLE_START = 16
+# Same mustard and paper pigments as the atlas, in linear RGB.
+ATLAS_MAIN = tuple((channel / 255) ** 2.2 for channel in (242, 193, 78))
+ATLAS_STREETS = tuple((channel / 255) ** 2.2 for channel in (244, 239, 228))
 CLEARANCE = 0.10
 STRUCTURE_HEIGHT = 5.0
 UNPAVED = {"dirt", "earth", "gravel", "unpaved", "ground", "sand"}
+
+
+def map_style(metres_per_pixel):
+    """Return a stable width band for the map camera, or 0 for physical width."""
+    if metres_per_pixel < STYLE_START:
+        return 0
+    return 1 << floor(log2(metres_per_pixel) + 0.5)
 
 
 def _cross(a, b):
@@ -99,6 +112,63 @@ def _drape(triangles, heights):
     y = np.where((plane_ids % 2)[:, None], d + (1 - u) * (c - d) + (1 - v) * (b - d),
                  a + u * (b - a) + v * (c - a))
     return result, y, rows
+
+
+def _near_rim(xz, y, owners, origin, step, terrain):
+    """Match the detailed grade field along physical L2 rims."""
+    side = N * step
+    points = xz * step
+    on_rim = (points == 0) | (points == side)
+    parts, heights, source = [], [], []
+    for row in np.flatnonzero(on_rim.any(axis=(1, 2))):
+        polygon, labels = [], []
+        ring = points[row]
+        for i in range(3):
+            j = (i + 1) % 3
+            a, b = ring[i], ring[j]
+            polygon.append(a)
+            labels.append(y[row, i])
+            common = np.flatnonzero(on_rim[row, i] & on_rim[row, j] & (a == b))
+            if len(common):
+                axis = 1 - common[0]
+                u, v = a[axis] + origin[axis], b[axis] + origin[axis]
+                breaks = np.arange(floor(min(u, v) / GRADE_STEP) + 1, ceil(max(u, v) / GRADE_STEP))
+                if u > v:
+                    breaks = breaks[::-1]
+                for position in breaks * GRADE_STEP:
+                    t = (position - u) / (v - u)
+                    polygon.append((1 - t) * a + t * b)
+                    labels.append((1 - t) * y[row, i] + t * y[row, j])
+        if len(polygon) == 3:
+            parts.append(polygon)
+            heights.append(labels)
+            source.append(owners[row])
+            continue
+        centre = ring.mean(axis=0)
+        centre_y = y[row].mean()
+        for i, point in enumerate(polygon):
+            j = (i + 1) % len(polygon)
+            parts.append((centre, point, polygon[j]))
+            heights.append((centre_y, labels[i], labels[j]))
+            source.append(owners[row])
+    if not parts:
+        return xz, y, owners
+    local, rim_y = np.asarray(parts), np.asarray(heights)
+    for axis in (0, 1):
+        for fixed in (0, side):
+            on_side = np.isclose(local[..., axis], fixed, atol=1e-8, rtol=0)
+            if not on_side.any():
+                continue
+            local[..., axis][on_side] = fixed
+            along = local[..., 1 - axis][on_side] + origin[1 - axis]
+            a = np.floor(along / GRADE_STEP) * GRADE_STEP
+            fixed_world = fixed + origin[axis]
+            ends = np.stack((a, a + GRADE_STEP))
+            y0, y1 = terrain.height(fixed_world, ends) if axis == 0 else terrain.height(ends, fixed_world)
+            rim_y[on_side] = y0 + (along - a) / GRADE_STEP * (y1 - y0)
+    interior = ~on_rim.any(axis=(1, 2))
+    return (np.concatenate((xz[interior], local / step)), np.concatenate((y[interior], rim_y)),
+            np.concatenate((owners[interior], source)))
 
 
 def _strip(points, half, tolerance, joins_start, joins_end, ramps):
@@ -184,7 +254,8 @@ class StreetMap:
     def _build_small_strip(points, *args):
         return _strip(points, *args)
 
-    def _node_triangles(self, edges, origin, step, heights, visual_width, ramps):
+    def _node_triangles(self, edges, origin, step, heights, style, ramps, near_rim):
+        visual_width = 1.4 * style
         strips, grades, surfaces = [], [], []
         for ref, points, width, surface, layer, joins_start, joins_end in edges:
             half = max(width, visual_width) / 2
@@ -198,7 +269,7 @@ class StreetMap:
             if not faces:
                 continue
             gravel = not visual_width and surface in UNPAVED
-            bias = CLEARANCE - (0.002 if gravel else 0)
+            bias = CLEARANCE - (0.002 if gravel and not near_rim else 0)
             if ramps:
                 offsets = self.grade_offset(ref, np.asarray(stations), stations[-1][-1])
                 grades.extend(offsets + bias)
@@ -217,6 +288,8 @@ class StreetMap:
         # An alignment can double back. Remove collapsed triangles before GEOS.
         keep_area = _cross(triangles[:, 1] - triangles[:, 0], triangles[:, 2] - triangles[:, 0]) != 0
         xz, y, rows = _drape(triangles[keep_area], heights)
+        if near_rim:
+            xz, y, rows = _near_rim(xz, y, rows, origin, step, self.terrain)
         # MeshData is float32. Reject zero-area slivers in that representation.
         local = (xz * step).astype(np.float32)
         signed = _cross(local[:, 1] - local[:, 0], local[:, 2] - local[:, 0])
@@ -246,24 +319,25 @@ class StreetMap:
         positions[flip] = positions[flip][:, [0, 2, 1]]
         norm = np.cross(positions[:, 1] - positions[:, 0], positions[:, 2] - positions[:, 0])
         norm /= np.linalg.norm(norm, axis=1)[:, None]
-        colors = np.where(np.asarray(surfaces)[parents, None], GRAVEL, ASPHALT).astype(np.float32)
+        if style:
+            ink = ATLAS_MAIN if style >= COUNTRY_SCALE else ATLAS_STREETS
+            colors = np.broadcast_to(np.float32(ink), (len(positions), 3))
+        else:
+            colors = np.where(np.asarray(surfaces)[parents, None], GRAVEL, ASPHALT).astype(np.float32)
         return positions.reshape(-1, 3), np.repeat(norm, 3, axis=0), np.repeat(colors, 3, axis=0)
 
-    def mesh(self, level, a, b):
+    def mesh(self, level, a, b, *, style=0):
         """Return the carriageways in this terrain square, or None for an empty square."""
         if level < MIN_LEVEL:
             raise ValueError(f"StreetMap starts at terrain level {MIN_LEVEL}")
         x, z, side = self.terrain.node_box(level, a, b)
         origin = np.array([x, z])
-        visual_width = 0.0
-        if level >= COUNTRY_LEVEL:
-            # Ease in the atlas styling as the terrain cut coarsens. At L9 a
-            # 200 m base cell gives a 25 m floor. At L11 the floor is side/1024.
-            visual_width = side / (1024 << max(0, COUNTRY_LEVEL + 2 - level))
-        ramps = self.grade_offset is not None and level == MIN_LEVEL
-        halo = max(2 * REACH, 2 * visual_width)  # Mitres and mouth underlap.
+        halo = max(2 * REACH, 2.8 * style)
+        near_rim = level == MIN_LEVEL and style == 0
+        ramps = self.grade_offset is not None and near_rim
         bounds = (x - halo, z - halo, x + side + halo, z + side + halo)
-        edges = getattr(self.graph, "map_edges", self._legacy_edges)(bounds, level)
+        query_level = max(level, COUNTRY_LEVEL) if style >= COUNTRY_SCALE else level
+        edges = getattr(self.graph, "map_edges", self._legacy_edges)(bounds, query_level)
         step = side / N
         chunks = iter(batched(edges, 256))
         first = next(chunks, ())
@@ -272,7 +346,7 @@ class StreetMap:
         heights = self._ground_grid(x, z, side)
         parts = []
         for batch in chain((first,), chunks):
-            part = self._node_triangles(batch, origin, step, heights, visual_width, ramps)
+            part = self._node_triangles(batch, origin, step, heights, style, ramps, near_rim)
             if part is not None:
                 parts.append(part)
         if not parts:
