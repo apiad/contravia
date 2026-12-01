@@ -322,3 +322,16 @@ def test_industria_keeps_both_real_loop_junctions_full_width():
             _assert_cross_section(surface, node["xz"], tangent[0], graph.profile(through)["width_m"])
     finally:
         with_terrain.close()
+
+
+def test_grade_offset_uses_supplied_stations_and_length_without_terrain_or_alignment(monkeypatch):
+    graph = Graph([(0, 10), (40, 10), (80, 10)],
+                  [(0, 1, [], {}), (1, 2, [], {"layer": -1})])
+    surface = StreetSurface(None, graph)
+
+    def unexpected_alignment(_):
+        pytest.fail("The map supplies the alignment length")
+
+    monkeypatch.setattr(surface, "_alignment", unexpected_alignment)
+    np.testing.assert_allclose(surface.grade_offset(-1, [0, 20, 40], 40), [0, -2.5, -5])
+    np.testing.assert_allclose(surface.grade_offset(2, [0, 20, 40], 40), [-5, -5, -5])
