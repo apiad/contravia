@@ -105,7 +105,7 @@ class StreamApp:
 
     def _show_streamer(self) -> None:
         """Make the terrain's streamer when its layer is on, or close it when it is off."""
-        from manifoldx.streaming import QuadStreamer
+        from contravia.stream.quadtree import TerrainStreamer
 
         if self.streamer is not None:
             self.streamer.close()
@@ -113,7 +113,7 @@ class StreamApp:
         self.forest.reset()
         if not self.layers.enabled(TERRAIN):
             return
-        self.streamer = QuadStreamer(
+        self.streamer = TerrainStreamer(
             self.engine, self.terrain.cell, self.terrain.origin, self.terrain.levels,
             self.terrain.exists, self._node, error=self.terrain.error, tau=TAU,
             workers="thread", builders=2, material=self.material, crossfade=0.25, focus_radius=600.0,

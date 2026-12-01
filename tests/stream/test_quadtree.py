@@ -1,0 +1,59 @@
+"""Visible terrain survives missing uploads and moves through adjacent levels."""
+
+from types import SimpleNamespace
+
+import numpy as np
+
+from contravia.stream.quadtree import TerrainStreamer
+
+
+def streamer():
+    s = object.__new__(TerrainStreamer)
+    s.levels, s.cell, s.origin, s.root_fallback, s.focus_radius = 6, 200., (0., 0.), True, 600.
+    s.exists = lambda *_: True
+    s.error = lambda level: 2**level
+    camera = SimpleNamespace(fov=60., position=np.array([0., 1000., 0.]), target=np.zeros(3))
+    s.engine = SimpleNamespace(h=720, w=1280, camera=camera)
+    s._ready, s._kids, s._drawn, s._fading = {}, {}, {}, {}
+    s._on_gpu = s._ready.__contains__
+    return s
+
+
+def plan(s, target):
+    s._selected = set(target)
+    return s._plan(list(target), 100., 100., 1000.)[:2]
+
+
+def test_coarsening_keeps_visible_detail_when_another_branch_is_missing():
+    s = streamer()
+    old, root = (3, 0, 0), (6, 0, 0)
+    near, elsewhere = (4, 0, 0), (4, 2, 0)
+    s._drawn[old] = s._ready[old] = object()
+    s._ready[root] = object()
+    show, wanted = plan(s, (near, elsewhere))
+    assert show == {old}
+    assert near in wanted
+    s._ready[near] = object()
+    assert plan(s, (near, elsewhere))[0] == {near}
+
+
+def test_only_one_level_changes_during_each_fade_in_either_direction():
+    s = streamer()
+    root = (6, 0, 0)
+    children = set(s._children(root))
+    grandchildren = {n for c in children for n in s._children(c)}
+    s._ready.update(dict.fromkeys({root} | children | grandchildren, object()))
+    s._drawn[root] = object()
+    assert plan(s, grandchildren)[0] == children
+    s._drawn = dict.fromkeys(children, object())
+    s._fading[root] = (object(), 0, True)
+    assert plan(s, grandchildren)[0] == children
+    s._fading.clear()
+    assert plan(s, grandchildren)[0] == grandchildren
+    s._drawn = dict.fromkeys(grandchildren, object())
+    assert plan(s, (root,))[0] == children
+    s._drawn = dict.fromkeys(children, object())
+    s._fading[next(iter(grandchildren))] = (object(), 0, True)
+    assert plan(s, (root,))[0] == children
+    s._fading.clear()
+    assert plan(s, (root,))[0] == {root}
