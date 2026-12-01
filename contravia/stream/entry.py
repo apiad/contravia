@@ -68,7 +68,13 @@ class StreamApp:
         # the car: the game's own model and handling, on the terrain as its ground
         self.model = build_car(CarParams())
         x, z = self._position(at)
-        state = CarState(x, z, 0.0, 0.0, float(self.surface.height(x, z)))
+        heading = 0.0
+        if at is None and self.navigation is not None:
+            spawn = self.navigation.router.spawn_near((x, z))
+            if spawn is not None:
+                (x, z), (dx, dz) = spawn
+                heading = math.atan2(dz, dx)
+        state = CarState(x, z, heading, 0.0, float(self.surface.height(x, z)))
         self.driven = Driven(handling.spec_for(self.model.params, "moderno"), state, self.surface)
         self.car = self.driven.state
         self.handles = spawn_car(engine, self.model)
