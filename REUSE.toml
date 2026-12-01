@@ -45,3 +45,9 @@ path = "contravia/stream/ground_tiles.npz"
 precedence = "override"
 SPDX-FileCopyrightText = "Poly Haven contributors, forest_floor, sparse_grass, brown_mud_02 and damp_beach_sand (polyhaven.com)"
 SPDX-License-Identifier = "CC0-1.0"
+
+[[annotations]]
+path = "contravia/stream/tree_tiles/**"
+precedence = "override"
+SPDX-FileCopyrightText = "Poly Haven contributors, island_tree_01, palm_tree_bark and bark_brown_01 (polyhaven.com)"
+SPDX-License-Identifier = "CC0-1.0"
