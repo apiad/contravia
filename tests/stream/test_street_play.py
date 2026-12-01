@@ -222,3 +222,74 @@ def test_existing_pack_starts_without_a_street_sidecar(island):
     finally:
         app.close()
         engine.close()
+
+
+def test_player_keeps_the_map_street_cut_until_near_roads_are_ready(junction, monkeypatch):
+    from threading import Event
+
+    import manifoldx as mx
+    from manifoldx import resources
+
+    if not hasattr(resources, "SURFACE_WATER"):
+        pytest.skip("requires the streaming engine with the native water material")
+
+    from contravia.stream.entry import StreamApp
+    from contravia.stream.street_map import MIN_LEVEL
+    from contravia.stream.streets import StreetSurface
+
+    entered, release = Event(), Event()
+    build = StreetSurface.mesh
+
+    def delayed(surface, level, a, b):
+        assert level < MIN_LEVEL
+        entered.set()
+        assert release.wait(12)
+        return build(surface, level, a, b)
+
+    monkeypatch.setattr(StreetSurface, "mesh", delayed)
+    engine = mx.Engine("street map cut", width=160, height=90)
+    x, z = 1150, 1300
+    app = StreamApp(engine, junction, at=(x, z), layers="terrain,streets", screen="map", height=300_000)
+    streets = app.street_streamer
+    has_road = False
+
+    def road_here():
+        return [level for level, a, b in streets.drawn()
+                if streets._drawn[level, a, b] is not None
+                and a == int(x // (app.terrain.cell * (1 << level)))
+                and b == int(z // (app.terrain.cell * (1 << level)))]
+
+    def frame():
+        engine.input._begin_frame()
+        app.frame(None, 1 / 60)
+        assert streets.drawn() <= app.streamer.drawn()
+        assert len(road_here()) <= 1
+        if has_road:
+            assert road_here()
+
+    try:
+        until(frame, lambda: any(level > 6 for level in road_here()))
+        has_road = True
+        app.map = type(app.map)(x, z, 32, 0)
+
+        def near_ground_ready():
+            side = app.terrain.cell * (1 << MIN_LEVEL)
+            parent = (MIN_LEVEL, int(x // side), int(z // side))
+            return (entered.is_set() and all(node in app.streamer._ready and app.streamer._on_gpu(node)
+                                             for node in app.streamer._children(parent)))
+
+        until(frame, near_ground_ready)
+        # Give the terrain time to switch after any previous crossfade finishes.
+        deadline = monotonic() + 2 * app.streamer.crossfade
+        while monotonic() < deadline:
+            frame()
+            assert road_here()[0] >= MIN_LEVEL
+            sleep(0.01)
+        release.set()
+        until(frame, lambda: road_here() == [0])
+        app.map = type(app.map)(x, z, 300_000, 0)
+        until(frame, lambda: any(level > 6 for level in road_here()))
+    finally:
+        release.set()
+        app.close()
+        engine.close()

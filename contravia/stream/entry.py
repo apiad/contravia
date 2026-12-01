@@ -26,7 +26,6 @@ MAP_TOP = 200.0  # metres: the height `M` lifts the camera to, a map over the ca
 TAU = 1.5  # pixels of screen error a node may show before it splits
 FAR_DRIVE = 15_000.0  # metres, as the old game's clear-weather fog
 FPS_SMOOTH = 0.1
-STREET_MAX_LEVEL = 6  # beyond 12.8 km cells, the island map keeps the GPS overlay
 RECENTRE = 2_000.0  # metres from the engine's origin before it moves to the camera
 
 
@@ -47,13 +46,18 @@ class StreamApp:
         self.layers = Layers(REGISTERED, layers)
         self.graph = self.terrain.streets
         self.street_surface = None
+        self.street_map = None
         self.navigation = None
         if self.graph is not None:
+            from contravia.stream.street_map import StreetMap
+
             if surface_factory is None:
                 from contravia.stream.streets import StreetSurface
 
                 surface_factory = StreetSurface
             self.street_surface = surface_factory(self.terrain, self.graph)
+            self.street_map = StreetMap(self.terrain, self.graph,
+                                        grade_offset=getattr(self.street_surface, "grade_offset", None))
             self.navigation = Navigation(engine, self.terrain, self.graph, self.street_surface)
         self.surface = self.terrain if self.street_surface is None else self.street_surface
         self.street_streamer = None
@@ -145,17 +149,17 @@ class StreamApp:
                 self.engine, self.terrain.cell, self.terrain.origin, self.terrain.levels,
                 self.terrain.exists, self._street_node, error=self.terrain.error, tau=TAU,
                 workers="thread", builders=2, cache=64, material=street_material(), focus_radius=600.0,
-                max_level=STREET_MAX_LEVEL,
             )
 
     def _street_node(self, level, a, b):
-        if level <= STREET_MAX_LEVEL:
-            return self.street_surface.mesh(level, a, b)
-        return None
+        from contravia.stream.street_map import MIN_LEVEL
+
+        builder = self.street_map if level >= MIN_LEVEL else self.street_surface
+        return builder.mesh(level, a, b)
 
     def _focus(self, x, z, height):
         if self.streamer is not None:
-            self.streamer.focus(x, z, height)
+            self.streamer.focus(x, z, height, streets=self.street_streamer)
         if self.street_streamer is not None:
             started = perf_counter()
             self.street_streamer.follow(self.streamer, x, z, height)
