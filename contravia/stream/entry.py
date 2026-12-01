@@ -25,7 +25,7 @@ from contravia.input import Driver
 from contravia.rules import handling
 from contravia.stream.forest import Forest
 from contravia.stream.layers import COVER, NATURE, REGISTERED, TERRAIN, Layers
-from contravia.stream.materials import ground_material, sea_material, sea_mesh, upload_ground_tiles
+from contravia.stream.materials import ground_material, sea_mesh, upload_ground_tiles
 from contravia.stream.world import Terrain
 
 CAPITOLIO = (23.13528, -82.35972)  # where a run starts unless --at says otherwise
@@ -134,7 +134,7 @@ class StreamApp:
         if not self.layers.enabled(TERRAIN):
             return
         cx, cz = self.terrain.centre
-        self.sea = self.engine.spawn(Mesh(sea_mesh()), Material(sea_material()),
+        self.sea = self.engine.spawn(Mesh(sea_mesh()), Material(self.material),
                                      Transform(pos=(cx, 0.0, cz)))
 
     def _layers_event(self, payload) -> None:

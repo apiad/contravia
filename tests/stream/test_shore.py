@@ -183,10 +183,18 @@ def test_narrow_stream_keeps_water_and_the_dry_bank_uses_ground_detail(tmp_path,
             wet_faces = (distance[band["faces"].reshape(-1, 3)] < 0).all(axis=1)
             assert wet_faces.any()
             assert np.allclose(positions[distance < 0, 1], 1.54)
-            lookup = {tuple(pos): w for pos, w in zip(mesh.positions, mesh.facade)}
-            material = np.asarray([lookup[tuple(pos)] for pos in positions.astype(np.float32)])
-            assert not material[distance < -0.2].any()
-            outer = band["ground_share"] > .999
-            assert outer.any() and (material[outer, :2].sum(axis=1) > 0.99).all()
+            from manifoldx.resources import SURFACE_TERRAIN, SURFACE_WATER
+
+            # Every triangle has a single shader. The two subsets share their
+            # waterline and carry separate parameters on either side of it.
+            ids = mesh.surfaces[mesh.indices.reshape(-1, 3)]
+            assert (ids == ids[:, :1]).all()
+            wet = mesh.surfaces == SURFACE_WATER
+            assert wet.any() and (mesh.facade[wet, 2] >= -1e-5).all()
+            assert np.allclose(mesh.facade[wet, 3], 0)
+            dry = mesh.surfaces == SURFACE_TERRAIN
+            lookup = {tuple(pos): w for pos, w in zip(mesh.positions[dry], mesh.facade[dry])}
+            outer = positions[band["ground_share"] > .999].astype(np.float32)
+            assert len(outer) and all(lookup[tuple(pos)][:2].sum() > .99 for pos in outer)
     finally:
         terrain.close()

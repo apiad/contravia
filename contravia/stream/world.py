@@ -288,6 +288,10 @@ class Terrain:
             weights = ground_weights(codes[row, col], None if field is None else field[0],
                                      x0 + positions[:, 0], z0 + positions[:, 2])
             surf.fill(SURFACE_TERRAIN)
+            if fine is not None:
+                positions, normals, colors, weights, surf, faces = water_faces(
+                    field[0], x0, z0, positions, normals, colors, weights, surf, faces)
+
         if nature and field is not None:
             from contravia.mesh import MeshBuilder
             from contravia.rules import shore as rules
@@ -309,6 +313,49 @@ class Terrain:
         # 2-D triangle list would be drawn if it were not).
         return MeshData(positions=positions, normals=normals, colors=colors,
                         indices=np.asarray(faces, np.uint32).ravel(), surfaces=surf, facade=weights)
+
+
+def water_faces(field, x0, z0, positions, normals, colors, weights, surfaces, faces):
+    """Split at the shoreline. A wet face uses the water shader instead of overlapping the ground."""
+    from manifoldx.resources import SURFACE_WATER
+    from contravia.rules import shore
+
+    x, z = x0 + positions[:, 0], z0 + positions[:, 2]
+    distance = field.sample(field.d, x, z)
+    triangles = faces.reshape(-1, 3)
+    touches = (distance[triangles] < 0).any(axis=1)
+    if not touches.any():
+        return positions, normals, colors, weights, surfaces, faces
+    used, remap = np.unique(triangles[touches], return_inverse=True)
+    near = remap.reshape(-1, 3)
+    d = distance[used]
+    base = {"positions": positions[used], "normals": normals[used], "colors": colors[used], "weights": weights[used]}
+    dry, dry_faces = clip(base, near, 0, values=d)
+
+    marine = 1 - field.sample(field.w[..., shore.BANK], x[used], z[used])
+    wind = np.array([0.8, 0.6])
+    current = wind if field.flow is None else field.sample(field.flow, x[used], z[used])
+    flow = np.column_stack((current*(1-marine[:, None]) + wind*marine[:, None], -d, marine))
+    bed = np.asarray(shore.MUD) + marine[:, None] * (np.asarray(shore.WET_SAND) - shore.MUD)
+    wet, wet_faces = clip(dict(base, colors=bed, weights=flow), near, 0, values=-d)
+    # Compact both lists: clip retains the input vertices even when every face on one side was cut away.
+    outside, mapped = np.unique(triangles[~touches], return_inverse=True)
+    channels = {"positions": positions, "normals": normals, "colors": colors, "weights": weights}
+    pieces = {key: [array[outside]] for key, array in channels.items()}
+    materials = [surfaces[outside]]
+    indices = [mapped.ravel().astype(np.uint32)]
+    offset = len(outside)
+    dry_material = surfaces[used[0]]
+    for result, group, surface_id in ((dry, dry_faces, dry_material), (wet, wet_faces, SURFACE_WATER)):
+        ids, mapped = np.unique(group, return_inverse=True)
+        for key in channels:
+            pieces[key].append(result[key][ids].astype(np.float32))
+        materials.append(np.full(len(ids), surface_id, np.int32))
+        indices.append((mapped.ravel() + offset).astype(np.uint32))
+        offset += len(ids)
+    return (np.concatenate(pieces["positions"]), np.concatenate(pieces["normals"]),
+            np.concatenate(pieces["colors"]), np.concatenate(pieces["weights"]),
+            np.concatenate(materials), np.concatenate(indices))
 
 
 def _river_skirts(positions, normals, colors, faces, side, drop):
@@ -348,15 +395,15 @@ def _bilinear(a: np.ndarray, v: np.ndarray, u: np.ndarray) -> np.ndarray:
     return top * (1 - ti) + bottom * ti
 
 
-def clip(at: dict[str, np.ndarray], faces: np.ndarray, level: float) -> tuple[dict, np.ndarray]:
+def clip(at: dict[str, np.ndarray], faces: np.ndarray, level: float, *, values=None) -> tuple[dict, np.ndarray]:
     """The triangles that stand at or above `level`, cut exactly where their edges cross it.
 
     `at` maps a vertex attribute to an (n, k) array; a vertex on the cut interpolates every attribute
-    along its edge, so the ground's colour and normal continue to the waterline. Triangles wholly under
+    along its edge. With values, cut on that vertex scalar instead of the vertex height. Triangles wholly under
     the level go, and the rest keep their winding."""
     pos = at["positions"]
-    tri = pos[faces]
-    above = tri[:, :, 1] >= level
+    heights = pos[:, 1] if values is None else values
+    above = heights[faces] >= level
     count = above.sum(axis=1)
     solid = faces[count == 3]
     cut = np.flatnonzero((count > 0) & (count < 3))
@@ -366,8 +413,8 @@ def clip(at: dict[str, np.ndarray], faces: np.ndarray, level: float) -> tuple[di
     inside = above[cut]
     nxt = np.array([1, 2, 0])
     v = {k: a[sub] for k, a in at.items()}
-    y = v["positions"][..., 1]
-    dy = v["positions"][:, nxt, 1] - y
+    y = heights[sub]
+    dy = y[:, nxt] - y
     t = np.divide(level - y, dy, out=np.zeros_like(dy), where=np.abs(dy) > 1e-12)
     cross = inside != inside[:, nxt]
     cand = {}

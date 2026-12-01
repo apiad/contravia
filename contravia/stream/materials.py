@@ -13,19 +13,12 @@ SEA_SIZE = 4_000_000.0  # metres a side: past the horizon from the map's highest
 def sea_mesh(half: float = SEA_SIZE / 2, y: float = WATER_Y) -> dict:
     """A square of sea facing +Y, centred on the origin, its corners `half` metres out."""
     positions = np.array([[-half, y, -half], [half, y, -half], [half, y, half], [-half, y, half]], np.float32)
+    from manifoldx.resources import SURFACE_WATER
+
     return {"positions": positions, "normals": np.tile(np.float32([0, 1, 0]), (4, 1)),
+            "colors": np.tile(np.float32(SEA_COLOUR), (4, 1)), "surfaces": np.full(4, SURFACE_WATER, np.int32),
+            "facade": np.tile(np.float32([0.8, 0.6, 100, 1]), (4, 1)),
             "indices": np.array([0, 2, 1, 0, 3, 2], np.uint32)}
-
-
-def sea_material():
-    """The game's water, or a flat blue when this manifoldx has no sea shader."""
-    from manifoldx.resources import StandardMaterial
-
-    try:
-        from manifoldx.resources import SeaMaterial
-    except ImportError:
-        return StandardMaterial("#0b2438", roughness=0.2)
-    return SeaMaterial(color=SEA_COLOUR)
 
 
 def ground_material(engine):
@@ -33,7 +26,7 @@ def ground_material(engine):
     from manifoldx.resources import StandardMaterial
     from manifoldx.textures import texture_array
 
-    tiles = texture_array(engine, 8, 512)
+    tiles = texture_array(engine, 9, 512)
     return StandardMaterial("#ffffff", roughness=0.95, vertex_colors=True, faded=True, baked=tiles)
 
 
@@ -44,8 +37,10 @@ def upload_ground_tiles(engine, tiles):
 
     with files("contravia.stream").joinpath("ground_tiles.npz").open("rb") as source, np.load(source) as pack:
         levels = [pack[key] for key in sorted(pack.files, key=int, reverse=True)]
-    for layer in range(tiles.layers):
+    for layer in range(levels[0].shape[0]):
         write_layer(engine, tiles, layer, [level[layer] for level in levels])
+    with files("contravia.stream").joinpath("water_normals.npz").open("rb") as source, np.load(source) as pack:
+        write_layer(engine, tiles, 8, [pack[key] for key in sorted(pack.files, key=int, reverse=True)])
 
 
 def ground_weights(codes, field, x, z):
