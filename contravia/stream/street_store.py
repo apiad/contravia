@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import sqlite3
+import struct
 import zlib
 from collections.abc import Mapping, Sequence
 from contextlib import closing
@@ -13,7 +14,8 @@ from threading import Lock
 
 SQLITE_MAGIC = b"SQLite format 3\0"
 APPLICATION_ID = 0x43544700
-VERSION = 2
+VERSION = 3
+INDEXED_VERSIONS = (2, VERSION)
 CACHE_KIB = 8192
 KEY_BATCH = 512
 COARSE_WIDTH = 10
@@ -31,6 +33,10 @@ CREATE TABLE edges (
 CREATE UNIQUE INDEX edge_id ON edges(id);
 CREATE VIRTUAL TABLE boxes USING rtree(ref, x0, x1, z0, z1);
 CREATE VIRTUAL TABLE coarse_boxes USING rtree(ref, x0, x1, z0, z1);
+CREATE VIRTUAL TABLE country_boxes USING rtree(ref, x0, x1, z0, z1);
+CREATE TABLE map_lines (
+    ref INTEGER PRIMARY KEY, points BLOB NOT NULL, surface TEXT, layer INTEGER NOT NULL, joins INTEGER NOT NULL
+);
 """
 
 
@@ -46,7 +52,13 @@ def _unpack(record):
     return json.loads(zlib.decompress(record))
 
 
-def write(path: Path, data: dict) -> None:
+def _encode_map_line(row):
+    ref, points, _, surface, layer, start, end = row
+    packed = struct.pack(f"<{2 * len(points)}d", *(coordinate for point in points for coordinate in point))
+    return ref, packed, surface, layer, int(start) | (int(end) << 1)
+
+
+def write(path: Path, data: dict, country, map_rows) -> None:
     """Write an indexed database at the packer's temporary path."""
     names = ("nodes", "edges", "profiles", "turn_rules")
     manifest = {key: value for key, value in data.items() if key not in names}
@@ -77,6 +89,9 @@ def write(path: Path, data: dict) -> None:
         db.execute("INSERT INTO boxes SELECT ref, x0, x1, z0, z1 FROM edges")
         db.execute("INSERT INTO coarse_boxes SELECT ref, x0, x1, z0, z1 FROM edges WHERE width >= ?",
                    (COARSE_WIDTH,))
+        db.executemany("INSERT INTO map_lines VALUES (?, ?, ?, ?, ?)", map(_encode_map_line, map_rows))
+        db.executemany("INSERT INTO country_boxes SELECT ref, x0, x1, z0, z1 FROM edges WHERE ref = ?",
+                       ((ref,) for ref in sorted(country)))
         db.commit()
 
 
@@ -91,7 +106,8 @@ class StreetStore:
         self._lock = Lock()
         try:
             self._db.execute(f"PRAGMA cache_size = -{CACHE_KIB}")
-            if (self.one("PRAGMA application_id"), self.one("PRAGMA user_version")) != (APPLICATION_ID, VERSION):
+            self.version = self.one("PRAGMA user_version")
+            if self.one("PRAGMA application_id") != APPLICATION_ID or self.version not in INDEXED_VERSIONS:
                 raise ValueError("unsupported format or version")
             self.manifest = json.loads(self.one("SELECT record FROM manifest"))
         except BaseException:
@@ -135,6 +151,33 @@ class StreetStore:
             """, (x1, x0, z1, z0, x1, x0, z1, z0, width))
             refs = [ref for ref, in rows]
         return tuple(sorted(refs))
+
+    def map_lines(self, bounds, width, country):
+        """Read only intersecting rows, releasing the shared lock between batches."""
+        x0, z0, x1, z1 = map(float, bounds)
+        table = "country_boxes" if country else "coarse_boxes" if width >= COARSE_WIDTH else "boxes"
+        args = (x1, x0, z1, z0, x1, x0, z1, z0, width)
+        with self._lock:
+            cursor = self._db.execute(f"""
+                SELECT e.ref, m.points, e.width, m.surface, m.layer, m.joins
+                FROM {table} AS b
+                CROSS JOIN edges AS e ON e.ref = b.ref
+                CROSS JOIN map_lines AS m ON m.ref = e.ref
+                WHERE b.x0 <= ? AND b.x1 >= ? AND b.z0 <= ? AND b.z1 >= ?
+                  AND e.x0 <= ? AND e.x1 >= ? AND e.z0 <= ? AND e.z1 >= ?
+                  AND e.width >= ?
+            """, args)
+        try:
+            while True:
+                with self._lock:
+                    rows = cursor.fetchmany(KEY_BATCH)
+                if not rows:
+                    break
+                for ref, packed, width, surface, layer, joins in rows:
+                    yield ref, tuple(struct.iter_unpack("<dd", packed)), width, surface, layer, bool(joins & 1), bool(joins & 2)
+        finally:
+            with self._lock:
+                cursor.close()
 
     def map_records(self, bounds, width, select_profile):
         """Read edge records, shared profiles and endpoint nodes in batches."""
