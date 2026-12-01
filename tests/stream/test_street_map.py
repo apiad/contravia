@@ -146,3 +146,10 @@ def test_l2_rim_matches_near_grade_at_a_relief_break(ground):
         assert bool(len(a)) == bool(len(b))
         if len(a):
             np.testing.assert_allclose(a, b[0], atol=1e-5)
+
+
+def test_country_simplification_keeps_closed_roundabout(ground):
+    ring = [(875, 880), (880, 875), (885, 880), (880, 885), (875, 880)]
+    roads = StreetMap(ground, Edges((1, ring, 8)))
+    triangles = world_triangles(roads, (6, 0, 0), style=1024)
+    assert len(triangles) > 0
