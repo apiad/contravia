@@ -178,8 +178,11 @@ def _strip(points, half, tolerance, joins_start, joins_end, ramps):
         return (), ()
     if len(points) > 2:
         line = shapely.LineString(points)
-        simplified = line.simplify(tolerance, preserve_topology=False)
-        points = shapely.get_coordinates(simplified).tolist()
+        closed = points[0] == points[-1]
+        simplified = line.simplify(tolerance, preserve_topology=closed)
+        reduced = [p for p, _ in groupby(map(tuple, shapely.get_coordinates(simplified)))]
+        if len(reduced) >= 2:
+            points = reduced
     directions = []
     stations = [0.0]
     for (x, z), (u, v) in pairwise(points):
