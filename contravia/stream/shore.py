@@ -166,3 +166,63 @@ def band(terrain, x0: float, z0: float, side: float, step: float = STEP, *, fiel
             "normals": nrm.reshape(-1, 3)[used], "colors": rgb.reshape(-1, 3)[used].astype(np.float32),
             "faces": remap[faces].ravel().astype(np.uint32), "types": types.ravel()[used],
             "d": d.ravel()[used]}
+
+
+def replace_band_cells(fine, positions, normals, colors, surfaces, faces, quads, side, step=STEP):
+    """Retile the coarse cells touched by the band, leaving exactly one face per fine triangle."""
+    stride = quads + 3  # coarse vertices across the node plus the apron
+    n = round(side / step)
+    ratio, remainder = divmod(n, quads)
+    if remainder or not np.isclose(n * step, side):
+        raise ValueError("the fine shore grid must subdivide the coarse terrain grid")
+    width = n + 1
+    row, col = np.rint(fine["positions"][:, [2, 0]].T / step).astype(np.int32)
+    fine_ids = row * width + col
+    triangles = fine_ids[fine["faces"].reshape(-1, 3)]
+    lower = triangles[:, 0]
+    upper = triangles[:, 1] - lower != width
+    anchors = lower - upper
+    cells = (anchors // width // ratio) * quads + anchors % width // ratio
+    cells = np.unique(cells)
+
+    # Replace the whole coarse quad so both triangulations meet on its outer edges.
+    coarse_anchors = (cells // quads + 1) * stride + cells % quads + 1
+    first = coarse_anchors // stride * (stride - 1) + coarse_anchors % stride
+    face_count = (stride - 1) ** 2
+    keep = np.ones(len(faces), bool)
+    keep[first] = False
+    keep[first + face_count] = False
+    coarse_faces = faces[keep]
+
+    offsets = (np.arange(ratio)[:, None] * width + np.arange(ratio)).ravel()
+    fine_anchors = ((cells // quads * width + cells % quads) * ratio)[:, None] + offsets
+    a = fine_anchors.ravel()
+    lower = np.stack((a, a + width, a + 1), axis=1)
+    upper = np.stack((a + 1, a + width, a + width + 1), axis=1)
+    added = np.concatenate((lower, upper))
+    keys = np.concatenate((2 * a, 2 * a + 1))
+    added = added[~np.isin(keys, 2 * anchors + (triangles[:, 1] - triangles[:, 0] != width))]
+    used, remapped = np.unique(added, return_inverse=True)
+
+    # Reuse the exact two coarse triangle planes outside the band.
+    row, col = np.divmod(used, width)
+    i = np.minimum(col // ratio, quads - 1)
+    j = np.minimum(row // ratio, quads - 1)
+    u, v = col / ratio - i, row / ratio - j
+    a = (j + 1) * stride + i + 1
+    flip = u + v > 1
+    indices = np.stack((a + np.where(flip, stride + 1, 0), a + 1, a + stride), axis=1)
+    weights = np.stack((np.abs(1 - u - v), np.where(flip, 1 - v, u), np.where(flip, 1 - u, v)), axis=1)
+
+    def interpolate(values):
+        return np.sum(values[indices] * weights[..., None], axis=1).astype(values.dtype)
+
+    verts = interpolate(positions)
+    # Both sides of the band edge share its heights, including where it enters the water.
+    _, fill_idx, band_idx = np.intersect1d(used, fine_ids, return_indices=True)
+    verts[fill_idx, 1] = fine["positions"][band_idx, 1]
+    return (np.concatenate((positions, verts)),
+            np.concatenate((normals, interpolate(normals))),
+            np.concatenate((colors, interpolate(colors))),
+            np.concatenate((surfaces, surfaces[indices[np.arange(len(used)), np.argmax(weights, axis=1)]])),
+            np.concatenate((coarse_faces, remapped.reshape(-1, 3) + len(positions))).astype(np.uint32))

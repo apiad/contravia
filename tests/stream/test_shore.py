@@ -125,3 +125,21 @@ def test_an_inland_water_band_keeps_its_level_and_blends_colours(tmp_path):
         assert np.isfinite(mesh.colors).all() and len(mesh.indices) > 0
     finally:
         terrain.close()
+
+
+def test_coastal_faces_replace_base_coverage_on_land(tmp_path):
+    import shapely
+
+    terrain = Terrain(island(tmp_path))
+    terrain.coast = Coast({"beach": shapely.box(-100, 1600, 1000, 1950)})
+    try:
+        # Stay just inland of the waterline, where the band rejoins the base surface.
+        mesh = terrain.mesh(0, 2, 8)
+        xz = mesh.positions[mesh.indices.reshape(-1, 3)][:, :, (0, 2)]
+        polygons = shapely.polygons(xz)
+        window = shapely.box(1, 1, 199, 110)
+        shapes = shapely.intersection(polygons[shapely.intersects(polygons, window)], window)
+        assert np.isclose(shapely.area(shapes).sum(), window.area)
+        assert np.isclose(shapely.union_all(shapes).area, window.area)
+    finally:
+        terrain.close()

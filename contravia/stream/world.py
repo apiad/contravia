@@ -30,9 +30,11 @@ from contravia.rules.cover import shade
 from contravia.rules.ground import GROUND, SEA
 from contravia.stream.cover import blend_table, close_tone, surfaces as surface_ids
 from contravia.stream.ctr import Store
-from contravia.stream.shore import Coast, band, surface
+from contravia.stream.shore import STEP as SHORE_STEP
+from contravia.stream.shore import Coast, band, replace_band_cells, surface
 
-N = 16  # quads across a node: 17 samples each way, plus the apron
+N = 16  # quads across a distant node, plus the apron
+NEAR_QUADS = 20  # 10 m per quad at L0, so each contains whole 5 m shore cells
 APRON = 32.0  # metres: how far a node's apron reaches outside its border
 MIN_DROP, MAX_DROP = 3.0, 40.0  # metres a node's apron hangs below it
 
@@ -193,9 +195,10 @@ class Terrain:
         level_of_mip = self.mip(side)
         step = self.step * (1 << level_of_mip)
         rows, cols = self.store.dims(level_of_mip)
-        q = side / N
+        quads = NEAR_QUADS if level <= 1 and self.cell == 200 else N
+        q = side / quads
         # The samples, in the mip's cell coordinates, with one cell of margin: the apron reuses the border.
-        extend = np.arange(-1, N + 2)
+        extend = np.arange(-1, quads + 2)
         gx = x0 + extend * q
         gz = z0 + extend * q
         # The apron is a narrow lip, not a sample wide: at a coarse node a sample is kilometres.
@@ -209,9 +212,9 @@ class Terrain:
         r1 = min(rows, math.ceil(v.max()) + 1)
         c1 = min(cols, math.ceil(u.max()) + 1)
         if r1 <= r0 or c1 <= c0:
-            heights = np.zeros((N + 3, N + 3), np.float32)
-            codes = np.zeros((N + 3, N + 3), np.uint8)
-            minors = np.zeros((N + 3, N + 3), np.uint8)
+            heights = np.zeros((quads + 3, quads + 3), np.float32)
+            codes = np.zeros((quads + 3, quads + 3), np.uint8)
+            minors = np.zeros((quads + 3, quads + 3), np.uint8)
         else:
             window = self.store.window(level_of_mip, r0, c0, r1, c1).astype(np.float32) / 10.0
             heights = _bilinear(window, v - r0, u - c0)
@@ -247,41 +250,46 @@ class Terrain:
             colors = np.tile(np.asarray(GROUND, np.float32), (len(positions), 1))
             colors = shade(colors, normals, level)
             surf = np.zeros(len(positions), np.int32)
-        k = N + 2
+        k = quads + 2
         a0 = (np.arange(k)[:, None] * (k + 1) + np.arange(k)[None, :]).ravel()
         b0 = a0 + 1
         c0i = a0 + (k + 1)
         d0 = c0i + 1
         faces = np.concatenate([np.stack([a0, c0i, b0], 1), np.stack([b0, c0i, d0], 1)]).astype(np.uint32)
-        if ys.min() < SEA:  # the sea only cuts what reaches it: the island's inland nodes are left whole
+        field = fine = None
+        if level <= 1 and (nature or (cover and (self.coast is not None or self.water is not None))):
+            shore_step = q / max(1, round(q / SHORE_STEP))
+            field = surface(self, x0, z0, side, step=shore_step)
+            if cover and field is not None:
+                fine = band(self, x0, z0, side, step=shore_step, field=field)
+        if fine is not None:
+            positions, normals, colors, surf, faces = replace_band_cells(
+                fine, positions, normals, colors, surf, faces, quads, side, step=shore_step)
+        if positions[:, 1].min() < SEA:  # the sea only cuts what reaches it: the island's inland nodes are left whole
             at, faces = clip({"positions": positions, "normals": normals, "colors": colors,
                               "surfaces": surf.astype(np.float32)[:, None]}, faces, SEA)
             positions, normals, colors = at["positions"], at["normals"], at["colors"]
             surf = np.where(at["surfaces"][:, 0] >= 5.5, 11, 0).astype(np.int32)
-        if level <= 1 and (nature or (cover and (self.coast is not None or self.water is not None))):
-            # the fine band over the waterline, laid over the node's ground: sand, rock, cliff, mangrove
-            field = surface(self, x0, z0, side)
-            fine = band(self, x0, z0, side, field=field) if cover and field is not None else None
-            if fine is not None:
-                base = len(positions)
-                positions = np.concatenate([positions, np.asarray(fine["positions"], np.float32)])
-                normals = np.concatenate([normals, np.asarray(fine["normals"], np.float32)])
-                colors = np.concatenate([colors, np.asarray(fine["colors"], np.float32)])
-                surf = np.concatenate([surf, np.zeros(len(fine["positions"]), np.int32)])
-                faces = np.concatenate([faces.ravel(), fine["faces"] + base])
-            if nature and field is not None:
-                from contravia.mesh import MeshBuilder
-                from contravia.rules import shore as rules
+        if fine is not None:
+            base = len(positions)
+            positions = np.concatenate([positions, np.asarray(fine["positions"], np.float32)])
+            normals = np.concatenate([normals, np.asarray(fine["normals"], np.float32)])
+            colors = np.concatenate([colors, np.asarray(fine["colors"], np.float32)])
+            surf = np.concatenate([surf, np.zeros(len(fine["positions"]), np.int32)])
+            faces = np.concatenate([faces.ravel(), fine["faces"] + base])
+        if nature and field is not None:
+            from contravia.mesh import MeshBuilder
+            from contravia.rules import shore as rules
 
-                builder = MeshBuilder()
-                rules.dress(builder, field[0])
-                rocks = builder.to_meshdata(x0, z0)
-                base = len(positions)
-                positions = np.concatenate([positions, rocks.positions])
-                normals = np.concatenate([normals, rocks.normals])
-                colors = np.concatenate([colors, rocks.colors])
-                surf = np.concatenate([surf, np.zeros(len(rocks.positions), np.int32)])
-                faces = np.concatenate([faces.ravel(), rocks.indices + base])
+            builder = MeshBuilder()
+            rules.dress(builder, field[0])
+            rocks = builder.to_meshdata(x0, z0)
+            base = len(positions)
+            positions = np.concatenate([positions, rocks.positions])
+            normals = np.concatenate([normals, rocks.normals])
+            colors = np.concatenate([colors, rocks.colors])
+            surf = np.concatenate([surf, np.zeros(len(rocks.positions), np.int32)])
+            faces = np.concatenate([faces.ravel(), rocks.indices + base])
         if not len(faces):
             return None  # open sea: the water plane draws it, and the streamer keeps an empty cell
         # MeshData.indices is the flat list of indices, as manifoldx's streamer packs it (a third of a
