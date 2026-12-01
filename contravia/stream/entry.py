@@ -46,16 +46,19 @@ class StreamApp:
         self.layers = Layers(REGISTERED, layers)
         self.graph = self.terrain.streets
         self.street_surface = None
+        self._contact_warmup = None
         self.street_map = None
         self.navigation = None
         if self.graph is not None:
             from contravia.stream.street_map import StreetMap
 
             if surface_factory is None:
-                from contravia.stream.streets import StreetSurface
+                from contravia.stream.streets import ContactWarmup, StreetSurface
 
-                surface_factory = StreetSurface
-            self.street_surface = surface_factory(self.terrain, self.graph)
+                self.street_surface = StreetSurface(self.terrain, self.graph)
+                self._contact_warmup = ContactWarmup(self.street_surface)
+            else:
+                self.street_surface = surface_factory(self.terrain, self.graph)
             self.street_map = StreetMap(self.terrain, self.graph,
                                         grade_offset=getattr(self.street_surface, "grade_offset", None))
             self.navigation = Navigation(engine, self.terrain, self.graph, self.street_surface)
@@ -103,6 +106,8 @@ class StreamApp:
         self._frame = 0
         # the camera starts where the car is, so the first frame does not look at the origin
         _, self.eye, self.target = chase(None, self.car, 0.0, self.surface)
+        if self.mode == "drive" and self._contact_warmup is not None:
+            self._contact_warmup.focus(x, z)
         self._place_camera(self.eye, self.target, FAR_DRIVE)
         engine.on("startup")(self._started)
         engine.on("teleport")(self._teleport_event)
@@ -318,6 +323,8 @@ class StreamApp:
             y = float(self.surface.height(self.car.x, self.car.z, near=self.car.y))
             self.driven.place(self.car.x, self.car.z, self.car.yaw, y)
             self.car = self.driven.state
+        if self._contact_warmup is not None:
+            self._contact_warmup.focus(self.car.x, self.car.z)
         self.car = self.driven.step(controls, dt, np.zeros((0, 2, 2), np.float32))
         place_car(self.handles, self.model, **self.driven.pose())
         self.rig, self.eye, self.target = chase(self.rig, self.driven.seen(), dt, self.surface)
@@ -436,6 +443,8 @@ class StreamApp:
         place_car(self.handles, self.model, **self.driven.pose())
         self.rig = None
         _, self.eye, self.target = chase(None, self.car, 0.0, self.surface)
+        if self._contact_warmup is not None:
+            self._contact_warmup.focus(x, z)
         if reset:
             self._reset_location()
         self.engine.state.teleport = {"to": [x, z], "error": None}
@@ -592,6 +601,8 @@ class StreamApp:
             self.engine.gui.remove(self.nav_panel)
             self.engine.gui.remove(self.nav_cross)
         self.forest.close()
+        if self._contact_warmup is not None:
+            self._contact_warmup.close()
         self.terrain.close()
 
 
