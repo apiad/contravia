@@ -261,7 +261,8 @@ class Terrain:
             shore_step = q / max(1, round(q / SHORE_STEP))
             field = surface(self, x0, z0, side, step=shore_step)
             if cover and field is not None:
-                fine = band(self, x0, z0, side, step=shore_step, field=field)
+                shore_step = field[0].step
+                fine = band(self, x0, z0, side, field=field)
         if fine is not None:
             positions, normals, colors, surf, faces = replace_band_cells(
                 fine, positions, normals, colors, surf, faces, quads, side, step=shore_step)
@@ -275,7 +276,7 @@ class Terrain:
             positions = np.concatenate([positions, np.asarray(fine["positions"], np.float32)])
             normals = np.concatenate([normals, np.asarray(fine["normals"], np.float32)])
             colors = np.concatenate([colors, np.asarray(fine["colors"], np.float32)])
-            surf = np.concatenate([surf, np.zeros(len(fine["positions"]), np.int32)])
+            surf = np.concatenate([surf, fine["surfaces"]])
             faces = np.concatenate([faces.ravel(), fine["faces"] + base])
         if nature and field is not None:
             from contravia.mesh import MeshBuilder
