@@ -61,6 +61,7 @@ class StreamApp:
             self.navigation = Navigation(engine, self.terrain, self.graph, self.street_surface)
         self.surface = self.terrain if self.street_surface is None else self.street_surface
         self.street_streamer = None
+        self._street_staging = None
         self.nav_panel = self.nav_text = self.nav_cross = None
         self.scatter_clear = getattr(self.street_surface, "scatter_clear", None)
         self.forest = Forest(engine, self.terrain, scatter_clear=self.scatter_clear)
@@ -138,33 +139,73 @@ class StreamApp:
         )
 
     def _show_streets(self) -> None:
-        from contravia.stream.quadtree import StreetStreamer
-
         visible = self.street_surface is not None and self.layers.enabled(STREETS)
         if self.street_streamer is not None and not visible:
             self.street_streamer.close()
             self.street_streamer = None
+            self._clear_street_staging()
             self.layers.cost[STREETS] = 0.0
         if visible and self.street_streamer is None:
-            self.street_streamer = StreetStreamer(
-                self.engine, self.terrain.cell, self.terrain.origin, self.terrain.levels,
-                self.terrain.exists, self._street_node, error=self.terrain.error, tau=TAU,
-                workers="thread", builders=2, cache=64, material=street_material(), focus_radius=600.0,
-            )
+            self.street_streamer = self._new_street_streamer(0)
 
-    def _street_node(self, level, a, b):
+    def _new_street_streamer(self, style):
+        from contravia.stream.quadtree import StreetStreamer
+
+        return StreetStreamer(
+            self.engine, self.terrain.cell, self.terrain.origin, self.terrain.levels,
+            self.terrain.exists, lambda level, a, b: self._street_node(level, a, b, style=style),
+            error=self.terrain.error, tau=TAU, workers="thread", builders=2, cache=64,
+            material=street_material(), focus_radius=600.0, style=style,
+        )
+
+    def _street_node(self, level, a, b, *, style=0):
         from contravia.stream.street_map import MIN_LEVEL
 
-        builder = self.street_map if level >= MIN_LEVEL else self.street_surface
-        return builder.mesh(level, a, b)
+        if level >= MIN_LEVEL:
+            return self.street_map.mesh(level, a, b, style=style)
+        return self.street_surface.mesh(level, a, b)
 
-    def _focus(self, x, z, height):
+    def _clear_street_staging(self):
+        if self._street_staging is not None:
+            self._street_staging.close()
+            self._street_staging = None
+
+    def _focus(self, x, z, height, *, map_scale=0):
+        if self.street_streamer is not None:
+            from contravia.stream.street_map import map_style
+
+            style = map_style(map_scale)
+            active = self.street_streamer
+            if style != active.style and active.drained and not active.drawn() and self._street_staging is None:
+                active.close()
+                self.street_streamer = self._new_street_streamer(style)
         if self.streamer is not None:
             self.streamer.focus(x, z, height, streets=self.street_streamer)
         if self.street_streamer is not None:
             started = perf_counter()
             self.street_streamer.follow(self.streamer, x, z, height)
+            self._update_street_style(style, x, z, height)
             self.layers.cost[STREETS] = (perf_counter() - started) * 1000
+
+    def _update_street_style(self, style, x, z, height):
+        active = self.street_streamer
+        pending = self._street_staging
+        if pending is not None and pending.style != style:
+            # Drop queued work and let running builds finish before creating another pool.
+            pending.stage(set(), x, z, height)
+            if pending.drained:
+                self._clear_street_staging()
+                pending = None
+        if active.style == style or (pending is not None and pending.style != style):
+            return
+        cut = active.drawn() if self.streamer is None else self.streamer.drawn()
+        if pending is None:
+            pending = self._street_staging = self._new_street_streamer(style)
+        if pending.stage(cut, x, z, height):
+            active.close()
+            self.street_streamer = pending
+            self._street_staging = None
+            pending.follow(self.streamer, x, z, height)
 
     def _apply_layers(self, previous):
         if any(self.layers.enabled(k) != previous[k] for k in (TERRAIN, COVER, NATURE)):
@@ -215,8 +256,9 @@ class StreamApp:
 
     def waiting(self) -> bool:
         """Whether the camera's nodes or trees are still building."""
-        return any(s is not None and not s.settled for s in (self.streamer, self.street_streamer)) or bool(
-            self.forest.waiting())
+        return (self._street_staging is not None
+                or any(s is not None and not s.settled for s in (self.streamer, self.street_streamer))
+                or bool(self.forest.waiting()))
 
     # ------------------------------------------------------------ the frame
 
@@ -325,7 +367,7 @@ class StreamApp:
         far, _ = mapview.far_and_fog(self.map)
         self._place_camera(eye, target, max(50_000.0, far))
         self.engine.camera.vertical_scale = mapview.exaggeration(self.map.h)
-        self._focus(self.map.x, self.map.z, self.map.h)
+        self._focus(self.map.x, self.map.z, self.map.h, map_scale=mapview.metres_per_pixel(self.map, self.engine.h))
 
     # ------------------------------------------------------------ the camera's flights
 
@@ -361,7 +403,8 @@ class StreamApp:
         """This frame's pose on the flight; a descent slows while the ground under it is still building."""
         f = self.flight
         end = mapview.pose(self.map) if f.dest is None and self.map is not None else None
-        ready = f.dest is None or all(s is None or s.settled for s in (self.streamer, self.street_streamer))
+        ready = f.dest is None or (self._street_staging is None and
+                                  all(s is None or s.settled for s in (self.streamer, self.street_streamer)))
         self.flight = flight.step(f, dt, ready=ready)
         eye, target = self.flight.pose(end)
         eye[1] = max(float(eye[1]), float(self.surface.height(eye[0], eye[2])) + 1.5)
@@ -369,7 +412,8 @@ class StreamApp:
         far, _ = mapview.far_and_fog(view)
         self._place_camera(eye, target, max(far, FAR_DRIVE))
         self.engine.camera.vertical_scale = mapview.exaggeration(max(view.h, 1.0))
-        self._focus(float(eye[0]), float(eye[2]), float(eye[1]))
+        self._focus(float(eye[0]), float(eye[2]), float(eye[1]),
+                    map_scale=mapview.metres_per_pixel(view, self.engine.h))
         if self.flight.done:
             if self.flight.dest is None:
                 self.flight = None
@@ -401,6 +445,7 @@ class StreamApp:
             self.streamer.cancel()
         if self.street_streamer is not None:
             self.street_streamer.clear_visible()
+        self._clear_street_staging()
         self.forest.reset()
         if self.navigation is not None:
             self.navigation.clear()
@@ -540,6 +585,7 @@ class StreamApp:
         if self.street_streamer is not None:
             self.street_streamer.close()
             self.street_streamer = None
+        self._clear_street_staging()
         if self.navigation is not None:
             self.navigation.close()
         if self.nav_panel is not None and self.nav_panel in self.engine.gui:
