@@ -9,9 +9,9 @@
 <h2 id="heading"></h2><p class="status" id="status"></p><p class="intro" id="intro"></p>
 <div id="visual"><div class="form" id="form"></div><div class="sheet" id="drawing" tabindex="0" aria-label="Plano vectorial"></div><div class="tools"><button id="zoom" aria-pressed="false">Ampliar plano</button><a id="download" class="download">Descargar este SVG</a></div><p class="note" id="note"></p></div>
 <div class="spec" id="spec" hidden>
-<section><h3>Decisiones acordadas</h3><ul><li>Los dos sentidos de una avenida comparten un eje de diseño mientras comparten trazado. Al abrirse alrededor de una manzana, cada calzada adquiere un eje y conserva su sentido. Pueden reunirse más adelante.</li><li>La sección ordena las franjas de borde a borde. Dos franjas contiguas comparten el mismo borde. Un carril de giro puede crecer a costa del separador manteniendo fijas las trayectorias de paso.</li><li>La unidad de conexión es el <strong>movimiento dirigido de carril a carril</strong>. Un carril entrante puede tener varias salidas permitidas. Un carril exclusivo tiene un solo destino permitido. Cerrar un movimiento conserva los demás.</li></ul></section>
+<section><h3>Decisiones acordadas</h3><ul><li>El eje de un tramo puede encadenar cúbicas Bézier durante toda su longitud. Al importar OSM, Catmull–Rom centrípeta proporciona las tangentes de partida entre muestras. Los cruces y cambios de sección quedan anclados. El límite de una celda de streaming no crea otro tramo. Una recta es un caso particular.</li><li>La franja define la superficie y su uso. El borde compartido describe cómo se pasa de una franja a la siguiente, por ejemplo sobre una raya o un contén que se rebaja en la entrada a un garaje.</li><li>Los dos sentidos de una avenida comparten un eje de diseño mientras comparten trazado. Al abrirse alrededor de una manzana, cada calzada adquiere un eje y conserva su sentido. Pueden reunirse más adelante.</li><li>La sección ordena las franjas de borde a borde. Dos franjas contiguas comparten el mismo borde. Un carril de giro puede crecer a costa del separador manteniendo fijas las trayectorias de paso.</li><li>La unidad de conexión es el <strong>movimiento dirigido de carril a carril</strong>. Un carril entrante puede tener varias salidas permitidas. Un carril exclusivo tiene un solo destino permitido. Cerrar un movimiento conserva los demás.</li></ul></section>
 <section><h3>Objetos del modelo</h3><p>Vocabulario propuesto para describir las fichas y comprobar que encajan.</p><table><thead><tr><th>Objeto</th><th>Qué conserva</th></tr></thead><tbody>
-<tr><td>Tramo y eje</td><td>Extremos, curva en planta y cota a lo largo del recorrido. La estación <i>s</i> es la distancia en metros desde el comienzo del eje. Cada carril declara si circula a favor o en contra.</td></tr>
+<tr><td>Tramo y eje</td><td>Extremos, eje Bézier y cota a lo largo del recorrido. La lámina calcula longitud de arco en planta. El perfil vertical queda por precisar. Al simplificar piezas se comprueban por separado la distancia al eje original y la tangente en cada unión. La estación <i>s</i> es la distancia en metros desde el comienzo del eje. Cada carril declara si circula a favor o en contra.</td></tr>
 <tr><td>Sección y borde</td><td>En cada estación, cada borde tiene un desplazamiento lateral respecto al eje. El ancho de una franja es la diferencia entre sus dos bordes. Un cambio de plantilla puede mover un borde sin mover los demás.</td></tr>
 <tr><td>Franja y carril</td><td>La franja tiene función, bordes y extensión a lo largo del tramo. Un carril añade identidad, sentido y usos permitidos. Su identidad continúa al cambiar de ancho. Puede nacer o terminar con ancho cero.</td></tr>
 <tr><td>Boca del cruce</td><td>Sección donde un brazo entrega sus carriles al cruce. Cada extremo de carril tiene posición, dirección tangente, ancho y cota.</td></tr>
@@ -21,7 +21,9 @@
 </tbody></table></section>
 <details open><summary>Reglas que debería comprobar el generador</summary><ul><li>Los bordes mantienen su orden; una transición puede terminar en ancho cero. Una franja de ancho cero no ofrece una superficie transitable.</li><li>El punto y la tangente de salida de un tramo coinciden con la entrada de su conexión. Dos celdas que cortan el mismo tramo muestrean las mismas estaciones globales.</li><li>Un movimiento habilitado une una llegada y una salida compatibles. Los carriles de sentidos opuestos y de niveles distintos solo se comunican mediante conexiones explícitas.</li><li>La malla próxima, la representación lejana y el grafo que consulta el carro describen el mismo tramo. Un cambio de detalle visual conserva sus conexiones.</li></ul></details>
 <details open><summary>Propuesta en discusión · giro doble</summary><p>Si dos carriles doblan hacia dos carriles de salida, la pareja interior conserva el radio menor y la exterior el mayor. La ficha de giro doble ilustra el emparejamiento para dos entradas y dos salidas.</p></details>
-<details><summary>Catálogo por completar</summary><p><strong>Cruces.</strong> La T es la primera ficha verificable. A partir de ella hay que probar cruces de cuatro brazos, cruces oblicuos, bifurcaciones en Y, convergencias y conexiones entre calles con distinto número de carriles.</p><p><strong>Rotondas.</strong> Faltan las bocas tangentes, las prioridades, los anillos de varios carriles y la asignación de carriles a cada salida.</p><p><strong>Estructuras.</strong> Faltan perfiles de acceso, gálibos, portales y apoyos. Los enlaces de autopista combinarán ramales, convergencias y separaciones a distintas cotas.</p></details>
+<section><h3>Del grafo al juego</h3><p>El paquete de calles contiene nodos con posición e identidad, tramos con sus extremos, muestras del eje, sentido y perfil, y los controles y restricciones conocidos. Las muestras intermedias sitúan la curva sin crear un cruce. Una boca queda identificada por tramo y extremo. El generador calcula tangentes, secciones, franjas y superficies cuando se carga la zona. La vista del catálogo es un producto de ese cálculo.</p><p>Un cruce admite una lista de bocas ordenadas alrededor del nodo. Un cruce compuesto conserva sus nodos y el tramo transitable entre ellos. Para deducir un giro por carril hacen falta sentidos, asignación de carriles y restricciones. Conviene distinguir las etiquetas de OSM de los valores que completa el perfil del juego.</p></section>
+<details open><summary>Prueba de importación · Nueva Gerona</summary><p>El recorte urbano de la Isla de la Juventud abarca 160,6 km de ejes. Sus 681 fragmentos de vías OSM dieron 1.476 tramos y 1.081 nodos del grafo. Los doce extremos cortados por el recorte son puertos de continuidad. Se conservan cuatro componentes y las cinco restricciones resueltas (tres izquierdas y dos cambios de sentido prohibidos). Una componente agrupa 1.075 nodos. Cada una de las otras tres es un tramo que toca el límite del recorte. Al empaquetar por zonas hay que conservar sus puertos para poder reconectarlas.</p><p>Las calzadas comparten cruce por identidad OSM. Las muestras intermedias solo guían el trazado. El paquete conserva sentidos y etiquetas por perfil, controles en nodos y restricciones como pares de tramos dirigidos. En el piloto los identificadores de los tramos comienzan en uno y el signo indica el sentido respecto al eje. De los 1.476 tramos, 1.315 carecen de un número de carriles etiquetado. Una plantilla aporta sus valores por defecto al generar la calle. La agrupación de calzadas en ejes de diseño y la asignación de giros a carriles concretos siguen abiertas.</p><p>Para repetir el piloto desde la raíz del repo, usa <code>uv run python -m bench.street_graph_pilot pack cuba-latest.osm.pbf roads.json.gz</code> y después <code>uv run python -m bench.street_graph_pilot draw roads.json.gz nueva-gerona.svg</code>. El paquete v1 expresa posiciones en metros en la proyección de Contravía. El lector reconstruye las cúbicas centrípetas con tangente compartida dentro de cada tramo y limita la desviación a un metro de su polilínea.</p></details>
+<details><summary>Catálogo por completar</summary><p><strong>Cruces.</strong> Las fichas del Vedado añaden la topología de cinco brazos, el cruce compuesto y ejemplos oblicuos. La T es la primera ficha con movimientos por carril. A partir de ella hay que probar cruces de cuatro brazos, cruces oblicuos, bifurcaciones en Y, convergencias y conexiones entre calles con distinto número de carriles.</p><p><strong>Rotondas.</strong> Faltan las bocas tangentes, las prioridades, los anillos de varios carriles y la asignación de carriles a cada salida.</p><p><strong>Estructuras.</strong> Faltan perfiles de acceso, gálibos, portales y apoyos. Los enlaces de autopista combinarán ramales, convergencias y separaciones a distintas cotas.</p></details>
 <details><summary>Datos de entrada y validación del slice</summary><p>Primero se construyen ejemplos a mano que el modelo pueda representar. Después, la importación de OSM tendrá que reconciliar sentidos, ejes duplicados, anchos desconocidos y restricciones de giro para producir estos mismos objetos. Las dimensiones de las láminas son ejemplos de diseño.</p><p>El plan pide conducir por una avenida de La Habana y una carretera rural de Granma, medir las costuras entre celdas con tolerancia de 1 mm y comprobar que el perfil de la ruta no tenga escalones mayores de 5 cm. Desde el slice 3, el objetivo en el portátil es 30 fps en calidad alta y ningún cuadro por encima de 50 ms al conducir.</p></details>
 </div><div class="reply"><label for="comment">¿Qué cambiarías en esta ficha?</label><textarea rows="2" id="comment"></textarea><div class="actions"><button id="send" class="send">Comentar esta ficha</button><span id="receipt" role="status"></span></div></div></article></div></main><script>
 const sand='#f6f3e8', ink='#20332f', road='#394744', white='#f8f6df', green='#bad39c', aqua='#087c72', orange='#ffb164';
@@ -226,10 +228,100 @@ function doubleTurnSVG(focus,progress){
  b+=txt(42,413,'A sigue por el interior y B por el exterior.',20,{'font-weight':700});
  return frame('Giro doble a la izquierda','Dos carriles llegan desde el oeste y doblan hacia el norte por arcos concéntricos. Cada carro permanece en su carril.',b,442);
 }
+const alignmentControls={
+ straight:[[0,10],[120,10]],
+ arc:[[0,20],[12,-18],[80,-18],[120,24]],
+ bends:[[0,7],[9,32],[32,33],[67,-19],[100,-15],[120,17]]
+};
+function deCasteljau(controls,t){
+ let pts=controls.map(p=>[...p]);
+ for(let size=pts.length-1;size>0;size--){
+  for(let i=0;i<size;i++){
+   pts[i][0]+=(pts[i+1][0]-pts[i][0])*t;
+   pts[i][1]+=(pts[i+1][1]-pts[i][1])*t;
+  }
+ }
+ return pts[0];
+}
+const alignmentCache=new Map();
+function alignment(shape){
+ if(alignmentCache.has(shape))return alignmentCache.get(shape);
+ const controls=alignmentControls[shape],degree=controls.length-1;
+ const derivative=controls.slice(1).map(([x,y],i)=>[degree*(x-controls[i][0]),degree*(y-controls[i][1])]);
+ function at(t){
+  const [x,y]=deCasteljau(controls,t),[dx,dy]=deCasteljau(derivative,t),v=Math.hypot(dx,dy);
+  return {x,y,nx:-dy/v,ny:dx/v,t};
+ }
+ // The arc-length lookup only sets the precision of this illustration.
+ const steps=512,table=[0],samples=[at(0)];
+ for(let i=1;i<=steps;i++){
+  const p=at(i/steps),prev=samples[i-1];
+  samples.push(p);table.push(table[i-1]+Math.hypot(p.x-prev.x,p.y-prev.y));
+ }
+ const length=table[steps];
+ function atStation(s){
+  if(s<=0)return samples[0];
+  if(s>=length)return samples[steps];
+  let lo=0,hi=steps;
+  while(hi-lo>1){const mid=(lo+hi)>>1;if(table[mid]<s)lo=mid;else hi=mid;}
+  return at((lo+(s-table[lo])/(table[hi]-table[lo]))/steps);
+ }
+ const curve={controls,length,atStation,samples:samples.filter((_,i)=>i%4===0)};
+ alignmentCache.set(shape,curve);
+ return curve;
+}
+function alignmentSVG(shape,station,showHandles){
+ const {controls,length,atStation,samples}=alignment(shape);
+ const project=(x,y)=>[80+6.5*x,205+6.5*y];
+ const offset=(p,d)=>project(p.x+p.nx*d,p.y+p.ny*d);
+ const vertices=list=>list.map(([x,y])=>x.toFixed(2)+' '+y.toFixed(2)).join(' L');
+ const trace=d=>'M'+vertices(samples.map(p=>offset(p,d)));
+ const start=atStation(0),end=atStation(length),cut=atStation(station);
+ let b=txt(42,36,'Eje Bézier y sección del tramo',24,{'font-weight':700});
+ if(showHandles){
+  b+=path('M'+vertices(controls.map(p=>project(...p))),'#a49d88',1.6,{'stroke-dasharray':'5 6'});
+  controls.slice(1,-1).forEach(([x,y],i)=>{
+   const [px,py]=project(x,y);b+=dot(px,py,4,sand,'#726d5e')+txt(px+8,py-5,'P'+(i+1),14);
+  });
+ }
+ b+=tag('path',{d:trace(-3.25)+' L'+vertices(samples.map(p=>offset(p,3.25)).reverse())+' Z',fill:road});
+ for(const d of [-3.25,3.25])b+=path(trace(d),aqua,2.4);
+ b+=path(trace(0),white,1.8,{'stroke-dasharray':'9 6'});
+ for(let s=0;s<length-.01;s+=20){
+  const p=atStation(s);b+=line(...offset(p,-3.9),...offset(p,-5.2),ink,1.3);
+ }
+ b+=line(...offset(cut,-6),...offset(cut,6),'#b25a1c',3)+dot(...offset(cut,0),5,orange,ink);
+ b+=txt(...offset(start,8),'Inicio',15,{'text-anchor':'middle'})+txt(...offset(end,8),'Fin',15,{'text-anchor':'middle'});
+ b+=line(42,450,918,450,'#b7bbaa',1);
+ b+=txt(42,483,'Corte a '+fmt(station)+' m   ·   Longitud ≈ '+fmt(length)+' m',19,{'font-weight':700});
+ b+=txt(42,513,'Marcas cada 20 m de eje. Cada carril mide 3,25 m perpendicularmente a la tangente.',16);
+ return frame('Eje Bézier y sección del tramo','La línea naranja corta el eje en la estación elegida. Los dos bordes mantienen su distancia lateral en las curvas.',b,540);
+}
+function vedadoSVG(){
+ const arm=(x,y,bearing,length)=>{
+  const a=bearing*Math.PI/180;
+  return line(x,y,x+length*Math.cos(a),y-length*Math.sin(a),road,12);
+ };
+ let b=txt(35,42,'Malecón, 15 y Calzada',22)+txt(485,42,'G y 23',22);
+ for(const angle of [39,67,168,220,351]) b+=arm(200,148,angle,92);
+ b+=dot(200,148,8,orange)+txt(35,286,'Cinco bocas, ordenadas por su tangente.',16);
+ // Rotate the paired crossroads so the separator reads horizontally.
+ b+=line(506,145,856,145,road,12);
+ for(const x of [605,755]){
+  b+=line(x,63,x,226,road,12)+dot(x,145,8,orange);
+ }
+ b+=line(605,246,755,246,aqua,2)+txt(647,270,'34,7 m',17);
+ b+=txt(485,297,'Dos nodos y un tramo central transitable.',16);
+ b+=txt(35,348,'En 2,19 km² del Vedado hay 25 cruces oblicuos de cuatro brazos y dos nodos de cinco brazos.',16);
+ b+=txt(35,380,'La rotonda Calixto García forma un anillo dirigido repartido entre seis vías OSM.',16);
+ return frame('Cruces del Vedado','Esquemas de bocas. En G y 23 se indica la distancia entre los nodos.',b,405);
+}
 const pages={
+ alignment:['Tramos','Eje Bézier','Eje acordado · ejemplo en planta','Escoge un trazado y mueve la sección por distancia recorrida desde el inicio.'],
  profiles:['Tramos','Secciones de calle','Plantillas propuestas','Elige una sección para comparar la función, el ancho y el sentido de sus franjas.'],
  avenue:['Tramos','Carril de giro','Acordado','Sigue el borde compartido entre el separador y el carril de giro a lo largo de 40 m.'],
  block:['Tramos','Manzana entre calzadas','Acordado','El ancho del separador puede variar en el mismo eje. La manzana da un trazado propio a cada calzada.'],
+ vedado:['Conexiones','Cruces del Vedado','Medido en OSM','Dos casos para construir las conexiones por boca y conservar la distancia que se puede recorrer dentro de un cruce compuesto.'],
  junction:['Conexiones','Cruce en T','Movimientos por carril acordados','Compara las dos configuraciones del acceso oeste. Elige un carril de llegada y consulta sus salidas posibles.'],
  doubleTurn:['Conexiones','Giro doble a la izquierda','En discusión','Sigue los dos carros desde el oeste hacia el norte. A toma el arco interior y B toma el exterior.'],
  rotary:['Conexiones','Rotonda elíptica','Propuesta','Los dos semiejes describen el eje del anillo. Cuando coinciden, la rotonda es circular.'],
@@ -237,7 +329,7 @@ const pages={
  spec:['Modelo','Especificación','Documento vivo','Acuerdos, vocabulario propuesto, reglas de validación y cuestiones abiertas.']
 };
 const byId=id=>document.getElementById(id);
-const base={page:'doubleTurn',focusLane:'both',turnProgress:60,width:3,station:40,mode:'fixed',profile:'rural2',west:'shared',from:'W',to:'S',closed:{},major:26,minor:15,structure:'rail',notes:{}};
+const base={page:'alignment',alignShape:'bends',alignStation:40,handles:'on',focusLane:'both',turnProgress:60,width:3,station:40,mode:'fixed',profile:'rural2',west:'shared',from:'W',to:'S',closed:{},major:26,minor:15,structure:'rail',notes:{}};
 let model=structuredClone(base), fileURL='',zoomed=false;
 const bridge=()=>window.aegis;
 function persist(){if(bridge())window.aegis.state(model);}
@@ -270,6 +362,7 @@ function movementKey(to){return (model.west==='split'?'split-':'')+model.from+to
 function controls(){
  let code='';
  switch(model.page){
+ case 'alignment':code=selectField('alignShape','Trazado',{straight:'Recta',arc:'Curva amplia',bends:'Curva en S'},model.alignShape)+rangeField('alignStation','Estación',model.alignStation,0,Math.floor(alignment(model.alignShape).length*100)/100,'any')+selectField('handles','Polígono de control',{on:'Visible',off:'Oculto'},model.handles);break;
  case 'profiles':code=selectField('profile','Sección',Object.fromEntries(Object.entries(profiles).map(([k,v])=>[k,v.name])),model.profile);break;
  case 'avenue':code=selectField('mode','Bordes del separador',{fixed:'Opuesto fijo',symmetric:'Simétricos'},model.mode)+rangeField('width','Ancho final del giro',model.width,0,4.5,.25)+rangeField('station','Posición del corte',model.station,0,40,1);break;
  case 'junction':code=selectField('west','Acceso oeste',{shared:'Un carril compartido',split:'Recto y giro exclusivo'},model.west)+selectField('from','Carril de llegada',incoming(),model.from)+selectField('to','Sale hacia',outgoing(),model.to)+'<label>Permiso del movimiento<select id="permission">'+options({open:'Habilitado',closed:'Cerrado'},model.closed[movementKey(model.to)]?'closed':'open')+'</select></label>';break;
@@ -282,6 +375,7 @@ function controls(){
   if(el.id==='permission'){model.closed[movementKey(model.to)]=el.value==='closed';}
   else {
    model[el.id]=el.value;
+   if(el.id==='alignShape')model.alignStation=Math.min(model.alignStation,Math.floor(alignment(model.alignShape).length*100)/100);
    if(el.id==='west'){
     if(model.from==='R')model.from='W';
     if(model.west==='split' && model.from==='W' && model.to==='S')model.from='R';
@@ -303,6 +397,7 @@ function controls(){
 function paint(){
  const s=model;let svg,note='';
  switch(s.page){
+ case 'alignment':svg=alignmentSVG(s.alignShape,s.alignStation,s.handles==='on');note='La forma del eje pertenece al tramo completo. Las celdas que lo dibujan conservan el mismo origen para medir distancias.';break;
  case 'profiles':svg=profileSVG(s.profile);note='Las flechas fijan el sentido de cada carril. El ancho total incluye las franjas laterales.';break;
  case 'avenue':svg=avenue(s.width,s.mode,s.station);note=s.mode==='fixed'?'El borde verde permanece fijo. El naranja cede espacio al carril de giro.':'Los dos bordes ceden por igual. Las calzadas se desplazan para conservar el ancho de los carriles de paso.';break;
  case 'block':svg=block();note='La separación por sí sola conserva los sentidos de circulación. Un retorno necesita su propio movimiento.';break;
@@ -313,6 +408,7 @@ function paint(){
   break;
  }
  case 'doubleTurn':svg=doubleTurnSVG(s.focusLane,s.turnProgress);note='Los carros marcan el avance por el giro. El del exterior recorre un arco más largo. La prioridad frente a otros movimientos se define por separado.';break;
+ case 'vedado':svg=vedadoSVG();note='En el Malecón, 84 piezas interpolantes se redujeron a 32 con 0,97 m de desviación máxima. En Paseo, la misma tolerancia permitió un quiebre de 12,1°. Para conducir se exige tangente continua al simplificar.';break;
  case 'rotary':svg=rotarySVG(s.major,s.minor);note='Esta ficha propone un anillo de un carril y circulación antihoraria. La orientación del eje mayor y el diseño de cada boca son parámetros por discutir.';break;
  case 'structures':svg=structureSVG(s.structure);note=s.structure==='rail'?'El modelo debe representar el conflicto a nivel y la prioridad del tren.':'Cruzar la proyección de la otra vía en el mapa no crea una conexión entre carriles.';break;
  default:return;
