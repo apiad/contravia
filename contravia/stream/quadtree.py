@@ -119,7 +119,12 @@ class TerrainStreamer(QuadStreamer):
             elif node in target or node in target_inside:
                 fresh(node)
 
-        visit((self.levels, 0, 0))
+        try:
+            visit((self.levels, 0, 0))
+        finally:
+            # Each recursive helper captures itself. Drop those references so
+            # the cut's working sets can be freed as soon as planning finishes.
+            del visit, merge, fresh
         wanted = list(dict.fromkeys([*staged, *wanted]))
         if wanted and staged:
             focal = self.engine.h / (2 * math.tan(math.radians(self.engine.camera.fov) / 2))
