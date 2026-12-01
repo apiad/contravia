@@ -5,9 +5,10 @@ import pytest
 import shapely
 
 from contravia.stream.ctr import Writer
-from contravia.stream.street_map import CLEARANCE, MIN_LEVEL, StreetMap
-from contravia.stream.streets import _hits
+from contravia.stream.street_map import CLEARANCE, MIN_LEVEL, StreetMap, map_style
+from contravia.stream.streets import StreetSurface, _hits
 from contravia.stream.world import Terrain
+from tests.stream.test_streets import Graph
 
 
 class Edges:
@@ -35,8 +36,8 @@ def ground(tmp_path):
         terrain.close()
 
 
-def world_triangles(roads, node):
-    mesh = roads.mesh(*node)
+def world_triangles(roads, node, **settings):
+    mesh = roads.mesh(*node, **settings)
     assert mesh is not None
     assert np.isfinite(mesh.normals).all()
     assert (mesh.normals[:, 1] > 0).all()
@@ -114,16 +115,34 @@ def test_four_kilometre_axis_simplifies_before_drape(ground):
     assert roads._small_strip.cache_info().currsize == 0
 
 
-def test_country_width_fits_over_the_same_physical_axis(ground):
-    node = (9, 1, 0)
-    border = ground.node_box(*node)[0]
-    roads = StreetMap(ground, Edges((1, [(border - 800, 300), (border + 800, 300)], 8)))
-    physical = world_triangles(roads, (8, 1, 0))
-    map_view = world_triangles(roads, node)
+def test_country_width_follows_view_scale_at_l6(ground):
+    node = (6, 0, 0)
+    edges = Edges((1, [(50, 900), (1100, 900)], 8))
+    roads = StreetMap(ground, edges)
+    physical = world_triangles(roads, node)
     assert np.ptp(physical[..., 2]) == 8
-    assert np.ptp(map_view[..., 2]) == 25
-    assert bool(len(_hits(physical, (border, 301))))
-    assert bool(len(_hits(map_view, (border, 301))))
-    assert StreetMap(ground, Edges()).mesh(*node) is None
+    assert edges.calls[-1][1] == 6
+    style = map_style(1100)
+    assert style == map_style(1400) == 1024
+    assert map_style(500) == 512
+    assert map_style(15) == 0
+    map_view = world_triangles(roads, node, style=style)
+    assert np.ptp(map_view[..., 2]) == pytest.approx(1.4 * style, abs=1e-4)
+    assert len(_hits(map_view, (400, 900)))
+    assert edges.calls[-1][1] == 9
+    assert StreetMap(ground, Edges()).mesh(*node, style=style) is None
     with pytest.raises(ValueError):
         roads.mesh(0, 0, 0)
+
+
+def test_l2_rim_matches_near_grade_at_a_relief_break(ground):
+    points = [(450, 362), (1250, 385)]
+    surface = StreetSurface(ground, Graph(points, [(0, 1, [], {"width": 18})]))
+    roads = StreetMap(ground, Edges((1, points, 18)), grade_offset=surface.grade_offset)
+    near = world_triangles(surface, (1, 1, 0))
+    far = world_triangles(roads, (2, 1, 0))
+    for z in np.arange(364, 382, 0.125):
+        a, b = _hits(near, (800, z)), _hits(far, (800, z))
+        assert bool(len(a)) == bool(len(b))
+        if len(a):
+            np.testing.assert_allclose(a, b[0], atol=1e-5)
