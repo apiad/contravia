@@ -276,6 +276,8 @@ class Field:
     step: float = STEP
     side: float | None = None  # stream nodes use a tile of a world-aligned placement grid
 
+    flow: np.ndarray | None = None  # optional downstream XZ tangents on the streaming grid
+
     def _locate(self, x, z):
         fx = np.clip((np.asarray(x, float) - self.x0) / self.step, 0, self.d.shape[1] - 1 - 1e-9)
         fz = np.clip((np.asarray(z, float) - self.z0) / self.step, 0, self.d.shape[0] - 1 - 1e-9)

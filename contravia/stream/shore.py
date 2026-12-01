@@ -150,8 +150,21 @@ def surface(terrain, x0: float, z0: float, side: float, step: float = STEP):
     sz, sx = np.gradient(y, step)
     nrm = np.stack([-sx, np.ones_like(sx), -sz], axis=-1)
     nrm /= np.linalg.norm(nrm, axis=-1, keepdims=True)
+    flow = None
+    if s is not None:
+        from scipy.ndimage import gaussian_filter
+
+        # Estimate the channel axis on the padded grid so adjacent nodes agree. Doubling
+        # the angle makes opposing bank normals reinforce each other at the centreline.
+        spread = max(1.0, 3.0 / step)
+        angle = 0.5 * np.arctan2(gaussian_filter(-2 * gx * gz, spread),
+                                 gaussian_filter(gz * gz - gx * gx, spread))
+        tx, tz = np.cos(angle), np.sin(angle)
+        sz, sx = np.gradient(s, step)
+        sign = np.where(tx*sx + tz*sz > 1e-4, -1.0, 1.0)
+        flow = np.stack((tx[c, c] * sign[c, c], tz[c, c] * sign[c, c]), axis=-1).astype(np.float32)
     field = rules.Field(x0, z0, d[c, c], w[c, c], near[c, c].astype(float), y[c, c],
-                        nrm[c, c], rgb[c, c], out[c, c], None if s is None else s[c, c], step, side)
+                        nrm[c, c], rgb[c, c], out[c, c], None if s is None else s[c, c], step, side, flow)
     return field, types[c, c]
 
 
