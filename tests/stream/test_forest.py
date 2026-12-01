@@ -93,6 +93,8 @@ def test_vegetation_batches_share_meshes_and_select_lods(tmp_path):
         wood = np.concatenate([b.ids for key, b in near.items() if key[-1] == "wood"])
         assert np.array_equal(np.sort(wood), np.arange(len(stand.t)))
         assert all(b.tile is None for b in far.values())
+        assert sum(len(b.ids) for b in far.values()) == len(stand.t)
+        assert all(key[-1] == "wood" for key in far)
     finally:
         forest.close()
         terrain.close()
@@ -119,3 +121,23 @@ def test_textured_crowns_keep_seasons_and_tree_contact():
             assert np.isfinite(leaf["positions"][leaf["indices"]]).all()
         trunk = canopy.wood(species, "full", 0)["wood"]
         assert trunk["positions"][:, 1].min() < 0
+
+
+def test_distant_mesh_preserves_silhouette_and_seasonal_pigments():
+    from contravia.forest import linear
+    from contravia.rules.treegrammar import meshes
+    from contravia.stream import canopy
+
+    leaf, accent = (52, 94, 39), (185, 74, 22)
+    parts = meshes("almendro", 2, "full", 0)
+    tree = canopy.distant("almendro", "full", leaf, accent)
+    vertices = 0
+    for part, geo in parts.items():
+        end = vertices + len(geo["positions"])
+        assert np.array_equal(tree["positions"][vertices:end], geo["positions"])
+        target = linear(geo["colors"])
+        if part != "wood":
+            target *= linear(np.array(leaf if part == "leaf" else accent) / 255)
+        assert np.allclose(linear(tree["colors"][vertices:end]), target, atol=1e-6)
+        vertices = end
+    assert len(tree["indices"]) == sum(len(geo["indices"]) for geo in parts.values())

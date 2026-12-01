@@ -8,7 +8,7 @@ from functools import lru_cache
 
 import numpy as np
 
-from contravia.forest import Stand, levels
+from contravia.forest import Stand, levels, linear
 from contravia.grass import patch
 from contravia.rules import foliage, shore, trees
 from contravia.rules.ground import SEA
@@ -78,36 +78,45 @@ def _prepare(plants, eye, old_lod, old_near, old_grass):
     if stand is not None:
         d = np.linalg.norm(stand.pos + (0.0, 5.0, 0.0) - eye, axis=1)
         lod = levels(d, old_lod)
+        near = foliage.near(d, old_near) & (lod == 0)
         idx = np.arange(len(stand.t))
         for (species, var, crown, level), group in _groups(stand, idx, np.where(lod == 0, stand.variant, 0), lod):
-            geometry = meshes(species, level, crown, var)
-            if level < 2:
-                trunks = canopy.wood(species, crown, var) if level == 0 else {"wood": geometry["wood"]}
-                geometry = {**trunks, **canopy.crowns(species, level, crown, var)}
+            if level == 2:
+                # A distant tree spans few pixels. Submit trunk and crown together.
+                tone = stand.t.tone[group]
+                leaf = canopy.palette(stand.tint[group, 1], tone)
+                accent = canopy.palette(stand.tint[group, 2], tone)
+                colors = np.column_stack((leaf, accent))
+                for pair in np.unique(colors, axis=0):
+                    rows = group[(colors == pair).all(axis=1)]
+                    hues = (tuple(pair[:3]), tuple(pair[3:]))
+                    geo = canopy.distant(species, crown, *hues)
+                    tint = stand.tint[rows, 1] / np.maximum(linear(pair[:3] / 255.), 1e-6)
+                    batches["tree", species, var, crown, hues, level, "wood"] = Batch(
+                        rows, geo, stand.pos[rows], stand.rot[rows], stand.scale[rows], tint)
+                continue
+            trunks = (canopy.wood(species, crown, var) if level == 0 else
+                      {"wood": meshes(species, level, crown, var)["wood"]})
+            geometry = {**trunks, **canopy.crowns(species, level, crown, var)}
             palm = species in ("palma", "coco")
             for part, geo in geometry.items():
                 p = PARTS.index(part) if part != "cap" else 0
                 tile = None
-                if level < 2 and p:
+                if p:
                     colors = canopy.palette(stand.tint[group, p], stand.t.tone[group])
-                    for color in np.unique(colors, axis=0):
-                        rows = group[(colors == color).all(axis=1)]
-                        tile = ("frond" if palm else "spray", tuple(color))
-                        batches["tree", species, var, crown, tile, level, part] = Batch(
+                    styles = np.column_stack((colors, near[group]))
+                    for style in np.unique(styles, axis=0):
+                        rows = group[(styles == style).all(axis=1)]
+                        moving = bool(style[3])
+                        kind = "leaf" if moving else "tree"
+                        tile = ("frond" if palm else "spray", tuple(style[:3]), moving)
+                        batches[kind, species, var, crown, tile, level, part] = Batch(
                             rows, geo, stand.pos[rows], stand.rot[rows], stand.scale[rows], tile=tile)
                 else:
                     if level == 0 and part == "wood":
-                        tile = ("palm" if palm else "bark", ())
+                        tile = ("palm" if palm else "bark", (), False)
                     batches["tree", species, var, crown, tile, level, part] = Batch(
                         group, geo, stand.pos[group], stand.rot[group], stand.scale[group], stand.tint[group, p], tile)
-        near = foliage.near(d, old_near) & (lod == 0)
-        idx = np.flatnonzero(near)
-        for (species, var, crown, _), group in _groups(stand, idx, stand.variant[idx], lod[idx]):
-            spots = foliage.spots(species, var, crown)
-            instances = foliage.instances(spots, stand.pos[group], stand.rot[group], stand.scale[group], stand.spin[group])
-            for key, (tree, accent, pos, rot, scale) in instances.items():
-                batches["leaf", species, var, crown, key] = Batch(
-                    group, foliage.geometry(key), pos, rot, scale, stand.tint[group[tree], np.where(accent, 2, 1)])
     d = np.linalg.norm(grass - eye, axis=1)
     reach = GRASS_REACH if old_grass is None else np.where(old_grass, GRASS_REACH + GRASS_HOLD, GRASS_REACH - GRASS_HOLD)
     active = d < reach
@@ -128,10 +137,6 @@ class Forest:
         base = dict(roughness=0.9, vertex_colors=True)
         self.material = StandardMaterial("#ffffff", tinted=True, **base)
         self.grass_material = StandardMaterial("#ffffff", sway=0.08, sway_reach=0.8, **base)
-        self.leaf_material = {
-            name: StandardMaterial("#ffffff", tinted=True, sway=sway[0], sway_reach=sway[1], **base)
-            for name, sway in (("clump", foliage.SWAY), ("frond", foliage.FROND_SWAY))
-        }
         self.plots: dict[tuple[int, int, int], Plot] = {}
         self._pool = ThreadPoolExecutor(workers, thread_name_prefix="stream-nature")
         self._jobs: set[Future] = set()
@@ -263,10 +268,9 @@ class Forest:
                 mesh = self._meshes.get(id(batch.geometry))
                 if mesh is None:
                     mesh = self._meshes[id(batch.geometry)] = Mesh(batch.geometry)
-                kind = key[0]
-                material = (self.leaf_material[key[-1][0]] if kind == "leaf" else
-                            self.grass_material if kind == "grass" else self.material)
-                if batch.tile is not None:
+                if batch.tile is None:
+                    material = self.grass_material if key[0] == "grass" else self.material
+                else:
                     if batch.tile not in self._tile_materials:
                         self._tile_materials[batch.tile] = canopy.material(self.engine, *batch.tile)
                     material = self._tile_materials[batch.tile]
@@ -311,7 +315,8 @@ class Forest:
                 if key[0] == "grass":
                     grass += len(idx)
                 elif key[0] == "leaf":
-                    leaves += len(handle.indices)
+                    _, species, variant, crown, _, _, part = key
+                    leaves += len(idx) * canopy.group_count(species, variant, crown, part)
                 elif key[-1] == "wood":
                     lod[key[-2]] += len(idx)
                     if key[1] == MANGLE:
