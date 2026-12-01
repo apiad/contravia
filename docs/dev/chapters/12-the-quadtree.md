@@ -183,14 +183,28 @@ contravia stream pack --out data/stream/island.ctr --osm cuba-latest.osm.pbf --s
 
 Install `streets.ctg` next to `island.ctr` in the directory passed to `contravia stream play --data`.
 Keep the existing shore, water and causeway files there as well. A terrain-only installation returns
-`None` from `Terrain.streets`. A corrupt or incompatible graph raises a path-specific error when
-opened. Running the terrain packer without `--osm` leaves any installed sidecar in place.
+`None` from `Terrain.streets`. A corrupt or incompatible header or manifest raises a
+path-specific error when opened. Running the terrain packer without `--osm` leaves any installed sidecar
+in place.
 
-CTG version 1 is a gzip-compressed JSON document. It records the PBF SHA-256, projection,
-alignment and stationing versions, OSM source IDs, packed knots, shared profiles, junction mouths,
-turn rules and the world-space cell index. All lengths are metres in Contravía's x/z coordinates.
-Read it through `contravia.stream.street_graph.StreetGraph` or `Terrain.streets`. Treat its records
-as read-only. `query((x0, z0, x1, z1), level)` returns positive one-based edge references from
+The packer writes CTG version 2 as a single SQLite file with R*Trees over the edge bounds.
+The coarsest levels use an index containing only their width band.
+The file holds the PBF SHA-256, projection, alignment and stationing versions, OSM source IDs,
+packed knots, shared profiles, junction mouths and turn rules. It contains street data only.
+The reader opens the manifest and fetches records as needed. Its read-only connection shares an
+8 MiB SQLite page cache across the worker threads using that graph. Query results and decoded
+records are allocated for the caller. Stop the workers before closing a `Terrain` or
+`StreetGraph`. Publish completed packs by atomic replacement. An existing reader keeps the old
+file until it closes. For downloads, compress the finished file with zstd if needed.
+Decompress it to a temporary file beside the installed pack, verify its SHA-256, then rename it
+to `streets.ctg` before starting play.
+
+Version 1 gzip packs remain readable and still decompress and validate the whole graph on open.
+Deploy the updated reader before installing a version 2 pack. Both formats use the same path
+and public graph methods. Treat record dictionaries as read-only values and compare edges by
+stable ID. All lengths are metres in Contravía's x/z coordinates.
+Read the sidecar through `contravia.stream.street_graph.StreetGraph` or `Terrain.streets`.
+`query((x0, z0, x1, z1), level)` returns positive one-based edge references from
 conservative alignment boxes. `cell(level, a, b, origin=terrain.origin, cell=terrain.cell)` queries
 a terrain node. Level zero includes every physical edge. Higher levels apply the summary width
 bands. Edges retain their IDs, connectivity and station frame at all levels.

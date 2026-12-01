@@ -23,6 +23,7 @@ from __future__ import annotations
 import math
 from functools import cached_property
 from pathlib import Path
+from threading import Lock
 
 import numpy as np
 from manifoldx.streaming import MeshData
@@ -45,6 +46,7 @@ class Terrain:
 
     def __init__(self, path, cell: float = 200.0, levels: int = 13, when=None):
         self.store = Store(path)
+        self._streets_lock = Lock()
         self.blend = blend_table(when)
         self.cell, self.levels = float(cell), int(levels)
         self.ox, self.oz = self.store.ox, self.store.oz
@@ -69,9 +71,17 @@ class Terrain:
         """Open the optional street graph when a streaming consumer first needs it."""
         from contravia.stream.street_graph import StreetGraph
 
-        return StreetGraph.discover(self.folder)
+        # cached_property can enter this getter on several threads before it caches
+        # the result. Publish the shared connection while still holding the lock.
+        with self._streets_lock:
+            if "streets" not in self.__dict__:
+                self.streets = StreetGraph.discover(self.folder)
+            return self.streets
 
     def close(self) -> None:
+        streets = self.__dict__.get("streets")
+        if streets is not None:
+            streets.close()
         self.store.close()
 
     def _centre(self) -> tuple[float, float]:
