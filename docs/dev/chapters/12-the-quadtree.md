@@ -198,7 +198,10 @@ The packer writes CTG version 3 as a single SQLite file with R*Trees over the ed
 The widest width band and the country map each have their own spatial index and packed line records.
 The country index is built from motorway, trunk and primary roads and their links. It keeps
 secondary paths connected between those roads, including connecting links, bridges, tunnels and
-roundabouts. The map can fetch these lines without loading routing or node records.
+roundabouts. For gaps tagged tertiary or unclassified, the packer also keeps public spans of an
+individual OSM way up to 1 km when they connect two corridor nodes. This uses shared nodes, so roads
+that cross at different heights stay separate when OSM gives them separate nodes. The map can fetch
+these lines without loading routing or node records.
 The file holds the PBF SHA-256, projection, alignment and stationing versions, OSM source IDs,
 packed knots, shared profiles, junction mouths and turn rules. It contains street data only.
 The reader opens the manifest and fetches records as needed. Its read-only connection shares an

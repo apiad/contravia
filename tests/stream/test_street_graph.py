@@ -223,13 +223,33 @@ def test_country_map_keeps_narrow_connectors_between_major_roads(tmp_path, roads
         <way id="33"><nd ref="3"/><nd ref="14"/>
             <tag k="highway" v="secondary"/></way>
     """
+    # The direct gap is about 20 m. The second connector is about 830 m
+    # and is split into two physical edges at the residential side street.
+    connector_nodes = (
+        (20, -81.0000, 22.0), (21, -81.0010, 22.0), (22, -81.0012, 22.0),
+        (23, -81.0020, 22.0), (24, -81.0022, 22.0), (25, -81.0100, 22.0),
+        (26, -81.0021, 21.999), (27, -81.0110, 22.0), (28, -81.0010, 22.001),
+        (29, -81.0030, 22.001),
+    )
+    extra += "".join(f'<node id="{i}" lon="{lon}" lat="{lat}"/>' for i, lon, lat in connector_nodes)
+    connector_ways = (
+        (40, [20, 21], "primary"), (41, [21, 22], "tertiary"), (42, [22, 23], "primary"),
+        (43, [23, 24, 25], "tertiary"), (44, [24, 26], "residential"), (45, [25, 27], "trunk"),
+        (46, [21, 28, 29], "tertiary"),
+    )
+    for ident, refs, highway in connector_ways:
+        points = "".join(f'<nd ref="{ref}"/>' for ref in refs)
+        extra += f'<way id="{ident}">{points}<tag k="highway" v="{highway}"/></way>'
     roads.write_text(roads.read_text().replace("</osm>", extra + "</osm>"))
     pack_streets(roads, tmp_path)
     g = StreetGraph(tmp_path / NAME)
     bounds = (-2e6, -2e6, 2e6, 2e6)
     rows = {ref: (points, width, surface, layer, start, end)
             for ref, points, width, surface, layer, start, end in g.map_edges(bounds, 12)}
-    assert {g.edge(ref)["id"].split("/")[0] for ref in rows} == {"10", "15", "16", "30", "31", "32"}
+    assert {g.edge(ref)["id"].split("/")[0] for ref in rows} == {
+        "10", "15", "16", "30", "31", "32", "40", "41", "42", "43", "45",
+    }
+    assert sum(g.edge(ref)["id"].startswith("43/") for ref in rows) == 2
     secondary = next(ref for ref in rows if g.edge(ref)["id"].startswith("30/"))
     edge = g.edge(secondary)
     assert rows[secondary] == ((tuple(g.nodes[edge["a"]]["xz"]), tuple(g.nodes[edge["b"]]["xz"])),
