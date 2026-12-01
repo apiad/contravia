@@ -30,9 +30,17 @@ def ground_material(engine):
     return StandardMaterial("#ffffff", roughness=0.95, vertex_colors=True, faded=True, baked=tiles)
 
 
+def street_material():
+    """Use the vertex-color pipeline without the ground's texture array."""
+    from manifoldx.resources import StandardMaterial
+
+    return StandardMaterial("#ffffff", roughness=0.95, vertex_colors=True)
+
+
 def upload_ground_tiles(engine, tiles):
     """Upload once after the device opens, including on the Python backend."""
     from importlib.resources import files
+
     from manifoldx.textures import write_layer
 
     with files("contravia.stream").joinpath("ground_tiles.npz").open("rb") as source, np.load(source) as pack:

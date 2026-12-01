@@ -10,6 +10,8 @@ from manifoldx.streaming import QuadStreamer
 class TerrainStreamer(QuadStreamer):
     """Advance the visible cut by one level per completed fade."""
 
+    street_prefetch = ()
+
     def focus(self, x, z, height=0.0):
         now = perf_counter()
         if any(now - started >= self.crossfade for _, started, _ in self._fading.values()):
@@ -20,6 +22,7 @@ class TerrainStreamer(QuadStreamer):
     def _plan(self, selected, x, z, height):
         show, wanted, parked = super()._plan(selected, x, z, height)
         if not self._drawn or not selected:
+            self.street_prefetch = tuple(wanted)
             return show, wanted, parked
 
         current = set(self._drawn)
@@ -94,4 +97,56 @@ class TerrainStreamer(QuadStreamer):
             error /= self._distances(wanted, x, z, height)
             order = np.lexsort((-error, [node not in staged for node in wanted], self._tiers(wanted, x, z, height)))
             wanted = [wanted[index] for index in order]
+        self.street_prefetch = tuple(wanted)
         return result, wanted, parked
+
+
+class StreetStreamer(QuadStreamer):
+    """Stream the street cut without overlapping road meshes during LOD switches."""
+
+    def __init__(self, *args, max_level, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.max_level = max_level
+        self._terrain_cut = None
+        self._prefetch = ()
+        self._street_selection = []
+
+    def follow(self, terrain, x, z, height):
+        """Follow the resident terrain cut and warm its next nodes before their transition."""
+        cut = None if terrain is None else {node for node in terrain.drawn() if node[0] <= self.max_level}
+        prefetch = () if terrain is None else tuple(n for n in terrain.street_prefetch if n[0] <= self.max_level)
+        if cut != self._terrain_cut or prefetch != self._prefetch:
+            self._terrain_cut, self._prefetch = cut, prefetch
+            self._street_selection = [] if cut is None else list(dict.fromkeys([*sorted(cut), *prefetch]))
+            self._shown_for = None
+            self._quiet = False
+        super().focus(x, z, height)
+
+    def _select(self, x, z, height):
+        if self._terrain_cut is None:
+            return super()._select(x, z, height)
+        return self._street_selection
+
+    def _plan(self, selected, x, z, height):
+        if self._terrain_cut is None:
+            return super()._plan(selected, x, z, height)
+        show, wanted = set(), []
+        for node in selected:
+            if node in self._ready and self._on_gpu(node):
+                if node in self._terrain_cut:
+                    show.add(node)
+            else:
+                wanted.append(node)
+        # Resident work comes first, nearest to the player or map center. Prefetch
+        # retains the ground streamer's priority among nodes not yet visible.
+        resident = [node for node in wanted if node in self._terrain_cut]
+        resident.sort(key=lambda node: self._distance(node, x, z, height))
+        return show, resident + [node for node in wanted if node not in self._terrain_cut], []
+
+    def visible_levels(self):
+        """Count the visible meshes, excluding cells with no streets."""
+        levels = {}
+        for (level, _, _), handle in self._drawn.items():
+            if handle is not None:
+                levels[level] = levels.get(level, 0) + 1
+        return levels

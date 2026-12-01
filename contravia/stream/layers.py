@@ -1,11 +1,10 @@
 """The layers of the port, and which ones a run draws.
 
-Every system of the streaming engine registers a layer here. Slice 0 registers terrain, slice 2 adds
-cover (its tones and shore surface) and nature (its vegetation and rocks). The layers stay in the shipped game after the port, so
+The registered layers keep their key order as systems are added. The layers stay in the shipped game, so
 a defect is attributed to the system that causes it and the cost of each system stays visible: `--layers
 none` plays with the sky and the car alone, `--layers terrain,streets` draws those two, and the overlay
 toggles each by its number while the game runs. A layer that is off is not built, not drawn and not
-counted.
+counted. Street visibility leaves the shared driving surface and GPS available.
 """
 
 from __future__ import annotations
@@ -13,7 +12,8 @@ from __future__ import annotations
 TERRAIN = "terrain"
 COVER = "cover"
 NATURE = "nature"
-REGISTERED = (TERRAIN, COVER, NATURE)  # the order the slices add to, which the overlay numbers from 1
+STREETS = "streets"
+REGISTERED = (TERRAIN, COVER, NATURE, STREETS)  # the order the slices add to, which the overlay numbers from 1
 
 
 class Layers:
