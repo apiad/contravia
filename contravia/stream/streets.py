@@ -135,9 +135,9 @@ class StreetSurface:
             angle, _, right, color, rise = previous
             next_angle, left, _, _, next_rise = following
             gap = (next_angle - angle) % (2 * pi)
-            # A two-mouth bend needs both outer corners. A junction with more
-            # mouths leaves an empty sector when no road uses it.
-            if EPS < gap and (len(ends) == 2 or gap <= pi):
+            # Keep both sides of a through road when its mouths are slightly
+            # off-axis. A strict half-turn would pinch the side opposite a tee.
+            if EPS < gap and (len(ends) == 2 or gap <= 1.25 * pi):
                 points = np.array([[center, right, left]])
                 patches.extend(_raised_pieces(points, np.array([[0, rise, next_rise]]), color, layer))
         return cuts, tuple(patches)

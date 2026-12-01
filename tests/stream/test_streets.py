@@ -284,3 +284,41 @@ def test_route_height_follows_the_approach_and_selects_the_routed_deck():
     lower = surface.route_height(3, [10], same_xz)
     np.testing.assert_allclose(upper - lower, 5)
     assert surface.route_height(2, [], np.empty((0, 2))).size == 0
+
+
+def _assert_cross_section(surface, center, outward, width):
+    normal = np.array([-outward[1], outward[0]])
+    center = np.asarray(center)
+    points = center + np.linspace(-width / 2 + 0.06, width / 2 - 0.06, 41)[:, None] * normal
+    ground = surface.terrain
+    cells = np.floor(points / ground.cell - ground.origin).astype(int)
+    meshes = {(a, b): triangles(surface, 0, a, b) for a, b in set(map(tuple, cells))}
+    for point, (a, b) in zip(points, cells):
+        assert len(_hits(meshes[a, b], point)), f"Missing road coverage at {point}"
+
+
+def test_oblique_tee_keeps_the_through_road_full_width():
+    graph = Graph([(10, 10), (55, 10), (-45, 11), (20, 50)],
+                  [(0, 1, [], {}), (0, 2, [], {}), (0, 3, [], {})])
+    _assert_cross_section(StreetSurface(Ground(), graph), (10, 10), (1, 0), 8)
+
+
+def test_industria_keeps_both_real_loop_junctions_full_width():
+    from contravia.stream.world import Terrain
+
+    path = os.environ.get("CONTRAVIA_INDUSTRIA_PILOT")
+    if not path:
+        pytest.skip("Set CONTRAVIA_INDUSTRIA_PILOT to an island pack with the Industria junctions")
+    with_terrain = Terrain(Path(path) / "island.ctr")
+    try:
+        graph = with_terrain.streets
+        surface = StreetSurface(with_terrain, graph)
+        for node_id in ("258739885", "258739882"):
+            node = graph.nodes[node_id]
+            assert len(node["mouths"]) == 3
+            through, = [ref for ref in node["mouths"] if ref > 0 and graph.profile(ref)["osm"].get("name") == "Industria"]
+            curve = graph.alignment(through)
+            _, tangent = curve.sample([0])
+            _assert_cross_section(surface, node["xz"], tangent[0], graph.profile(through)["width_m"])
+    finally:
+        with_terrain.close()
