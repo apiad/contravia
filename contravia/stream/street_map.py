@@ -7,6 +7,7 @@ from math import ceil, floor, hypot, log2
 import numpy as np
 import shapely
 from manifoldx.streaming import MeshData
+from PIL import Image, ImageDraw
 
 from contravia.rules.ground import WATER_Y
 from contravia.stream.street_section import ASPHALT, GRAVEL, REACH
@@ -117,27 +118,65 @@ def _plane_y(xz, heights, plane_ids):
                     a + u * (b - a) + v * (c - a))
 
 
-def _drape_atlas(triangles, heights, grades):
-    """Coalesce visible overlap within a batch, separately at each grade."""
-    chunks, all_y = [], []
-    flat = np.all(heights == heights[0, 0])
-    tree = None if flat else _plane_grid()
-    frame = shapely.box(0, 0, N, N)
-    polygons = shapely.polygons(triangles)
-    for grade in np.unique(grades):
-        footprint = shapely.union_all(polygons[grades == grade])
-        pieces = shapely.get_parts(shapely.intersection(footprint, frame))
-        if tree is None:
-            plane_ids = np.zeros(len(pieces), dtype=int)
-        else:
-            sources, plane_ids = tree.query(pieces, predicate="intersects")
-            pieces = shapely.intersection(pieces[sources], tree.geometries[plane_ids])
-        faces, owners = shapely.get_parts(shapely.constrained_delaunay_triangles(pieces), return_index=True)
-        if not len(faces):
+def _atlas_resolution(side, style):
+    # At gameplay map cuts, a sample is at most a quarter screen pixel.
+    # A fallback covering the island has a fixed memory ceiling.
+    limit = 1024
+    detail = max(0, ceil(log2(side / (N * style / 4))))
+    return min(limit, N << detail)
+
+
+def _paint_atlas(edges, resolution, x, z, side, style):
+    """Paint the projected axes at a fixed screen-scale width by grade."""
+    scale = resolution / side
+    masks, painters = {}, {}
+    for _, points, width, _, layer, joins_start, joins_end in edges:
+        stroke = max(1, round(max(width, 1.4 * style) * scale))
+        pixels = [(floor((u - x) * scale), floor((v - z) * scale)) for u, v in points]
+        if not pixels:
             continue
-        xz = shapely.get_coordinates(faces).reshape(-1, 4, 2)[:, :3]
-        y = heights[0, 0] if flat else _plane_y(xz, heights, plane_ids[owners])
-        y = np.broadcast_to(y + grade, xz.shape[:2])
+        if layer not in masks:
+            masks[layer] = Image.new("L", (resolution, resolution))
+            painters[layer] = ImageDraw.Draw(masks[layer])
+        draw = painters[layer]
+        # All rays at a linked mouth share the same pixel centre, even for
+        # bridges and narrow roundabouts that are smaller than one sample.
+        draw.line(pixels, fill=1, width=stroke, joint="curve")
+        if stroke > 1:
+            radius = (stroke - 1) / 2
+            for (u, v), joined in zip((pixels[0], pixels[-1]), (joins_start, joins_end)):
+                if joined:
+                    draw.ellipse((u - radius, v - radius, u + radius, v + radius), fill=1)
+    return masks
+
+
+def _atlas_rectangles(mask):
+    """Cover painted samples with disjoint rectangles, merging identical rows."""
+    edges = np.diff(np.asarray(mask, dtype=np.int8), axis=1, prepend=0, append=0)
+    active, rectangles = {}, []
+    for z, row in enumerate(edges):
+        spans = set(zip(np.flatnonzero(row > 0), np.flatnonzero(row < 0)))
+        for x0, x1 in active.keys() - spans:
+            rectangles.append((x0, active.pop((x0, x1)), x1, z))
+        for span in spans - active.keys():
+            active[span] = z
+    rectangles.extend((x0, z0, x1, len(edges)) for (x0, x1), z0 in active.items())
+    return np.asarray(rectangles).reshape(-1, 4)
+
+
+def _drape_atlas(masks, heights, resolution):
+    """Turn the painted union of each grade into terrain triangles."""
+    chunks, all_y = [], []
+    for layer, mask in masks.items():
+        grade = layer * STRUCTURE_HEIGHT + CLEARANCE
+        x0, z0, x1, z1 = _atlas_rectangles(mask).T
+        if not len(x0):
+            continue
+        a, b = np.column_stack((x0, z0)), np.column_stack((x1, z0))
+        c, d = np.column_stack((x0, z1)), np.column_stack((x1, z1))
+        faces = np.stack((a, c, b, b, c, d), axis=1).reshape(-1, 3, 2)
+        xz, y, _ = _drape(faces * (N / resolution), heights)
+        y += grade
         if grade >= CLEARANCE:
             y = np.maximum(y, WATER_Y + CLEARANCE)
         chunks.append(xz)
@@ -253,6 +292,26 @@ def _strip(points, half, tolerance, joins_start, joins_end, ramps):
     return faces, distances
 
 
+def _mesh_arrays(xz, y, step, style, gravel=None):
+    # MeshData is float32. Reject zero-area slivers in that representation.
+    local = (xz * step).astype(np.float32)
+    signed = _cross(local[:, 1] - local[:, 0], local[:, 2] - local[:, 0])
+    valid = signed != 0
+    if not valid.any():
+        return None
+    local, y = local[valid], y[valid]
+    positions = np.stack((local[..., 0], y, local[..., 1]), axis=-1).astype(np.float32)
+    flip = signed[valid] > 0
+    positions[flip] = positions[flip][:, [0, 2, 1]]
+    norm = np.cross(positions[:, 1] - positions[:, 0], positions[:, 2] - positions[:, 0])
+    norm /= np.linalg.norm(norm, axis=1)[:, None]
+    if style:
+        ink = ATLAS_MAIN if style >= COUNTRY_SCALE else ATLAS_STREETS
+        colors = np.broadcast_to(np.float32(ink), (len(positions), 3))
+    else:
+        colors = np.where(gravel[valid, None], GRAVEL, ASPHALT).astype(np.float32)
+    return positions.reshape(-1, 3), np.repeat(norm, 3, axis=0), np.repeat(colors, 3, axis=0)
+
 class StreetMap:
     """Supply node-local x/z and absolute y for terrain levels MIN_LEVEL and up.
 
@@ -290,7 +349,7 @@ class StreetMap:
     def _build_small_strip(points, *args):
         return _strip(points, *args)
 
-    def _node_triangles(self, edges, origin, step, heights, style, ramps, near_rim):
+    def _ribbons(self, edges, origin, step, style, ramps, near_rim):
         visual_width = 1.4 * style
         strips, grades, surfaces = [], [], []
         for ref, points, width, surface, layer, joins_start, joins_end in edges:
@@ -323,47 +382,27 @@ class StreetMap:
         triangles = triangles[keep]
         # An alignment can double back. Remove collapsed triangles before GEOS.
         keep_area = _cross(triangles[:, 1] - triangles[:, 0], triangles[:, 2] - triangles[:, 0]) != 0
-        triangles = triangles[keep_area]
-        grade = np.asarray(grades)[keep][keep_area]
-        if style >= COUNTRY_SCALE:
-            xz, y = _drape_atlas(triangles, heights, grade[:, 0])
-        else:
-            xz, y, rows = _drape(triangles, heights)
-            if near_rim:
-                xz, y, rows = _near_rim(xz, y, rows, origin, step, self.terrain)
-            grade = grade[rows]
-            y += grade[:, :1]
-            varying = np.ptp(grade, axis=1) > 0
-            if varying.any():
-                a, b, c = np.moveaxis(triangles[rows[varying]], 1, 0)
-                delta = xz[varying] - a[:, None]
-                den = _cross(b - a, c - a)[:, None]
-                u = _cross(delta, (c - a)[:, None]) / den
-                v = _cross((b - a)[:, None], delta) / den
-                ga, gb, gc = grade[varying].T
-                y[varying] += u * (gb - ga)[:, None] + v * (gc - ga)[:, None]
-            if style:
-                y = np.where(grade[:, :1] >= CLEARANCE, np.maximum(y, WATER_Y + CLEARANCE), y)
+        return triangles[keep_area], np.asarray(grades)[keep][keep_area], np.asarray(surfaces)[keep][keep_area]
 
-        # MeshData is float32. Reject zero-area slivers in that representation.
-        local = (xz * step).astype(np.float32)
-        signed = _cross(local[:, 1] - local[:, 0], local[:, 2] - local[:, 0])
-        valid = signed != 0
-        if not valid.any():
-            return None
-        local, y = local[valid], y[valid]
-        positions = np.stack((local[..., 0], y, local[..., 1]), axis=-1).astype(np.float32)
-        flip = signed[valid] > 0
-        positions[flip] = positions[flip][:, [0, 2, 1]]
-        norm = np.cross(positions[:, 1] - positions[:, 0], positions[:, 2] - positions[:, 0])
-        norm /= np.linalg.norm(norm, axis=1)[:, None]
+    def _node_triangles(self, ribbons, origin, step, heights, style, near_rim):
+        triangles, grade, gravel = ribbons
+        xz, y, rows = _drape(triangles, heights)
+        if near_rim:
+            xz, y, rows = _near_rim(xz, y, rows, origin, step, self.terrain)
+        grade = grade[rows]
+        y += grade[:, :1]
+        varying = np.ptp(grade, axis=1) > 0
+        if varying.any():
+            a, b, c = np.moveaxis(triangles[rows[varying]], 1, 0)
+            delta = xz[varying] - a[:, None]
+            den = _cross(b - a, c - a)[:, None]
+            u = _cross(delta, (c - a)[:, None]) / den
+            v = _cross((b - a)[:, None], delta) / den
+            ga, gb, gc = grade[varying].T
+            y[varying] += u * (gb - ga)[:, None] + v * (gc - ga)[:, None]
         if style:
-            ink = ATLAS_MAIN if style >= COUNTRY_SCALE else ATLAS_STREETS
-            colors = np.broadcast_to(np.float32(ink), (len(positions), 3))
-        else:
-            gravel = np.asarray(surfaces)[keep][keep_area][rows[valid]]
-            colors = np.where(gravel[:, None], GRAVEL, ASPHALT).astype(np.float32)
-        return positions.reshape(-1, 3), np.repeat(norm, 3, axis=0), np.repeat(colors, 3, axis=0)
+            y = np.where(grade[:, :1] >= CLEARANCE, np.maximum(y, WATER_Y + CLEARANCE), y)
+        return _mesh_arrays(xz, y, step, style, gravel[rows])
 
     def mesh(self, level, a, b, *, style=0):
         """Return the carriageways in this terrain square, or None for an empty square."""
@@ -384,10 +423,22 @@ class StreetMap:
             return None
         heights = self._ground_grid(x, z, side)
         parts = []
-        for batch in chain((first,), chunks):
-            part = self._node_triangles(batch, origin, step, heights, style, ramps, near_rim)
+        batches = chain((first,), chunks)
+        if style >= COUNTRY_SCALE:
+            resolution = _atlas_resolution(side, style)
+            masks = _paint_atlas(chain.from_iterable(batches), resolution, x, z, side, style)
+            xz, y = _drape_atlas(masks, heights, resolution)
+            part = _mesh_arrays(xz, y, step, style)
             if part is not None:
                 parts.append(part)
+        else:
+            for batch in batches:
+                ribbons = self._ribbons(batch, origin, step, style, ramps, near_rim)
+                if ribbons is None:
+                    continue
+                part = self._node_triangles(ribbons, origin, step, heights, style, near_rim)
+                if part is not None:
+                    parts.append(part)
         if not parts:
             return None
         positions, normals, colors = (np.concatenate(arrays) for arrays in zip(*parts))
