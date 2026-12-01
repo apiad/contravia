@@ -192,6 +192,7 @@ def test_legacy_and_indexed_queries_match_including_exact_bbox(tmp_path, roads):
         for bounds in (edge["bbox"], (x1, z0, x1, z1), (x1 + 1e-6, z0, x1 + 1e-6, z1)):
             for level in range(7):
                 assert indexed.query(bounds, level) == legacy.query(bounds, level)
+                assert sorted(indexed.map_edges(bounds, level)) == sorted(legacy.map_edges(bounds, level))
     indexed.close()
     payload["version"] = -1
     with gzip.open(path, "wt") as target:
@@ -204,6 +205,85 @@ def test_legacy_and_indexed_queries_match_including_exact_bbox(tmp_path, roads):
         json.dump(payload, target)
     with pytest.raises(ValueError, match="invalid cell posting"):
         StreetGraph(path)
+
+def test_country_map_keeps_narrow_connectors_between_major_roads(tmp_path, roads):
+    # Link the two primary ways through a narrow secondary, a bridge, an
+    # originally isolated ring and a narrow motorway link.
+    extra = """
+        <node id="13" lon="-82.79" lat="21.87"/>
+        <node id="14" lon="-82.78" lat="21.88"/>
+        <way id="30"><nd ref="3"/><nd ref="13"/>
+            <tag k="highway" v="secondary"/><tag k="width" v="4"/>
+            <tag k="surface" v="gravel"/><tag k="layer" v="8"/></way>
+        <way id="31"><nd ref="13"/><nd ref="8"/>
+            <tag k="highway" v="tertiary"/><tag k="width" v="3"/>
+            <tag k="bridge" v="yes"/><tag k="layer" v="2"/></way>
+        <way id="32"><nd ref="9"/><nd ref="11"/>
+            <tag k="highway" v="motorway_link"/><tag k="width" v="4"/></way>
+        <way id="33"><nd ref="3"/><nd ref="14"/>
+            <tag k="highway" v="secondary"/></way>
+    """
+    # The direct gap is about 20 m. The second connector is about 830 m
+    # and is split into two physical edges at the residential side street.
+    connector_nodes = (
+        (20, -81.0000, 22.0), (21, -81.0010, 22.0), (22, -81.0012, 22.0),
+        (23, -81.0020, 22.0), (24, -81.0022, 22.0), (25, -81.0100, 22.0),
+        (26, -81.0021, 21.999), (27, -81.0110, 22.0), (28, -81.0010, 22.001),
+        (29, -81.0030, 22.001),
+    )
+    extra += "".join(f'<node id="{i}" lon="{lon}" lat="{lat}"/>' for i, lon, lat in connector_nodes)
+    connector_ways = (
+        (40, [20, 21], "primary"), (41, [21, 22], "tertiary"), (42, [22, 23], "primary"),
+        (43, [23, 24, 25], "tertiary"), (44, [24, 26], "residential"), (45, [25, 27], "trunk"),
+        (46, [21, 28, 29], "tertiary"),
+    )
+    for ident, refs, highway in connector_ways:
+        points = "".join(f'<nd ref="{ref}"/>' for ref in refs)
+        extra += f'<way id="{ident}">{points}<tag k="highway" v="{highway}"/></way>'
+    roads.write_text(roads.read_text().replace("</osm>", extra + "</osm>"))
+    pack_streets(roads, tmp_path)
+    g = StreetGraph(tmp_path / NAME)
+    bounds = (-2e6, -2e6, 2e6, 2e6)
+    rows = {ref: (points, width, surface, layer, start, end)
+            for ref, points, width, surface, layer, start, end in g.map_edges(bounds, 12)}
+    assert {g.edge(ref)["id"].split("/")[0] for ref in rows} == {
+        "10", "15", "16", "30", "31", "32", "40", "41", "42", "43", "45",
+    }
+    assert sum(g.edge(ref)["id"].startswith("43/") for ref in rows) == 2
+    secondary = next(ref for ref in rows if g.edge(ref)["id"].startswith("30/"))
+    edge = g.edge(secondary)
+    assert rows[secondary] == ((tuple(g.nodes[edge["a"]]["xz"]), tuple(g.nodes[edge["b"]]["xz"])),
+                               4.0, "gravel", 0, True, True)
+    bridge = next(ref for ref in rows if g.edge(ref)["id"].startswith("31/"))
+    assert rows[bridge][1:] == (3.0, None, 2, True, True)
+    assert not list(g.map_edges((1e6, 1e6, 1e6, 1e6), 12))
+    with pytest.raises(ValueError, match="nonnegative"):
+        list(g.map_edges(bounds, -1))
+    with pytest.raises(ValueError, match="ordered world bounds"):
+        list(g.map_edges((0, 0, -1, 0), 9))
+    with ThreadPoolExecutor(max_workers=4) as threads:
+        actual = threads.map(lambda _: {r[0] for r in g.map_edges(bounds, 12)}, range(16))
+        assert all(refs == rows.keys() for refs in actual)
+    g.close()
+
+
+def test_v2_map_batch_reads_match_v3_width_bands(tmp_path, roads):
+    pack_streets(roads, tmp_path)
+    g = StreetGraph(tmp_path / NAME)
+    bounds = (-2e6, -2e6, 2e6, 2e6)
+    rows = {level: sorted(g.map_edges(bounds, level)) for level in range(2, 9)}
+    assert all(tuple(row[0] for row in rows[level]) == g.query(bounds, level) for level in rows)
+    # Strip the v3-only tables to exercise the v2 schema with the same records.
+    g.close()
+    with closing(sqlite3.connect(tmp_path / NAME)) as db:
+        db.executescript("DROP TABLE country_boxes; DROP TABLE map_lines; PRAGMA user_version = 2;")
+        manifest = json.loads(db.execute("SELECT record FROM manifest").fetchone()[0])
+        manifest["version"] = 2
+        db.execute("UPDATE manifest SET record = ?", (json.dumps(manifest),))
+        db.commit()
+    with closing(StreetGraph(tmp_path / NAME)) as old:
+        assert all(sorted(old.map_edges(bounds, level)) == rows[level] for level in rows)
+        assert any(row[1][0] == row[1][-1] and row[-2:] == (False, False) for row in old.map_edges(bounds, 9))
 
 
 def test_batched_stations_and_tangents_agree_at_reverse_bend_and_cuts():

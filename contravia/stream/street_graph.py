@@ -8,12 +8,13 @@ import math
 import sqlite3
 from collections import defaultdict, deque
 from collections.abc import Iterator
+from itertools import pairwise
 from pathlib import Path
 
 from contravia.stream.street_store import (
     COARSE_WIDTH,
-    SQLITE_MAGIC,
     INDEXED_VERSIONS,
+    SQLITE_MAGIC,
     VERSION,
     NodeRecords,
     Records,
@@ -32,6 +33,8 @@ LOD_WIDTHS = (0, 6, 6, 8, 8, 8, COARSE_WIDTH)
 COUNTRY_LEVEL = 9
 PRIMARY_CLASSES = frozenset({"motorway", "trunk", "primary"})
 COUNTRY_CLASSES = PRIMARY_CLASSES | {"secondary"}
+CONNECTOR_CLASSES = frozenset({"tertiary", "unclassified"})
+MAX_CONNECTOR_M = 1000
 MapEdge = tuple[int, tuple[tuple[float, float], ...], float, str | None, int, bool, bool]
 
 
@@ -42,7 +45,7 @@ def _country_candidate(profile):
             or tags.get("junction") in {"roundabout", "circular"}
             or profile["structure"] in {"bridge", "tunnel"})
 
-def _country_refs(edges, profiles):
+def _country_refs(edges, profiles, nodes):
     """Keep major roads and the connected secondary network between their mouths."""
     major = set()
     links = defaultdict(set)
@@ -68,6 +71,12 @@ def _country_refs(edges, profiles):
                     keep.add(ref)
                     pending.append(ref)
 
+    for ref in _short_connectors(visited, keep, edges, profiles, nodes):
+        keep.add(ref)
+        edge = edges[ref - 1]
+        links[edge["a"]].add(ref)
+        links[edge["b"]].add(ref)
+
     # Remove dead-end secondary branches recursively. A self-loop at a
     # connected roundabout contributes two mouths to its node.
     leaves = deque(node for node in visited if len(links[node]) == 1)
@@ -85,6 +94,43 @@ def _country_refs(edges, profiles):
             if len(links[end]) == 1:
                 leaves.append(end)
     return keep
+
+
+def _short_connectors(terminals, keep, edges, profiles, nodes):
+    """Find public short spans of one lower-class OSM way between corridor nodes."""
+    found = set()
+    for start in terminals:
+        for first in nodes[start]["mouths"]:
+            ref = abs(first)
+            if ref in keep or ref in found:
+                continue
+            edge = edges[ref - 1]
+            profile = profiles[edge["profile"]]
+            if profile["osm"]["highway"] not in CONNECTOR_CLASSES or not profile["general_access"]:
+                continue
+            way, = edge["osm_ways"]
+            length = 0.0
+            path = set()
+            mouth = first
+            while abs(mouth) not in path:
+                ref = abs(mouth)
+                edge = edges[ref - 1]
+                points = (nodes[edge["a"]]["xz"], *edge["knots"], nodes[edge["b"]]["xz"])
+                length += sum(math.dist(a, b) for a, b in pairwise(points))
+                if length > MAX_CONNECTOR_M:
+                    break
+                path.add(ref)
+                end = edge["b" if mouth > 0 else "a"]
+                if end in terminals:
+                    if end != start:
+                        found.update(path)
+                    break
+                onward = [n for n in nodes[end]["mouths"] if n != -mouth
+                          and edges[abs(n) - 1]["osm_ways"] == [way]]
+                if len(onward) != 1:
+                    break
+                mouth = onward[0]
+    return found
 
 
 def _map_layer(profile):
@@ -386,7 +432,7 @@ def build(pbf: str | Path, path: str | Path) -> dict:
     with NamedTemporaryFile(dir=path.parent, delete=False) as temp:
         temporary = Path(temp.name)
     try:
-        country = _country_refs(edges, data["profiles"])
+        country = _country_refs(edges, data["profiles"], nodes)
         def map_rows():
             for ref, edge in enumerate(edges, 1):
                 profile = data["profiles"][edge["profile"]]
