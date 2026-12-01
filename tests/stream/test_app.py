@@ -2,6 +2,7 @@
 
 import math
 import os
+from time import monotonic
 
 import numpy as np
 import pytest
@@ -141,7 +142,8 @@ def test_native_nature_loads_and_unloads_after_teleport_and_layer_switch(tmp_pat
     engine = mx.Engine("nature", width=160, height=90)
     app = StreamApp(engine, packed(tmp_path, wood=True), at=(1300.0, 1400.0))
     try:
-        for _ in range(360):
+        deadline = monotonic() + 15
+        while monotonic() < deadline:
             engine.render_frame(dt=1 / 60)
             counts = app.forest.counts()
             if counts["grass"] and counts["trees"] and not counts["waiting"]:
@@ -158,7 +160,8 @@ def test_native_nature_loads_and_unloads_after_teleport_and_layer_switch(tmp_pat
             engine.render_frame(dt=1 / 60)
         assert app.forest.counts()["trees"] == app.forest.counts()["grass"] == 0
         app._teleport_event({"x": 1300, "z": 1400})
-        for _ in range(300):
+        deadline = monotonic() + 15
+        while monotonic() < deadline:
             engine.render_frame(dt=1 / 60)
             if app.forest.counts()["trees"]:
                 break

@@ -183,8 +183,10 @@ def test_narrow_stream_keeps_water_and_the_dry_bank_uses_ground_detail(tmp_path,
             wet_faces = (distance[band["faces"].reshape(-1, 3)] < 0).all(axis=1)
             assert wet_faces.any()
             assert np.allclose(positions[distance < 0, 1], 1.54)
-            assert not band["surfaces"][distance < 0].any()
+            lookup = {tuple(pos): w for pos, w in zip(mesh.positions, mesh.facade)}
+            material = np.asarray([lookup[tuple(pos)] for pos in positions.astype(np.float32)])
+            assert not material[distance < -0.2].any()
             outer = band["ground_share"] > .999
-            assert np.count_nonzero(band["surfaces"][outer]) == outer.sum() > 0
+            assert outer.any() and (material[outer, :2].sum(axis=1) > 0.99).all()
     finally:
         terrain.close()

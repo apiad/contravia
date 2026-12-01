@@ -25,7 +25,7 @@ from contravia.input import Driver
 from contravia.rules import handling
 from contravia.stream.forest import Forest
 from contravia.stream.layers import COVER, NATURE, REGISTERED, TERRAIN, Layers
-from contravia.stream.materials import sea_material, sea_mesh
+from contravia.stream.materials import ground_material, sea_material, sea_mesh, upload_ground_tiles
 from contravia.stream.world import Terrain
 
 CAPITOLIO = (23.13528, -82.35972)  # where a run starts unless --at says otherwise
@@ -43,7 +43,7 @@ class StreamApp:
     def __init__(self, engine, data: str | Path, at: tuple[float, float] | None = None, layers: str = "all",
                  screen: str = "drive", height: float | None = None, yaw: float = 0.0):
         from manifoldx.modeling.assets.car import CarParams, build_car, spawn_car
-        from manifoldx.resources import DirectionalLight, StandardMaterial
+        from manifoldx.resources import DirectionalLight
 
         self.engine = engine
         # Slice 0 has no atmosphere yet: one sky fill and one sun light the car and the grey ground.
@@ -53,7 +53,7 @@ class StreamApp:
         self.terrain = Terrain(self.data / "island.ctr")
         self.layers = Layers(REGISTERED, layers)
         self.forest = Forest(engine, self.terrain)
-        self.material = StandardMaterial("#ffffff", roughness=0.95, vertex_colors=True, faded=True, detail=True)
+        self.material = ground_material(engine)
         self.streamer = None
         self.sea = None
         self._show_streamer()
@@ -389,6 +389,7 @@ class StreamApp:
         """Build the debug overlay once the engine's GUI is up."""
         from manifoldx.gui import Panel, Text
 
+        upload_ground_tiles(self.engine, self.material.baked)
         self.engine.gui.design_height = 720
         self.overlay = [Text("", style_overrides={"font_size": 14, "fg": "#f2f2e9"})
                         for _ in range(6 + len(self.layers.names))]

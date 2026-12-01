@@ -51,3 +51,17 @@ def test_the_green_share_adds_the_second_class():
     assert green_share(np.uint8(60), np.uint8(0)) == 0.0
     w = green_share(np.uint8(60), np.uint8(((CLASSES.index(30) + 1) << 4) | 8))
     assert np.isclose(w, 8 / 15)
+
+
+def test_shore_weights_blend_litter_into_mud_and_leave_the_water_unpainted():
+    from contravia.rules import shore
+    from contravia.stream.materials import ground_weights
+
+    d = np.tile(np.array([-2.0, 1.5, 6.0]), (3, 1))
+    w = np.zeros((3, 3, 6))
+    w[:, :, shore.BANK] = 1.0
+    field = shore.Field(0, 0, d, w, None, None, None, None, None, step=1)
+    weights = ground_weights(np.full(3, 10), field, np.arange(3), np.ones(3))
+    assert np.allclose(weights[0], 0)
+    assert 0 < weights[1, 0] < 1 and np.isclose(weights[1, 0] + weights[1, 2], 1)
+    assert np.allclose(weights[2], [1, 0, 0, 0])
