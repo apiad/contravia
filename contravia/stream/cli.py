@@ -38,6 +38,8 @@ def main(argv: list[str] | None = None) -> None:
     p.add_argument("--step", type=float, default=90.0, help="the one lattice's step in metres (90 by default)")
     p.add_argument("--levels", type=int, default=9, help="levels of the pyramid (9 by default)")
     p.add_argument("--jobs", type=int, default=4, help="chunks compressed at once")
+    p.add_argument("--osm", help="the whole-island OSM PBF to pack into streets.ctg beside the terrain")
+    p.add_argument("--streets-only", action="store_true", help="write streets.ctg without rebuilding terrain")
 
     p = sub.add_parser("play", help="drive the island built from island.ctr while you drive")
     p.add_argument("--data", default="data/stream", help="the folder holding island.ctr")
@@ -63,7 +65,16 @@ def main(argv: list[str] | None = None) -> None:
     if args.command == "pack":
         from contravia.stream.pack import pack
 
-        pack(args.data, args.out, step=args.step, levels=args.levels, jobs=args.jobs)
+        if args.streets_only:
+            if not args.osm:
+                parser.error("--streets-only requires --osm")
+            from pathlib import Path
+
+            from contravia.stream.pack import pack_streets
+
+            pack_streets(args.osm, Path(args.out).parent)
+        else:
+            pack(args.data, args.out, step=args.step, levels=args.levels, jobs=args.jobs, osm=args.osm)
     elif args.command == "play":
         from contravia.stream.entry import main as play
 

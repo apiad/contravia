@@ -21,6 +21,7 @@ the classes come from the same level of the pyramid as the heights.
 from __future__ import annotations
 
 import math
+from functools import cached_property
 from pathlib import Path
 
 import numpy as np
@@ -55,13 +56,20 @@ class Terrain:
         self.origin = (math.floor(self.ox / self.cell), math.floor(self.oz / self.cell))
         self.centre = self._centre()
         # what the shore is made of, if this build has it; a data folder without shore.src has no band
-        folder = Path(path).parent
+        self.folder = folder = Path(path).parent
         self.coast = Coast.load(folder / "shore.src")
         from contravia.causeway import Causeways
         from contravia.water import Water
 
         self.water = Water.of(folder)
         self.causeways = Causeways.of(folder)
+
+    @cached_property
+    def streets(self):
+        """Open the optional street graph when a streaming consumer first needs it."""
+        from contravia.stream.street_graph import StreetGraph
+
+        return StreetGraph.discover(self.folder)
 
     def close(self) -> None:
         self.store.close()

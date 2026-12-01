@@ -169,3 +169,46 @@ a node samples the level whose cell is about a sixteenth of its side, so a far n
 near one reads the 90 m relief at full detail. There is no summary built from its children; the coarse node is the
 packed mean, which is what makes a whole-island view cheap. `contravia stream play` runs the cut with the car on
 the decoded heights, `contravia stream bench` times its three scenes, and the number keys switch each layer off.
+
+### Street graph sidecar
+
+Build the whole-island street graph from the same Cuban OSM extract used for the installed terrain.
+Run this with the packer's `prepare` dependencies installed.
+
+```bash
+contravia stream pack --data data/cuba --out data/stream/island.ctr --osm cuba-latest.osm.pbf
+# Add the graph to a terrain directory that already exists.
+contravia stream pack --out data/stream/island.ctr --osm cuba-latest.osm.pbf --streets-only
+```
+
+Install `streets.ctg` next to `island.ctr` in the directory passed to `contravia stream play --data`.
+Keep the existing shore, water and causeway files there as well. A terrain-only installation returns
+`None` from `Terrain.streets`. A corrupt or incompatible graph raises a path-specific error when
+opened. Running the terrain packer without `--osm` leaves any installed sidecar in place.
+
+CTG version 1 is a gzip-compressed JSON document. It records the PBF SHA-256, projection,
+alignment and stationing versions, OSM source IDs, packed knots, shared profiles, junction mouths,
+turn rules and the world-space cell index. All lengths are metres in Contravía's x/z coordinates.
+Read it through `contravia.stream.street_graph.StreetGraph` or `Terrain.streets`. Treat its records
+as read-only. `query((x0, z0, x1, z1), level)` returns positive one-based edge references from
+conservative alignment boxes. `cell(level, a, b, origin=terrain.origin, cell=terrain.cell)` queries
+a terrain node. Level zero includes every physical edge. Higher levels apply the summary width
+bands. Edges retain their IDs, connectivity and station frame at all levels.
+
+`edge(ref)` accepts a signed reference or the stable string ID (way/start/end/occurrence).
+Its `a` and `b` follow OSM order. A positive mouth leaves `a` and a negative one leaves `b`.
+The mouths at a node are sorted by angle from +x toward +z. A signed turn arrival terminates at the
+via node and a signed departure starts there. Unresolved restrictions retain source members and a
+reason. The port supports ordinary via-node relations and records via-way and conditional forms
+for later routing work. `profile(ref)` separates physical presence, directional travel, the
+general-access flag, raw tags and inferred dimensions. Consumers can inspect node barriers and
+conditional or vehicle-specific tags when applying routing rules.
+
+Request `alignment(ref)` once per full edge. `length` is measured forward from its OSM start.
+`spans(bounds)` gives the exact curve's positive-length intervals as pairs of global stations.
+A span endpoint inside the full edge is a cut continuation. Key it by the full edge ID and its
+station when joining adjacent cells. `stations(step, start, end)` uses multiples of the step from
+the full-edge origin and includes the cuts. `position(station)` evaluates a world x/z point.
+`sample(stations)` batches evaluation and returns two N×2 arrays containing positions and unit
+tangents in original OSM direction. For a zero-length edge it returns zero tangents.
+Reversing travel changes the order of samples, while the origin stays attached to the OSM start.

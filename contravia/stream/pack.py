@@ -206,8 +206,30 @@ def pyramid(grid: np.ndarray, levels: int) -> list[np.ndarray]:
 
 
 def pack(folder: str | Path, out: str | Path, step: float = STEP, levels: int = LEVELS,
-         jobs: int = 4, verbose: bool = True) -> dict:
-    """Write the island.ctr of a built island and return what it holds and what it weighs."""
+         jobs: int = 4, verbose: bool = True, *, osm: str | Path | None = None) -> dict:
+    """Write the built island's terrain and optional street graph."""
+    if osm is None:
+        return _pack_terrain(folder, out, step, levels, jobs, verbose)
+
+    from tempfile import TemporaryDirectory
+
+    from contravia.stream.street_graph import NAME
+
+    destination = Path(out).parent
+    destination.mkdir(parents=True, exist_ok=True)
+    with TemporaryDirectory(dir=destination) as staging:
+        streets = pack_streets(osm, staging, verbose=False)
+        info = _pack_terrain(folder, out, step, levels, jobs, verbose)
+        path = destination / NAME
+        (Path(staging) / NAME).replace(path)
+    if verbose:
+        _print_streets(path, streets)
+    info["streets"] = streets
+    return info
+
+
+def _pack_terrain(folder, out, step, levels, jobs, verbose):
+    """Write island.ctr and report what it holds and what it weighs."""
     provs = provinces(folder)
     origin, rows, cols = extent(provs, step)
     grid = mosaic(provs, origin, rows, cols, step)
@@ -238,3 +260,18 @@ def pack(folder: str | Path, out: str | Path, step: float = STEP, levels: int = 
         print(f"{Path(out)}: {info['bytes'] / 2**20:.2f} MB, "
               f"{info['bytes'] / CEILING * 100:.0f}% of the {CEILING >> 20} MB download ceiling")
     return info
+
+
+def pack_streets(osm: str | Path, folder: str | Path, *, verbose: bool = True) -> dict:
+    """Write the optional street sidecar alongside the terrain pack."""
+    from contravia.stream.street_graph import NAME, build
+
+    path = Path(folder) / NAME
+    info = build(osm, path)
+    if verbose:
+        _print_streets(path, info)
+    return info
+
+
+def _print_streets(path, info):
+    print(f"{path}: {info['edges']:,} edges, {info['nodes']:,} nodes, {info['bytes']:,} bytes")
