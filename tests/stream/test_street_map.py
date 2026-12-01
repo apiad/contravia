@@ -121,7 +121,7 @@ def test_country_width_fits_over_the_same_physical_axis(ground):
     physical = world_triangles(roads, (8, 1, 0))
     map_view = world_triangles(roads, node)
     assert np.ptp(physical[..., 2]) == 8
-    assert np.ptp(map_view[..., 2]) == 100
+    assert np.ptp(map_view[..., 2]) == 25
     assert bool(len(_hits(physical, (border, 301))))
     assert bool(len(_hits(map_view, (border, 301))))
     assert StreetMap(ground, Edges()).mesh(*node) is None

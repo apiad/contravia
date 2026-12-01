@@ -148,7 +148,11 @@ def _strip(points, half, tolerance, joins_start, joins_end, ramps):
 
 
 class StreetMap:
-    """Supply node-local x/z and absolute y for terrain levels MIN_LEVEL and up."""
+    """Supply node-local x/z and absolute y for terrain levels MIN_LEVEL and up.
+
+    Pass StreetSurface.grade_offset to extend its approach grades into L2.
+    At broader levels the signed grade is read directly from the packed edge.
+    """
 
     def __init__(self, terrain, graph, *, grade_offset=None):
         self.terrain = terrain
@@ -158,7 +162,7 @@ class StreetMap:
         self._node = lru_cache(maxsize=8192)(self._get_node)
         # Leave finished node meshes to the streamer's own residency budget.
         # Do not keep giant edges or an island-wide cache of projected ribbons.
-        self._small_strip = lru_cache(maxsize=4096)(self._build_small_strip)
+        self._small_strip = lru_cache(maxsize=2048)(self._build_small_strip)
 
     def _get_profile(self, i):
         profile = self.graph.profiles[i]
@@ -186,7 +190,7 @@ class StreetMap:
             half = max(width, visual_width) / 2
             tolerance = half / 4 if visual_width else min(2.0, half / 4)
             args = (half, tolerance, joins_start, joins_end, ramps)
-            if len(points) <= 16 and not visual_width:
+            if len(points) <= 8 and not visual_width:
                 knots = tuple(map(tuple, points))
                 faces, stations = self._small_strip(knots, *args)
             else:
@@ -251,7 +255,11 @@ class StreetMap:
             raise ValueError(f"StreetMap starts at terrain level {MIN_LEVEL}")
         x, z, side = self.terrain.node_box(level, a, b)
         origin = np.array([x, z])
-        visual_width = side / 1024 if level >= COUNTRY_LEVEL else 0
+        visual_width = 0.0
+        if level >= COUNTRY_LEVEL:
+            # Ease in the atlas styling as the terrain cut coarsens. At L9 a
+            # 200 m base cell gives a 25 m floor. At L11 the floor is side/1024.
+            visual_width = side / (1024 << max(0, COUNTRY_LEVEL + 2 - level))
         ramps = self.grade_offset is not None and level == MIN_LEVEL
         halo = max(2 * REACH, 2 * visual_width)  # Mitres and mouth underlap.
         bounds = (x - halo, z - halo, x + side + halo, z + side + halo)
