@@ -1,0 +1,355 @@
+<!doctype html><html lang="es"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Contravía · Sistema de calles</title>
+<style>
+*{box-sizing:border-box}body{margin:0;color:#243b34;background:#f7f5ec;font:16px/1.48 "Source Sans 3",system-ui,sans-serif}main{max-width:1280px;margin:auto;padding:clamp(12px,2.4vw,36px)}header{display:flex;align-items:baseline;gap:14px;border-bottom:2px solid #26483d;flex-wrap:wrap;padding-bottom:12px}h1,h2,h3,p{margin:0}h1{font-size:clamp(26px,3vw,39px);letter-spacing:-.04em}header span,.muted{color:#51665a}h2{font-size:clamp(21px,2.3vw,30px);letter-spacing:-.025em}h3{font-size:18px}.layout{display:grid;grid-template-columns:205px minmax(0,1fr);gap:clamp(16px,3vw,40px);padding-top:18px}nav button{display:block;width:100%;text-align:left;border:0;border-left:3px solid transparent;background:transparent;border-radius:0;padding:7px 9px}nav button[aria-current=page]{border-color:#117467;background:#dfebe1;color:#154c40;font-weight:650}nav h3{font-size:13px;font-weight:650;color:#5a6c61;margin:15px 0 3px}nav h3:first-child{margin-top:0}button,select,input,textarea,.download{font:inherit}button,.download{cursor:pointer;color:inherit}select,button,.download{min-height:40px}button:hover,.download:hover{background:#e2ebe2}button:focus-visible,input:focus-visible,select:focus-visible,a:focus-visible,textarea:focus-visible{outline:3px solid #b6622a;outline-offset:2px}.intro{margin:4px 0 12px}.status{display:inline-block;font-size:13px;font-weight:650;color:#795423}.status.ok{color:#1c6758}.sheet{overflow:auto;border:1px solid #b7bcad;margin-top:12px}.sheet svg{display:block;width:100%;height:auto}.sheet.zoom svg{min-width:max(980px,145%)}.tools,.form,.modes,.actions{display:flex;gap:8px;align-items:center;flex-wrap:wrap}.tools{margin:8px 0 13px}.tools button,.download,.modes button,.send{border:1px solid #8a9b8d;border-radius:4px;background:transparent;padding:7px 11px;text-decoration:none}.modes button[aria-pressed=true],.send{background:#255648;color:#fff}.send:disabled{opacity:.5}.form{border-block:1px solid #c1c9ba;align-items:start;padding:12px 0;gap:12px 20px}.form>label,.form>fieldset{flex:1 1 155px}label,legend{font-weight:600}select{width:100%;padding:5px;color:inherit;background:#fdfbf4;border:1px solid #8a9b8d;border-radius:3px}fieldset{border:0;margin:0;padding:0;min-width:0}input[type=range]{width:100%;accent-color:#176d5d;height:32px}.out{color:#126959;font-variant-numeric:tabular-nums}.note{margin:10px 0}.spec section{margin:16px 0}.spec table{border-collapse:collapse;width:100%;font-size:15px}.spec td,.spec th{border-bottom:1px solid #cfcebd;text-align:left;padding:8px;vertical-align:top}.spec th{background:#e8ebe1}.spec ul,.spec ol{padding-left:22px;margin:6px 0}.spec li+li{margin-top:4px}.spec details{border-top:1px solid #c1c9ba;padding:10px 0}.spec summary{font-weight:650;cursor:pointer}.spec details p{margin:6px 0}.reply{border-top:1px solid #c1c9ba;padding:14px 0;margin-top:18px}.reply textarea{display:block;width:100%;min-height:56px;padding:8px;margin:5px 0 8px;border:1px solid #8a9b8d;background:#fffdf7;border-radius:4px}.mobile-nav{display:none}[hidden]{display:none!important}.tools>*{font-size:14px}#receipt{font-size:14px}
+@media(max-width:720px){.layout{display:block;padding-top:10px}nav{display:none}.mobile-nav{display:block;margin-bottom:12px}.form>label,.form>fieldset{flex-basis:185px}.sheet{margin-top:6px}.spec td,.spec th{padding:5px}.spec table{font-size:14px}header{gap:4px 12px}.tools{margin-bottom:8px}}
+</style>
+<main><header><h1>Sistema de calles</h1><span>Contravía · Catálogo y especificación</span></header>
+<div class="layout"><nav id="nav" aria-label="Catálogo"></nav><article>
+<label class="mobile-nav">Ficha del catálogo<select id="mobile"></select></label>
+<h2 id="heading"></h2><p class="status" id="status"></p><p class="intro" id="intro"></p>
+<div id="visual"><div class="form" id="form"></div><div class="sheet" id="drawing" tabindex="0" aria-label="Plano vectorial"></div><div class="tools"><button id="zoom" aria-pressed="false">Ampliar plano</button><a id="download" class="download">Descargar este SVG</a></div><p class="note" id="note"></p></div>
+<div class="spec" id="spec" hidden>
+<section><h3>Decisiones acordadas</h3><ul><li>Los dos sentidos de una avenida comparten un eje de diseño mientras comparten trazado. Al abrirse alrededor de una manzana, cada calzada adquiere un eje y conserva su sentido. Pueden reunirse más adelante.</li><li>La sección ordena las franjas de borde a borde. Dos franjas contiguas comparten el mismo borde. Un carril de giro puede crecer a costa del separador manteniendo fijas las trayectorias de paso.</li><li>La unidad de conexión es el <strong>movimiento dirigido de carril a carril</strong>. Un carril entrante puede tener varias salidas permitidas. Un carril exclusivo tiene un solo destino permitido. Cerrar un movimiento conserva los demás.</li></ul></section>
+<section><h3>Objetos del modelo</h3><p>Vocabulario propuesto para describir las fichas y comprobar que encajan.</p><table><thead><tr><th>Objeto</th><th>Qué conserva</th></tr></thead><tbody>
+<tr><td>Tramo y eje</td><td>Extremos, curva en planta y cota a lo largo del recorrido. La estación <i>s</i> es la distancia en metros desde el comienzo del eje. Cada carril declara si circula a favor o en contra.</td></tr>
+<tr><td>Sección y borde</td><td>En cada estación, cada borde tiene un desplazamiento lateral respecto al eje. El ancho de una franja es la diferencia entre sus dos bordes. Un cambio de plantilla puede mover un borde sin mover los demás.</td></tr>
+<tr><td>Franja y carril</td><td>La franja tiene función, bordes y extensión a lo largo del tramo. Un carril añade identidad, sentido y usos permitidos. Su identidad continúa al cambiar de ancho. Puede nacer o terminar con ancho cero.</td></tr>
+<tr><td>Boca del cruce</td><td>Sección donde un brazo entrega sus carriles al cruce. Cada extremo de carril tiene posición, dirección tangente, ancho y cota.</td></tr>
+<tr><td>Movimiento</td><td>Par dirigido de extremos de carril, uno de llegada y otro de salida, con una trayectoria dentro del cruce y un permiso de paso. Un giro a la izquierda y su inverso son dos movimientos distintos.</td></tr>
+<tr><td>Control del cruce</td><td>Prioridades, semáforos y conflictos indican cuándo puede usarse un movimiento permitido. La geometría del giro y su habilitación se pueden discutir por separado.</td></tr>
+<tr><td>Estructura</td><td>Modifica el perfil vertical y la obra que lo sostiene o lo contiene. Cada conexión entre vías se declara explícitamente. En un paso a nivel se registra además el conflicto entre carretera y ferrocarril.</td></tr>
+</tbody></table></section>
+<details open><summary>Reglas que debería comprobar el generador</summary><ul><li>Los bordes mantienen su orden; una transición puede terminar en ancho cero. Una franja de ancho cero no ofrece una superficie transitable.</li><li>El punto y la tangente de salida de un tramo coinciden con la entrada de su conexión. Dos celdas que cortan el mismo tramo muestrean las mismas estaciones globales.</li><li>Un movimiento habilitado une una llegada y una salida compatibles. Los carriles de sentidos opuestos y de niveles distintos solo se comunican mediante conexiones explícitas.</li><li>La malla próxima, la representación lejana y el grafo que consulta el carro describen el mismo tramo. Un cambio de detalle visual conserva sus conexiones.</li></ul></details>
+<details open><summary>Propuesta en discusión · giro doble</summary><p>Si dos carriles doblan hacia dos carriles de salida, la pareja interior conserva el radio menor y la exterior el mayor. La ficha de giro doble ilustra el emparejamiento para dos entradas y dos salidas.</p></details>
+<details><summary>Catálogo por completar</summary><p><strong>Cruces.</strong> La T es la primera ficha verificable. A partir de ella hay que probar cruces de cuatro brazos, cruces oblicuos, bifurcaciones en Y, convergencias y conexiones entre calles con distinto número de carriles.</p><p><strong>Rotondas.</strong> Faltan las bocas tangentes, las prioridades, los anillos de varios carriles y la asignación de carriles a cada salida.</p><p><strong>Estructuras.</strong> Faltan perfiles de acceso, gálibos, portales y apoyos. Los enlaces de autopista combinarán ramales, convergencias y separaciones a distintas cotas.</p></details>
+<details><summary>Datos de entrada y validación del slice</summary><p>Primero se construyen ejemplos a mano que el modelo pueda representar. Después, la importación de OSM tendrá que reconciliar sentidos, ejes duplicados, anchos desconocidos y restricciones de giro para producir estos mismos objetos. Las dimensiones de las láminas son ejemplos de diseño.</p><p>El plan pide conducir por una avenida de La Habana y una carretera rural de Granma, medir las costuras entre celdas con tolerancia de 1 mm y comprobar que el perfil de la ruta no tenga escalones mayores de 5 cm. Desde el slice 3, el objetivo en el portátil es 30 fps en calidad alta y ningún cuadro por encima de 50 ms al conducir.</p></details>
+</div><div class="reply"><label for="comment">¿Qué cambiarías en esta ficha?</label><textarea rows="2" id="comment"></textarea><div class="actions"><button id="send" class="send">Comentar esta ficha</button><span id="receipt" role="status"></span></div></div></article></div></main><script>
+const sand='#f6f3e8', ink='#20332f', road='#394744', white='#f8f6df', green='#bad39c', aqua='#087c72', orange='#ffb164';
+const fmt=n=>Number(n.toFixed(2)).toLocaleString('es');
+const tag=(name,a,body='')=>'<'+name+' '+Object.entries(a).map(([k,v])=>k+'="'+v+'"').join(' ')+'>'+body+'</'+name+'>';
+const path=(d,stroke,sw=1,extra={})=>tag('path',{d,fill:'none',stroke,'stroke-width':sw,'stroke-linecap':'round','stroke-linejoin':'round',...extra});
+const txt=(x,y,s,size=16,extra={})=>tag('text',{x,y,fill:ink,'font-size':size,...extra},s);
+const rect=(x,y,width,height,fill)=>tag('rect',{x,y,width,height,fill});
+const line=(x,y,x2,y2,c,w,extra={})=>path('M'+x+' '+y+' L'+x2+' '+y2,c,w,extra);
+function frame(title,description,body,h) {
+ return '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 '+h+'" width="960" height="'+h+'" role="img" aria-labelledby="name description" font-family="DejaVu Sans, sans-serif"><title id="name">'+title+'</title><desc id="description">'+description+'</desc>'+rect(0,0,960,h,sand)+body+'</svg>';
+}
+function arrow(x,y,dir,turn=false){
+ let d=turn?'M-12 5 H-3 Q3 5 3 -2 V-9 M-2 -4 L3 -9 L8 -4':'M-12 0 H10 M4 -5 L10 0 L4 5';
+ return path(d,white,2.4,{transform:'translate('+x+' '+y+') scale('+dir+' 1)'});
+}
+function avenue(width=3,mode='fixed',station=40) {
+ const start=176,end=696,left=44,right=916,scale=13,axis=215;
+ const Y=m=>axis+m*scale;
+ const section=x=>{
+   const t=Math.max(0,Math.min(1,(x-start)/(end-start)));
+   const w=width*t*t*(3-2*t);
+   const shift=mode==='symmetric'?w/2:0;
+   return {opp:-3+shift,edge:3-w+shift,through:3+shift,w,shift};
+ };
+ const xs=[left,...Array.from({length:61},(_,i)=>start+(end-start)*i/60),right];
+ const points=(fn,rev=false)=>(rev?[...xs].reverse():xs).map(x=>x.toFixed(2)+' '+Y(fn(section(x))).toFixed(2)).join(' L');
+ const band=(lo,hi,fill)=>tag('path',{d:'M'+points(lo)+' L'+points(hi,true)+' Z',fill});
+ const edge=(fn,c,w,extra={})=>path('M'+points(fn),c,w,extra);
+ const a=section(start+station*scale), sx=start+station*scale;
+ let b=txt(left,32,'Avenida con carril de giro',23,{'font-weight':700});
+ b+=txt(right,32,'PLANTA   ·   METROS',13,{'text-anchor':'end','letter-spacing':1.4});
+ b+=line(start,61,end,61,ink,1)+line(start,55,start,67,ink,1)+line(end,55,end,67,ink,1);
+ b+=rect((start+end)/2-36,49,72,23,sand)+txt((start+end)/2,66,'40 m',15,{'text-anchor':'middle'});
+ b+=band(q=>q.opp-7.5,q=>q.through+7.5,'#c9c6b7')+band(q=>q.opp-6.5,q=>q.through+6.5,road);
+ b+=band(q=>q.opp,q=>q.edge,green)+band(q=>q.edge,q=>q.through,'#516861');
+ b+=edge(q=>q.opp-3.25,white,1.4,{'stroke-dasharray':'12 12'})+edge(q=>q.through+3.25,white,1.4,{'stroke-dasharray':'12 12'});
+ b+=edge(q=>q.through,white,1.4,{'stroke-dasharray':'9 8'})+edge(q=>q.opp,aqua,4)+edge(q=>q.edge,'#9b5325',6)+edge(q=>q.edge,orange,3);
+ b+=line(left,axis,right,axis,ink,1.5,{'stroke-dasharray':'7 6'});
+ for(const x of [100,390,810]){
+   let q=section(x);
+   for(const n of [1.625,4.875]) b+=arrow(x,Y(q.opp-n),-1)+arrow(x,Y(q.through+n),1);
+   if(x>end && q.w>=2) b+=arrow(x,Y((q.edge+q.through)/2),1,true);
+ }
+ b+=line(sx,78,sx,381,'#fff',3,{'stroke-dasharray':'2 6'})+line(sx,78,sx,381,ink,1,{'stroke-dasharray':'2 6'});
+ b+=txt(sx,401,'s = '+fmt(station)+' m',17,{'text-anchor':'middle','font-weight':700});
+ b+=txt(right,401,'Cruce →',15,{'text-anchor':'end'});
+ b+=line(left,424,right,424,'#cbcbbd',1);
+ b+=line(left,453,left+25,453,aqua,4)+txt(left+34,458,'Borde opuesto',15);
+ b+=line(258,453,283,453,orange,5)+txt(292,458,'Borde del giro',15);
+ b+=line(474,453,499,453,ink,1.5,{'stroke-dasharray':'5 4'})+txt(508,458,'Eje de diseño',15);
+ b+=txt(right,458,'Carriles de paso de 3,25 m',15,{'text-anchor':'end'});
+ b+=txt(left,495,'En el corte: separador '+fmt(6-a.w)+' m   ·   giro '+fmt(a.w)+' m   ·   desplazamiento de los carriles de paso '+fmt(a.shift)+' m',16);
+ return frame('Avenida con carril de giro','Transición de cuarenta metros. Las flechas muestran el sentido de los carriles. El trazo punteado vertical señala el corte medido.',b,518);
+}
+function block(){
+ const mid=229;
+ const open='M42 229 H181 C290 229 282 135 385 135 H576 C677 135 673 229 780 229 H918';
+ const lower='M42 229 H181 C290 229 282 323 385 323 H576 C677 323 673 229 780 229 H918';
+ let b=txt(44,34,'Una manzana entre las calzadas',23,{'font-weight':700})+txt(916,34,'ESQUEMA EN PLANTA',13,{'text-anchor':'end','letter-spacing':1.4});
+ b+=tag('path',{d:'M262 229 Q312 161 386 161 H573 Q643 161 699 229 Q644 299 573 299 H386 Q314 299 262 229Z',fill:'#e5d6b3'});
+ b+=txt(480,224,'Manzana',24,{'text-anchor':'middle','font-weight':700})+txt(480,248,'Dos frentes de calle',16,{'text-anchor':'middle'});
+ for(const sign of [-1,1]){
+  const y=mid+sign*16,z=mid+sign*94;
+  const d='M42 '+y+' H181 C290 '+y+' 282 '+z+' 385 '+z+' H576 C677 '+z+' 673 '+y+' 780 '+y+' H918';
+  b+=path(d,road,27);
+  b+=arrow(100,y,sign)+arrow(484,z,sign)+arrow(858,y,sign);
+ }
+ b+=path(open,aqua,2.5,{'stroke-dasharray':'7 6'})+path(lower,aqua,2.5,{'stroke-dasharray':'7 6'});
+ for(const x of [181,780]) b+=tag('circle',{cx:x,cy:mid,r:6,fill:aqua,stroke:sand,'stroke-width':2});
+ b+=txt(106,293,'Eje común',16,{'text-anchor':'middle'})+txt(854,293,'Eje común',16,{'text-anchor':'middle'});
+ b+=txt(480,105,'Eje de la calzada de ida',16,{'text-anchor':'middle'})+txt(480,366,'Eje de la calzada de vuelta',16,{'text-anchor':'middle'});
+ b+=line(44,403,916,403,'#cbcbbd',1)+line(44,431,75,431,aqua,3,{'stroke-dasharray':'7 6'})+txt(86,437,'Ejes del modelo',16)+txt(916,437,'La separación conserva los sentidos de circulación.',16,{'text-anchor':'end'});
+ return frame('Dos ejes alrededor de una manzana','Dos calzadas dejan el trazado común para rodear la manzana y vuelven a compartir eje al otro lado.',b,465);
+}
+const profiles={
+ rural1:{name:'Camino rural de un sentido',bands:[['Paseo',1],['Carril',3.2,1],['Paseo',1]]},
+ rural2:{name:'Carretera rural de dos sentidos',bands:[['Paseo',1.5],['Carril',3.3,-1],['Carril',3.3,1],['Paseo',1.5]]},
+ urban1:{name:'Calle urbana de un sentido',bands:[['Acera',2],['Estacionamiento',2.2],['Carril',3,1],['Carril',3,1],['Acera',2]]},
+ urban2:{name:'Calle urbana de dos sentidos',bands:[['Acera',2],['Carril',3,-1],['Carril',3,1],['Acera',2]]},
+ avenue:{name:'Avenida dividida',bands:[['Acera',2],['Carril',3.25,-1],['Carril',3.25,-1],['Separador',6],['Carril',3.25,1],['Carril',3.25,1],['Carril',3.25,1],['Acera',2]]},
+ highway:{name:'Autopista de dos calzadas',bands:[['Paseo',2.5],['Carril',3.5,-1],['Carril',3.5,-1],['Paseo interior',1],['Separador',4],['Paseo interior',1],['Carril',3.5,1],['Carril',3.5,1],['Paseo',2.5]]}
+};
+const pigments={Carril:road,Acera:'#d7d1bf',Estacionamiento:'#71827b',Separador:green,Paseo:'#b7ae93','Paseo interior':'#b7ae93'};
+function profileSVG(key){
+ const {name,bands}=profiles[key], total=bands.reduce((a,b)=>a+b[1],0), scale=Math.min(23,270/total);
+ let y=83,b=txt(42,38,name,24,{'font-weight':700});
+ for(let i=0;i<bands.length;i++){
+  const [kind,w,dir]=bands[i], h=w*scale,mid=y+h/2;
+  b+=rect(42,y,590,h,pigments[kind]);
+  if(dir){for(const x of [140,330,530])b+=arrow(x,mid,dir);}
+  if(i && dir && bands[i-1][2]){
+   const same=dir===bands[i-1][2];b+=line(42,y,632,y,same?white:'#efbf69',1.7,same?{'stroke-dasharray':'12 10'}:{});
+  }
+  const ly=78+i*33;
+  b+=path('M638 '+mid+' H655 L687 '+ly+' H704','#76897c',1);
+  b+=txt(716,ly+5,kind+' · '+fmt(w)+' m',16);
+  y+=h;
+ }
+ const foot=Math.max(138+(bands.length-1)*33,y+46);
+ b+=txt(42,foot,'Ancho total  '+fmt(total)+' m',18,{'font-weight':700});
+ b+=txt(916,foot,'Medidas de ejemplo',15,{'text-anchor':'end'});
+ return frame(name,'Sección ordenada de borde a borde en planta. Las flechas muestran el sentido de cada carril.',b,foot+25);
+}
+const arms={W:'Oeste',E:'Este',S:'Sur'};
+const movements={
+ RS:['Derecha','M292 250 H437 Q463 250 463 276 V323'],
+ WE:['Recto','M292 214 H666'],WS:['Derecha','M292 214 H422 Q463 214 463 255 V323'],
+ EW:['Recto','M666 178 H292'],ES:['Izquierda','M666 178 H535 Q463 178 463 252 V323'],
+ SW:['Izquierda','M499 323 V247 Q499 178 430 178 H292'],SE:['Derecha','M499 323 V255 Q499 214 540 214 H666']
+};
+const ports={R:[[292,250]],W:[[292,214],[292,178]],E:[[666,178],[666,214]],S:[[499,323],[463,323]]};
+const dot=(x,y,r,fill,stroke='none')=>tag('circle',{cx:x,cy:y,r,fill,stroke,'stroke-width':2});
+function junctionSVG(from,to,allowed,split=false){
+ const id=from+to,[action,d]=movements[id],c=allowed?'#ffbf6f':'#eaa4a1';
+ let b=txt(42,36,split?'Cruce en T · dos carriles de entrada por el oeste':'Cruce en T · un carril por sentido',24,{'font-weight':700});
+ b+=rect(42,157,876,78,road)+rect(442,195,78,155,road);
+ if(split){
+  b+=rect(42,233,439,37,road);
+  b+=line(42,232,435,232,white,1.8,{'stroke-dasharray':'12 9'});
+  b+=path('M118 244 H130 Q136 244 136 250 V258 M131 253 L136 258 L141 253',white,2.4);
+ }
+ b+=line(42,196,435,196,white,1.8,{'stroke-dasharray':'12 9'})+line(527,196,918,196,white,1.8,{'stroke-dasharray':'12 9'})+line(481,239,481,350,white,1.8,{'stroke-dasharray':'12 9'});
+ for(const x of [130,824])b+=arrow(x,178,-1)+arrow(x,214,1);
+ b+=path('M463 284 V303 M458 297 L463 303 L468 297',white,2)+path('M499 303 V284 M494 290 L499 284 L504 290',white,2);
+ b+=txt(45,139,'Oeste',18)+txt(915,139,'Este',18,{'text-anchor':'end'})+txt(536,336,'Sur',18);
+ const [x,y]=ports[from][0],[ex,ey]=ports[to][1];
+ b+=path(d,c,5,allowed?{}:{'stroke-dasharray':'6 9'});
+ b+=dot(x,y,7,road,c)+dot(ex,ey,7,c,road);
+ b+=txt(42,392,(split && from==='W'?'Oeste interior':from==='R'?'Oeste exterior':arms[from])+' → '+arms[to]+'   ·   '+action,22,{'font-weight':700});
+ b+=txt(917,392,allowed?'Movimiento habilitado':'Movimiento cerrado',19,{'text-anchor':'end'});
+ b+=txt(42,425,'Círculo vacío: llegada al cruce. Círculo lleno: salida.',16);
+ return frame('Conexión de carriles en T','Un movimiento dirigido conecta un carril entrante con uno saliente.',b,452);
+}
+function rotarySVG(major,minor){
+ const cx=486,cy=211,unit=6,rx=major*unit,ry=minor*unit,w=22;
+ let b=txt(42,36,'Rotonda elíptica',24,{'font-weight':700});
+ for(const sign of [-1,1]){
+  b+=line(cx+sign*(rx+w/2),cy,cx+sign*350,cy,road,27);
+  b+=line(cx,cy+sign*(ry+w/2),cx,cy+sign*148,road,27);
+ }
+ b+=tag('ellipse',{cx,cy,rx,ry,fill:green,stroke:road,'stroke-width':w});
+ b+=tag('ellipse',{cx,cy,rx,ry,fill:'none',stroke:'#c2d7c4','stroke-width':1.3,'stroke-dasharray':'8 8'});
+ for(const angle of [42,135,222,315]){
+  const t=angle*Math.PI/180,x=cx+rx*Math.cos(t),y=cy+ry*Math.sin(t);
+  const a=Math.atan2(-ry*Math.cos(t),rx*Math.sin(t))*180/Math.PI;
+  b+=tag('g',{transform:'translate('+x+' '+y+') rotate('+a+')'},arrow(0,0,1));
+ }
+ b+=line(cx,cy,cx+rx,cy,ink,1.6)+line(cx,cy,cx,cy-ry,ink,1.6)+dot(cx,cy,3,ink);
+ b+=txt(cx+rx/2,cy+22,'a = '+major+' m',15,{'text-anchor':'middle'})+txt(cx-10,cy-ry/2,'b = '+minor+' m',15,{'text-anchor':'end'});
+ b+=txt(42,405,'Semiejes medidos hasta el eje del anillo.',17)+txt(42,432,'Los cuatro accesos indican puntos de enlace. Los giros de entrada y salida se detallarán aparte.',16);
+ return frame('Rotonda elíptica','Anillo dirigido con cuatro accesos esquemáticos y dos semiejes.',b,456);
+}
+function structureSVG(kind){
+ const label={rail:'Paso a nivel',bridge:'Puente',tunnel:'Túnel'}[kind],groundY=205,axisY={rail:205,bridge:139,tunnel:274}[kind];
+ let b=txt(42,38,label+' · perfil longitudinal',24,{'font-weight':700});
+ b+=rect(42,groundY,876,125,'#e1d7bc')+line(42,groundY,918,groundY,'#849c71',3);
+ const shape='M44 205 H188 C295 205 330 '+axisY+' 438 '+axisY+' H526 C630 '+axisY+' 675 205 769 205 H916';
+ if(kind==='tunnel')b+=path(shape,'#f9f4e3',31);
+ b+=path(shape,road,11);
+ if(kind==='bridge'){for(const x of [438,526])b+=line(x,148,x,groundY,'#878876',6);}
+ if(kind==='rail'){
+  for(const x of [474,488])b+=rect(x-2,197,4,8,'#da9d55');
+  b+=path('M481 185 V126 L535 94',aqua,1.5)+txt(542,98,'Rieles a la cota de la calle',16);
+ }else{
+  b+=rect(461,groundY-4,42,8,aqua)+path('M503 205 H552 L580 177',aqua,1.5)+txt(585,181,'Vía transversal',16);
+ }
+ b+=txt(42,365,kind==='rail'?'El carro continúa por su calle. El tren conserva su vía.':'La vía transversal conserva su cota y su conectividad.',19);
+ b+=txt(42,398,'Perfil esquemático. Pendientes, gálibos y longitudes de acceso quedan por definir.',16);
+ return frame(label,'Esquema de la calle vista de lado al atravesar una segunda vía.',b,424);
+}
+function doubleTurnSVG(focus,progress){
+ const cx=420,cy=176,midRadius=96,approach=210,departure=90;
+ const bend=midRadius*Math.PI/2,travel=(approach+bend+departure)*progress/100;
+ let b=txt(42,36,'Giro doble a la izquierda',24,{'font-weight':700});
+ b+=rect(40,154,873,158,road)+rect(395,60,161,319,road);
+ for(const [x,x2] of [[40,390],[563,913]]){
+  b+=line(x,231,x2,231,'#f0ca7a',2)+line(x,270,x2,270,white,1.3,{'stroke-dasharray':'9 10'});
+ }
+ b+=line(476,60,476,147,'#f0ca7a',2)+line(516,60,516,147,white,1.3,{'stroke-dasharray':'9 10'});
+ b+=txt(41,137,'Entrada · oeste',16)+txt(570,77,'Salida · norte',16);
+ const lanes=[['inner','A',76,'#ffc471','Interior'],['outer','B',116,'#88dfd0','Exterior']];
+ for(const [id,letter,r,color,label] of lanes){
+  const y=cy+r,x=cx+r;
+  const d='M'+(cx-approach)+' '+y+' H'+cx+' A'+r+' '+r+' 0 0 0 '+x+' '+cy+' V'+(cy-departure);
+  let px,py,angle;
+  if(travel<=approach){px=cx-approach+travel;py=y;angle=0;}
+  else if(travel<=approach+bend){
+   const t=(travel-approach)/midRadius;
+   px=cx+r*Math.sin(t);py=cy+r*Math.cos(t);angle=-t*180/Math.PI;
+  }else{px=x;py=cy-(travel-approach-bend);angle=-90;}
+  const dim=focus==='both'||focus===id?1:.32;
+  let mark=path(d,color,4)+dot(cx-approach,y,5,road,color);
+  mark+=path('M'+(x-5)+' '+(cy-departure+7)+' L'+x+' '+(cy-departure)+' L'+(x+5)+' '+(cy-departure+7),color,3);
+  mark+=txt(170,y+5,letter,17,{fill:color,'font-weight':700})+txt(x,cy-departure-12,letter,15,{fill:color,'font-weight':700,'text-anchor':'middle'});
+  const car=tag('rect',{x:-15,y:-8,width:30,height:16,rx:5,fill:color,stroke:road,'stroke-width':2})+line(6,-4,6,4,road,2);
+  mark+=tag('g',{transform:'translate('+px+' '+py+') rotate('+angle+')','data-car':id},car);
+  b+=tag('g',{opacity:dim,id:'turn-'+id},mark);
+  const ly=id==='inner'?100:133;
+  b+=line(650,ly,677,ly,color,5)+txt(688,ly+5,letter+' · '+label,17);
+ }
+ b+=txt(42,413,'A sigue por el interior y B por el exterior.',20,{'font-weight':700});
+ return frame('Giro doble a la izquierda','Dos carriles llegan desde el oeste y doblan hacia el norte por arcos concéntricos. Cada carro permanece en su carril.',b,442);
+}
+const pages={
+ profiles:['Tramos','Secciones de calle','Plantillas propuestas','Elige una sección para comparar la función, el ancho y el sentido de sus franjas.'],
+ avenue:['Tramos','Carril de giro','Acordado','Sigue el borde compartido entre el separador y el carril de giro a lo largo de 40 m.'],
+ block:['Tramos','Manzana entre calzadas','Acordado','El ancho del separador puede variar en el mismo eje. La manzana da un trazado propio a cada calzada.'],
+ junction:['Conexiones','Cruce en T','Movimientos por carril acordados','Compara las dos configuraciones del acceso oeste. Elige un carril de llegada y consulta sus salidas posibles.'],
+ doubleTurn:['Conexiones','Giro doble a la izquierda','En discusión','Sigue los dos carros desde el oeste hacia el norte. A toma el arco interior y B toma el exterior.'],
+ rotary:['Conexiones','Rotonda elíptica','Propuesta','Los dos semiejes describen el eje del anillo. Cuando coinciden, la rotonda es circular.'],
+ structures:['Estructuras','Cruces y cotas','Propuesta','Compara la continuidad de la calle al cruzar el ferrocarril a nivel o al pasar por encima o por debajo de otra vía.'],
+ spec:['Modelo','Especificación','Documento vivo','Acuerdos, vocabulario propuesto, reglas de validación y cuestiones abiertas.']
+};
+const byId=id=>document.getElementById(id);
+const base={page:'doubleTurn',focusLane:'both',turnProgress:60,width:3,station:40,mode:'fixed',profile:'rural2',west:'shared',from:'W',to:'S',closed:{},major:26,minor:15,structure:'rail',notes:{}};
+let model=structuredClone(base), fileURL='',zoomed=false;
+const bridge=()=>window.aegis;
+function persist(){if(bridge())window.aegis.state(model);}
+function buildNav(){
+ let group=''; const nav=byId('nav'), mobile=byId('mobile');
+ for(const [key,[section,title]] of Object.entries(pages)){
+  if(section!==group){
+   group=section;
+   const h=document.createElement('h3');h.textContent=section;nav.append(h);
+   const opt=document.createElement('optgroup');opt.label=section;mobile.append(opt);
+  }
+  const button=document.createElement('button');button.textContent=title;button.id='nav-'+key;
+  button.onclick=()=>navigate(key);nav.append(button);
+  mobile.lastElementChild.append(new Option(title,key));
+ }
+ mobile.onchange=()=>navigate(mobile.value);
+}
+const options=(obj,selected)=>Object.entries(obj).map(([v,s])=>'<option value="'+v+'"'+(v===selected?' selected':'')+'>'+s+'</option>').join('');
+const selectField=(id,label,obj,val)=>'<label>'+label+'<select id="'+id+'">'+options(obj,val)+'</select></label>';
+const rangeField=(id,label,val,min,max,step)=>'<label>'+label+' <output class="out" id="'+id+'Out">'+fmt(val)+' m</output><input id="'+id+'" type="range" min="'+min+'" max="'+max+'" step="'+step+'" value="'+val+'"></label>';
+function incoming(){
+ return model.west==='split'?{W:'Oeste · interior',R:'Oeste · exterior',E:'Este',S:'Sur'}:arms;
+}
+function outgoing(){
+ if(model.west==='split' && model.from==='W')return {E:arms.E};
+ if(model.from==='R')return {S:arms.S};
+ return Object.fromEntries(Object.entries(arms).filter(([k])=>k!==model.from));
+}
+function movementKey(to){return (model.west==='split'?'split-':'')+model.from+to;}
+function controls(){
+ let code='';
+ switch(model.page){
+ case 'profiles':code=selectField('profile','Sección',Object.fromEntries(Object.entries(profiles).map(([k,v])=>[k,v.name])),model.profile);break;
+ case 'avenue':code=selectField('mode','Bordes del separador',{fixed:'Opuesto fijo',symmetric:'Simétricos'},model.mode)+rangeField('width','Ancho final del giro',model.width,0,4.5,.25)+rangeField('station','Posición del corte',model.station,0,40,1);break;
+ case 'junction':code=selectField('west','Acceso oeste',{shared:'Un carril compartido',split:'Recto y giro exclusivo'},model.west)+selectField('from','Carril de llegada',incoming(),model.from)+selectField('to','Sale hacia',outgoing(),model.to)+'<label>Permiso del movimiento<select id="permission">'+options({open:'Habilitado',closed:'Cerrado'},model.closed[movementKey(model.to)]?'closed':'open')+'</select></label>';break;
+ case 'doubleTurn':code=selectField('focusLane','Resaltar trayectoria',{both:'Ambas',inner:'A · interior',outer:'B · exterior'},model.focusLane)+'<label>Recorrido <output class="out" id="turnProgressOut">'+model.turnProgress+' %</output><input id="turnProgress" type="range" min="0" max="100" step="1" value="'+model.turnProgress+'"></label>';break;
+ case 'rotary':code=rangeField('major','Semieje mayor',model.major,16,36,1)+rangeField('minor','Semieje menor',model.minor,9,model.major,1);break;
+ case 'structures':code=selectField('structure','Tipo de cruce',{rail:'Paso a nivel',bridge:'Puente',tunnel:'Túnel'},model.structure);break;
+ }
+ const f=byId('form');f.innerHTML=code;f.hidden=!code;
+ for(const el of f.querySelectorAll('select'))el.onchange=()=>{
+  if(el.id==='permission'){model.closed[movementKey(model.to)]=el.value==='closed';}
+  else {
+   model[el.id]=el.value;
+   if(el.id==='west'){
+    if(model.from==='R')model.from='W';
+    if(model.west==='split' && model.from==='W' && model.to==='S')model.from='R';
+   }
+   if((el.id==='from'||el.id==='west') && !Object.hasOwn(outgoing(),model.to))model.to=Object.keys(outgoing())[0];
+  }
+  controls();paint();persist();
+ };
+ for(const el of f.querySelectorAll('input'))el.oninput=()=>{
+  model[el.id]=Number(el.value);
+  if(el.id==='major'){
+   model.minor=Math.min(model.minor,model.major);
+   byId('minor').max=model.major;byId('minor').value=model.minor;byId('minorOut').textContent=fmt(model.minor)+' m';
+  }
+  byId(el.id+'Out').textContent=fmt(model[el.id])+(el.id==='turnProgress'?' %':' m');paint();
+ };
+ for(const el of f.querySelectorAll('input'))el.onchange=persist;
+}
+function paint(){
+ const s=model;let svg,note='';
+ switch(s.page){
+ case 'profiles':svg=profileSVG(s.profile);note='Las flechas fijan el sentido de cada carril. El ancho total incluye las franjas laterales.';break;
+ case 'avenue':svg=avenue(s.width,s.mode,s.station);note=s.mode==='fixed'?'El borde verde permanece fijo. El naranja cede espacio al carril de giro.':'Los dos bordes ceden por igual. Las calzadas se desplazan para conservar el ancho de los carriles de paso.';break;
+ case 'block':svg=block();note='La separación por sí sola conserva los sentidos de circulación. Un retorno necesita su propio movimiento.';break;
+ case 'junction':{
+  svg=junctionSVG(s.from,s.to,!s.closed[movementKey(s.to)],s.west==='split');
+  const open=Object.keys(outgoing()).filter(k=>!s.closed[movementKey(k)]).map(k=>arms[k]);
+  note='Salidas habilitadas desde '+incoming()[s.from]+': '+(open.join(' y ')||'ninguna')+'. La línea punteada permite inspeccionar la trayectoria de un movimiento cerrado.';
+  break;
+ }
+ case 'doubleTurn':svg=doubleTurnSVG(s.focusLane,s.turnProgress);note='Los carros marcan el avance por el giro. El del exterior recorre un arco más largo. La prioridad frente a otros movimientos se define por separado.';break;
+ case 'rotary':svg=rotarySVG(s.major,s.minor);note='Esta ficha propone un anillo de un carril y circulación antihoraria. La orientación del eje mayor y el diseño de cada boca son parámetros por discutir.';break;
+ case 'structures':svg=structureSVG(s.structure);note=s.structure==='rail'?'El modelo debe representar el conflicto a nivel y la prioridad del tren.':'Cruzar la proyección de la otra vía en el mapa no crea una conexión entre carriles.';break;
+ default:return;
+ }
+ byId('drawing').innerHTML=svg;byId('note').textContent=note;
+ if(fileURL)URL.revokeObjectURL(fileURL);
+ fileURL=URL.createObjectURL(new Blob([svg],{type:'image/svg+xml;charset=utf-8'}));
+ const download=byId('download');download.href=fileURL;
+ download.download='contravia-'+({profiles:s.profile,junction:s.west+'-'+s.from+'-'+s.to,structures:s.structure}[s.page]||s.page)+'.svg';
+}
+function navigate(key,save=true){
+ model.page=Object.hasOwn(pages,key)?key:'junction';
+ const [group,title,status,intro]=pages[model.page];
+ for(const k of Object.keys(pages))byId('nav-'+k).setAttribute('aria-current',k===model.page?'page':'false');
+ byId('mobile').value=model.page;byId('heading').textContent=title;
+ byId('status').textContent=status;byId('status').classList.toggle('ok',status==='Acordado');byId('intro').textContent=intro;
+ byId('visual').hidden=model.page==='spec';byId('spec').hidden=model.page!=='spec';
+ byId('comment').value=model.notes[model.page]||'';byId('receipt').textContent='';
+ byId('send').disabled=!byId('comment').value.trim();
+ controls();paint();if(save)persist();
+}
+byId('zoom').onclick=()=>{zoomed=!zoomed;byId('drawing').classList.toggle('zoom',zoomed);byId('zoom').setAttribute('aria-pressed',String(zoomed));byId('zoom').textContent=zoomed?'Ajustar plano':'Ampliar plano';};
+byId('comment').oninput=e=>{model.notes[model.page]=e.target.value;byId('receipt').textContent='';byId('send').disabled=!e.target.value.trim();};
+byId('comment').onchange=persist;
+byId('send').onclick=()=>{
+ const text=byId('comment').value.trim();if(!text||!bridge())return;
+ window.aegis.emit('comentario',{...model,notes:undefined,ficha:pages[model.page][1],comentario:text});
+ byId('receipt').textContent='Comentario enviado.';byId('send').disabled=true;
+};
+buildNav();navigate(model.page,false);
+if(bridge())bridge().ready(state=>{
+ const old=state||{};
+ model={...structuredClone(base),...old};
+ if(!old.page && old.view==='block')model.page='block';
+ if(old.comment && !old.notes)model.notes[old.view==='block'?'block':'avenue']=old.comment;
+ delete model.comment;delete model.view;
+ navigate(model.page,false);
+});
+else document.querySelector('.reply').hidden=true;
+</script></html>
