@@ -123,3 +123,29 @@ def test_the_mask_rle_survives_runs_of_every_length():
     bits = np.array([0, 1, 1, 1, 0, 0, 1] * 9, bool)
     data = mask_rle(bits)
     assert np.array_equal(mask_unrle(data, len(bits)), bits)
+
+
+def test_concurrent_decodes_account_for_one_cached_block(tmp_path, monkeypatch):
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Barrier
+
+    from contravia.stream.ctr import _size
+
+    path = tmp_path / "concurrent.ctr"
+    Writer((0.0, 0.0), 90.0, pyramid()).run(path, jobs=1)
+    store = Store(path)
+    try:
+        start = Barrier(4, timeout=5)
+        reconstruct = store._reconstruct
+
+        def simultaneous(entry, chunk):
+            start.wait()
+            return reconstruct(entry, chunk)
+
+        monkeypatch.setattr(store, "_reconstruct", simultaneous)
+        with ThreadPoolExecutor(4) as pool:
+            blocks = list(pool.map(lambda _: store.decode(store.nlevels - 1, 0, 0), range(4)))
+        assert all(block is blocks[0] for block in blocks)
+        assert store._bytes == _size(blocks[0])
+    finally:
+        store.close()

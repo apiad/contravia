@@ -36,6 +36,7 @@ import zlib
 from collections import OrderedDict
 from compression import zstd
 from pathlib import Path
+from threading import Lock
 
 import numpy as np
 
@@ -335,12 +336,13 @@ class Store:
             self.index[(e.level, e.bx, e.bz)] = e
         self.cache_bytes = int(cache_bytes)
         self._cache: OrderedDict = OrderedDict()
+        self._cache_lock = Lock()
         self._bytes = 0
         self.decoded = 0
         self.decode_s = 0.0
 
     def close(self) -> None:
-        self._cache.clear()
+        self.clear()
         self.mm.close()
         self.f.close()
 
@@ -356,8 +358,9 @@ class Store:
 
     def clear(self) -> None:
         """Drop every decoded block."""
-        self._cache.clear()
-        self._bytes = 0
+        with self._cache_lock:
+            self._cache.clear()
+            self._bytes = 0
 
     def _keep(self, key, block) -> None:
         """Put a decoded block in the cache, evicting the least recently used past the byte budget."""
@@ -371,10 +374,11 @@ class Store:
     def decode(self, level: int, bx: int, bz: int) -> dict:
         """The heights, mask and class of one block-level, decoded once and cached."""
         key = (level, bx, bz)
-        block = self._cache.get(key)
-        if block is not None:
-            self._cache.move_to_end(key)
-            return block
+        with self._cache_lock:
+            block = self._cache.get(key)
+            if block is not None:
+                self._cache.move_to_end(key)
+                return block
         e = self.index.get(key)
         if e is None:
             raise KeyError(f"no block-level {key}")
@@ -400,9 +404,14 @@ class Store:
             minor = flat.reshape(rows, cols)
         block = {"h": h, "mask": c["mask"].reshape(rows, cols), "cls": cls, "minor": minor,
                  "row0": e.row0, "col0": e.col0}
-        self._keep(key, block)
-        self.decoded += 1
-        self.decode_s += time.perf_counter() - t0
+        with self._cache_lock:
+            self.decoded += 1
+            self.decode_s += time.perf_counter() - t0
+            existing = self._cache.get(key)
+            if existing is not None:
+                self._cache.move_to_end(key)
+                return existing
+            self._keep(key, block)
         return block
 
     def _reconstruct(self, e: Entry, c: dict) -> np.ndarray:
