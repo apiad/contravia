@@ -278,6 +278,8 @@ class Terrain:
             colors = np.concatenate([colors, np.asarray(fine["colors"], np.float32)])
             surf = np.concatenate([surf, fine["surfaces"]])
             faces = np.concatenate([faces.ravel(), fine["faces"] + base])
+            if fine["inland_water"]:
+                positions, normals, colors, surf, faces = _river_skirts(positions, normals, colors, surf, faces, side, drop)
         if nature and field is not None:
             from contravia.mesh import MeshBuilder
             from contravia.rules import shore as rules
@@ -297,6 +299,27 @@ class Terrain:
         # 2-D triangle list would be drawn if it were not).
         return MeshData(positions=positions, normals=normals, colors=colors,
                         indices=np.asarray(faces, np.uint32).ravel(), surfaces=surf.astype(np.int32))
+
+
+def _river_skirts(positions, normals, colors, surfaces, faces, side, drop):
+    """Hang the seam vertically from the finished bank and water elevations."""
+    triangles = faces.reshape(-1, 3)
+    x, z = positions[:, 0], positions[:, 2]
+    edges = []
+    for boundary in (x == 0, x == side, z == 0, z == side):
+        mask = boundary[triangles]
+        row, corner = np.nonzero(mask & np.roll(mask, -1, axis=1))
+        edges.append(np.stack((triangles[row, corner], triangles[row, (corner + 1) % 3]), axis=1))
+    edges = np.concatenate(edges)
+    vertices, remap = np.unique(edges, return_inverse=True)
+    lower = positions[vertices].copy()
+    lower[:, 1] -= drop
+    a, b = edges.T
+    c, d = (remap.reshape(-1, 2) + len(positions)).T
+    walls = np.stack((b, a, c, b, c, d), axis=1).astype(np.uint32)
+    return (np.concatenate((positions, lower)), np.concatenate((normals, normals[vertices])),
+            np.concatenate((colors, colors[vertices])), np.concatenate((surfaces, surfaces[vertices])),
+            np.concatenate((faces.ravel(), walls.ravel())))
 
 
 def _bilinear(a: np.ndarray, v: np.ndarray, u: np.ndarray) -> np.ndarray:

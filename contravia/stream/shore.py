@@ -182,7 +182,7 @@ def band(terrain, x0: float, z0: float, side: float, step: float = STEP, *, fiel
     for kind, (start, end) in enumerate(rules.BAND):
         ground_share += f.w.reshape(-1, f.w.shape[-1])[used, kind] * rules.smooth(
             start, end, d.ravel()[used])
-    return {"ground_share": ground_share, "positions": np.stack([x.ravel()[used], y.ravel()[used], z.ravel()[used]], axis=1),
+    return {"inland_water": f.s is not None, "ground_share": ground_share, "positions": np.stack([x.ravel()[used], y.ravel()[used], z.ravel()[used]], axis=1),
             "normals": nrm.reshape(-1, 3)[used], "colors": rgb.reshape(-1, 3)[used].astype(np.float32),
             "faces": remap[faces].ravel().astype(np.uint32), "types": types.ravel()[used],
             "d": d.ravel()[used]}
@@ -212,6 +212,11 @@ def replace_band_cells(fine, positions, normals, colors, surfaces, faces, quads,
     keep = np.ones(len(faces), bool)
     keep[first] = False
     keep[first + face_count] = False
+    if fine["inland_water"]:
+        # The old apron crosses a carved channel at the original ground height.
+        ring = keep.reshape(2, stride - 1, stride - 1)
+        ring[:, [0, -1], :] = False
+        ring[:, :, [0, -1]] = False
     coarse_faces = faces[keep]
 
     offsets = (np.arange(ratio)[:, None] * width + np.arange(ratio)).ravel()

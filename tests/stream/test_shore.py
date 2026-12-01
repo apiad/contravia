@@ -166,7 +166,16 @@ def test_narrow_stream_keeps_water_and_the_dry_bank_uses_ground_detail(tmp_path,
     monkeypatch.setattr(world, "replace_band_cells", record)
     try:
         for node in [(0, 2, 4), (0, 2, 5)]:
-            terrain.mesh(*node)
+            mesh = terrain.mesh(*node)
+            # Aprons on both sides of this crossing formerly rose above the channel.
+            triangles = mesh.positions[mesh.indices.reshape(-1, 3)]
+            xz = triangles[:, :, (0, 2)]
+            assert (xz >= 0).all() and (xz <= 200).all()
+            vertical = np.ptp(triangles[:, :, 2], axis=1) == 0
+            at_join = triangles[:, 0, 2] == (200 if node[2] == 4 else 0)
+            channel = np.abs(triangles[:, :, 0] - 130).max(axis=1) < 2.51
+            wall = triangles[vertical & at_join & channel]
+            assert len(wall) and np.isclose(wall[:, :, 1][wall[:, :, 0] == 130].max(), 1.54)
             band = rendered[-1]
             positions, distance = band["positions"], band["d"]
             for row in np.unique(positions[:, 2]):
