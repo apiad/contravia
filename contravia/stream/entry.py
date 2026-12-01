@@ -62,7 +62,8 @@ class StreamApp:
         self.surface = self.terrain if self.street_surface is None else self.street_surface
         self.street_streamer = None
         self.nav_panel = self.nav_text = self.nav_cross = None
-        self.forest = Forest(engine, self.terrain)
+        self.scatter_clear = getattr(self.street_surface, "scatter_clear", None)
+        self.forest = Forest(engine, self.terrain, scatter_clear=self.scatter_clear)
         self.material = ground_material(engine)
         self.streamer = None
         self.sea = None
@@ -175,7 +176,8 @@ class StreamApp:
 
     def _node(self, level: int, a: int, b: int):
         """A node's mesh: the cover's tones and materials only while that layer is on."""
-        return self.terrain.mesh(level, a, b, cover=self.layers.enabled(COVER), nature=self.layers.enabled(NATURE))
+        return self.terrain.mesh(level, a, b, cover=self.layers.enabled(COVER),
+                                 nature=self.layers.enabled(NATURE), scatter_clear=self.scatter_clear)
 
 
     def _show_sea(self) -> None:

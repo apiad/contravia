@@ -203,7 +203,8 @@ class Terrain:
         return np.where(tx + tz <= 1, y00 + tx * (y01 - y00) + tz * (y10 - y00),
                         y11 + (1 - tx) * (y10 - y11) + (1 - tz) * (y01 - y11))
 
-    def mesh(self, level: int, a: int, b: int, cover: bool = True, *, nature: bool = False) -> MeshData | None:
+    def mesh(self, level: int, a: int, b: int, cover: bool = True, *, nature: bool = False,
+             scatter_clear=None) -> MeshData | None:
         """The node's mesh relative to its corner: a bilinear grid, its normals, and a dropped apron.
 
         With cover off the ground is the game's flat grey, same heights, the way the layer switch promises;
@@ -315,7 +316,7 @@ class Terrain:
             from contravia.rules import shore as rules
 
             builder = MeshBuilder()
-            rules.dress(builder, field[0])
+            rules.dress(builder, field[0], scatter_clear=scatter_clear)
             rocks = builder.to_meshdata(x0, z0)
             base = len(positions)
             positions = np.concatenate([positions, rocks.positions])

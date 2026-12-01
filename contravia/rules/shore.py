@@ -546,16 +546,17 @@ def mangroves(f: Field) -> tuple[np.ndarray, np.ndarray]:
     return xz, y
 
 
-def dress(mb, f: Field) -> None:
+def dress(mb, f: Field, *, scatter_clear=None) -> None:
     """Add what the cell's mesh draws on its shore f: its rocks, and the riprap along a causeway."""
     xz, seeds = rocks(f)
-    rock_mesh(mb, xz, seeds, f.height(xz[:, 0], xz[:, 1]) if len(xz) else np.zeros(0))
+    rock_mesh(mb, xz, seeds, f.height(xz[:, 0], xz[:, 1]) if len(xz) else np.zeros(0),
+              scatter_clear=scatter_clear)
     xz, seeds = riprap(f)
     rock_mesh(mb, xz, seeds, f.height(xz[:, 0], xz[:, 1]) if len(xz) else np.zeros(0), size=RIPRAP_SIZE,
-              colour=RIPRAP_ROCK)
+              colour=RIPRAP_ROCK, scatter_clear=scatter_clear)
 
 
-def rock_mesh(mb, xz, seeds, y, size=(0.35, 0.9), colour=ROCK_LIGHT) -> None:
+def rock_mesh(mb, xz, seeds, y, size=(0.35, 0.9), colour=ROCK_LIGHT, *, scatter_clear=None) -> None:
     """Add a lumpy low rock at each spot xz, standing on heights y, its size (at least size[0] metres and up to
     size[1] more), turn and lumps from its seed, in colour."""
     from contravia.rules.trees import unit
@@ -565,6 +566,12 @@ def rock_mesh(mb, xz, seeds, y, size=(0.35, 0.9), colour=ROCK_LIGHT) -> None:
     v, faces = _ico()
     size = size[0] + size[1] * unit(seeds, 31) ** 2
     flat = 0.45 + 0.3 * unit(seeds, 32)
+    if scatter_clear is not None:
+        # A lump can reach 1.2 times the rock's radius.
+        keep = scatter_clear(xz, y, 1.2 * size, 1.05 * size * flat)
+        if not keep.any():
+            return
+        xz, y, seeds, size, flat = xz[keep], y[keep], seeds[keep], size[keep], flat[keep]
     yaw = 2 * np.pi * unit(seeds, 33)
     tone = 0.75 + 0.35 * unit(seeds, 34)
     pos, nrm, col, tri = [], [], [], []
