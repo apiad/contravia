@@ -244,3 +244,27 @@ def test_structure_joins_explicit_approaches_at_shared_nodes(layer):
     base = Ground().height(60, 10) + 0.1
     assert surface.height(60, 10, near=base) == pytest.approx(base)
     assert surface.height(60, 10, near=base + layer * 5) == pytest.approx(base + layer * 5)
+
+
+def test_tagged_section_boxes_measured_width_and_slopes_kerbs_at_both_lods():
+    from contravia.stream.street_section import MEDIAN, PAVEMENT
+
+    graph = Graph([(0, 10), (100, 10)], [(0, 1, [], {"width": 10, "median": "raised", "sidewalk": "right"})])
+    surface = StreetSurface(Ground(), graph)
+    bands, _ = surface._section(1)
+    assert bands[0].left == -5
+    assert bands[-1].right == pytest.approx(6.8)
+    assert any(band.color == MEDIAN for band in bands)
+    mesh = surface.mesh(0, 2, 0)
+    assert np.any(np.all(np.isclose(mesh.colors, PAVEMENT), axis=1))
+    fine = triangles(surface, 0, 1, 0)
+    coarse = triangles(surface, 1, 1, 0)
+    for z in np.arange(14.98, 16.799, 0.01):
+        a = _hits(fine, (40, z))[0]
+        b = _hits(coarse, (40, z))[0]
+        assert a == pytest.approx(b, abs=0.001)
+    zs = np.arange(14.98, 15.18, 0.01)
+    assert np.max(abs(np.diff(surface.height(40, zs)))) < 0.05
+
+    graph.profile(1)["lanes_backward"] = 0
+    assert all(band.color != MEDIAN for band in StreetSurface(Ground(), graph)._section(1)[0])

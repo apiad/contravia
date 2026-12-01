@@ -172,7 +172,7 @@ class StreetSurface:
             if not detailed:
                 reduced = []
                 for band in bands:
-                    if not band.rise and reduced and not reduced[-1].rise:
+                    if not any(band.rise) and reduced and not any(reduced[-1].rise):
                         reduced[-1] = Band(reduced[-1].left, band.right, road)
                     else:
                         reduced.append(Band(band.left, band.right, road, band.rise))
@@ -184,7 +184,7 @@ class StreetSurface:
             for band in draw_bands:
                 sides = points[:, None] + normal[:, None] * np.asarray([band.left, band.right])[None, :, None]
                 quads = sides[rows, [0, 0, 1, 1]]
-                if not band.rise and not np.any(deck_rise):
+                if not any(band.rise) and not np.any(deck_rise):
                     for i, quad in enumerate(shapely.polygons(quads)):
                         color = band.color
                         if band.marking and (stations[i] < start + STEP or stations[i + 1] > end - STEP
@@ -194,9 +194,9 @@ class StreetSurface:
                     continue
                 # A nonplanar sweep has two affine patches. Keep their common
                 # station edge at one height even as the tangent rotates.
+                heights = deck_rise[rows] + faded[rows] * np.asarray(band.rise)[[0, 0, 1, 1]]
                 for corners in ([0, 1, 2], [0, 2, 3]):
-                    heights = (deck_rise + band.rise * faded)[rows[:, corners]]
-                    result.extend(_raised_pieces(quads[:, corners], heights, band.color, layer))
+                    result.extend(_raised_pieces(quads[:, corners], heights[:, corners], band.color, layer))
         return result
 
     def _pieces(self, bounds, level):

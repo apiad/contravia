@@ -19,7 +19,7 @@ class Band:
     left: float
     right: float
     color: tuple[float, float, float]
-    rise: float = 0.0
+    rise: tuple[float, float] = (0.0, 0.0)
     marking: bool = False
 
 
@@ -46,9 +46,13 @@ def section(profile):
     for lane in range(1, lanes):
         boundary = -half + lane * lane_width + (median_width if lane > split else 0)
         if median_width and lane == split:
+            kerb = min(0.16, median_width / 3)
+            end = boundary + median_width
             bands.extend((Band(left, boundary, road),
-                          Band(boundary, boundary + median_width, MEDIAN, 0.12)))
-            left = boundary + median_width
+                          Band(boundary, boundary + kerb, KERB, (0.0, 0.12)),
+                          Band(boundary + kerb, end - kerb, MEDIAN, (0.12, 0.12)),
+                          Band(end - kerb, end, KERB, (0.12, 0.0))))
+            left = end
         elif paved and tags.get("lane_markings") != "no":
             stripe = min(0.06, lane_width / 8)
             color = YELLOW if forward and backward and lane == split else WHITE
@@ -66,13 +70,13 @@ def section(profile):
         sidewalk = tags.get("sidewalk:" + side, tags.get("sidewalk", "both" if urban else "no"))
         shoulder = tags.get("shoulder:" + side, tags.get("shoulder", "both" if rural else "no"))
 
-        def add(offset, end, color, rise=0.0):
+        def add(offset, end, color, rise=(0.0, 0.0)):
             a, b = sorted((sign * offset, sign * end))
-            bands.append(Band(a, b, color, rise))
+            bands.append(Band(a, b, color, rise if sign > 0 else rise[::-1]))
 
         if sidewalk in {"both", "yes", side}:
-            add(half, half + 0.16, KERB, 0.12)
-            add(half + 0.16, half + 1.8, PAVEMENT, 0.12)
+            add(half, half + 0.16, KERB, (0.0, 0.12))
+            add(half + 0.16, half + 1.8, PAVEMENT, (0.12, 0.12))
         elif shoulder in {"both", "yes", side, "paved", "unpaved"}:
             size = 1.5 if highway in {"motorway", "trunk"} else 0.8
             add(half, half + size, ASPHALT if shoulder == "paved" else GRAVEL)
