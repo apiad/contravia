@@ -336,8 +336,13 @@ def water_faces(field, x0, z0, positions, normals, colors, weights, surfaces, fa
     wind = np.array([0.8, 0.6])
     current = wind if field.flow is None else field.sample(field.flow, x[used], z[used])
     flow = np.column_stack((current*(1-marine[:, None]) + wind*marine[:, None], -d, marine))
-    bed = np.asarray(shore.MUD) + marine[:, None] * (np.asarray(shore.WET_SAND) - shore.MUD)
-    wet, wet_faces = clip(dict(base, colors=bed, weights=flow), near, 0, values=-d)
+    wet, wet_faces = clip(dict(base, weights=flow), near, 0, values=-d)
+    # Interpolate both sides first. Exactly on the shared edge, sediment is zero
+    # and the dry and wet vertices therefore keep exactly the same base colour.
+    salinity = wet["weights"][:, 3:4]
+    bed = np.asarray(shore.MUD) + salinity * (np.asarray(shore.WET_SAND) - shore.MUD)
+    sediment = shore.smooth(0.0, 3.0, wet["weights"][:, 2:3])
+    wet["colors"] = wet["colors"] * (1-sediment) + bed * sediment
     # Compact both lists: clip retains the input vertices even when every face on one side was cut away.
     outside, mapped = np.unique(triangles[~touches], return_inverse=True)
     channels = {"positions": positions, "normals": normals, "colors": colors, "weights": weights}
