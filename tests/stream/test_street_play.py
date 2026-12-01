@@ -84,6 +84,11 @@ class ElevatedSurface:
         on = (np.abs(np.asarray(z) - 1300.0) < 10) & (1100 <= np.asarray(x)) & (np.asarray(x) <= 1500)
         return self.terrain.height(x, z, near=near) + 2 * on
 
+    def route_height(self, ref, stations, positions):
+        if self.graph.profile(ref)["structure"] == "bridge":
+            return np.full_like(stations, 32.0)
+        return self.height(positions[:, 0], positions[:, 1])
+
     def mesh(self, level, a, b):
         from manifoldx.streaming import MeshData
 
@@ -94,6 +99,37 @@ class ElevatedSurface:
         return MeshData(positions=np.float32([[0, 22, 0], [side, 22, 0], [0, 22, side]]),
                         normals=np.float32([[0, 1, 0]] * 3), colors=np.float32([[1, 0, 0]] * 3),
                         indices=np.uint32([0, 2, 1]))
+
+
+def test_navigation_draws_on_the_routed_bridge_grade(junction):
+    from threading import Event
+    from types import SimpleNamespace
+
+    from manifoldx.lines import Lines
+
+    from contravia import mapview
+    from contravia.stream.navigation import ROUTE, Navigation
+    from contravia.stream.world import Terrain
+
+    osm = junction / "streets.osm"
+    span = '<way id="11"><nd ref="2"/><nd ref="3"/>'
+    osm.write_text(osm.read_text().replace(span, span + '<tag k="bridge" v="yes"/>'))
+    pack_streets(osm, junction)
+    terrain = Terrain(junction / "island.ctr")
+    engine = SimpleNamespace(origin=(0.0, 0.0), h=360, lines=Lines())
+    surface = ElevatedSurface(terrain, terrain.streets)
+    gps = Navigation(engine, terrain, terrain.streets, surface)
+    try:
+        gps.points = gps._route((1150, 1300), (1450, 1300), Event())
+        gps.update(mapview.MapCam(1300, 1300, 200, 0))
+        segments = engine.lines.layers[ROUTE]
+        above_deck = segments[segments[:, 0] > 1375]
+        assert len(above_deck) > 0
+        assert np.all(above_deck[:, 1] > 32.0)
+        assert np.all(segments[segments[:, 0] < 1225, 1] == 25.0)
+    finally:
+        gps.close()
+        terrain.close()
 
 
 def until(step, condition):

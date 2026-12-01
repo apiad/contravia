@@ -133,8 +133,8 @@ class Router:
             if ref not in forbid and (not only or ref in only) and ref in self._directions(abs(ref)):
                 yield ref
 
-    def route(self, start, end, cancelled=lambda: False):
-        """Return the sampled XZ route or None when no public motor route joins the two points."""
+    def route(self, start, end, cancelled=lambda: False, *, height=None):
+        """Sample a public motor route in XZ, or in XYZ with the supplied edge height sampler."""
         starts, ends = self._snap(start, arrival=False), self._snap(end, arrival=True)
         if not starts or not ends or cancelled():
             return None
@@ -194,6 +194,9 @@ class Router:
             alignment = self.graph.alignment(ref)
             a = starts[ref][0] if i == 0 else (0 if ref > 0 else alignment.length)
             b = ends[ref][0] if i == len(refs) - 1 else (alignment.length if ref > 0 else 0)
-            points, _ = alignment.sample(alignment.stations(8, min(a, b), max(a, b)))
+            stations = np.asarray(alignment.stations(8, min(a, b), max(a, b)))
+            points, _ = alignment.sample(stations)
+            if height is not None:
+                points = np.column_stack((points[:, 0], height(ref, stations, points), points[:, 1]))
             sections.append(points if ref > 0 else points[::-1])
         return np.concatenate(sections)

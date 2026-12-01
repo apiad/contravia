@@ -54,7 +54,7 @@ class StreamApp:
 
                 surface_factory = StreetSurface
             self.street_surface = surface_factory(self.terrain, self.graph)
-            self.navigation = Navigation(engine, self.terrain, self.graph)
+            self.navigation = Navigation(engine, self.terrain, self.graph, self.street_surface)
         self.surface = self.terrain if self.street_surface is None else self.street_surface
         self.street_streamer = None
         self.nav_panel = self.nav_text = self.nav_cross = None
