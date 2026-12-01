@@ -173,8 +173,9 @@ class StreetStore:
                     rows = cursor.fetchmany(KEY_BATCH)
                 if not rows:
                     break
-                for ref, packed, width, surface, layer, joins in rows:
-                    yield ref, tuple(struct.iter_unpack("<dd", packed)), width, surface, layer, bool(joins & 1), bool(joins & 2)
+                for ref, packed, full_width, surface, layer, joins in rows:
+                    points = tuple(struct.iter_unpack("<dd", packed))
+                    yield ref, points, full_width, surface, layer, bool(joins & 1), bool(joins & 2)
         finally:
             with self._lock:
                 cursor.close()

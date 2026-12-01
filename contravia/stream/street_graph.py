@@ -12,8 +12,8 @@ from pathlib import Path
 
 from contravia.stream.street_store import (
     COARSE_WIDTH,
-    SQLITE_MAGIC,
     INDEXED_VERSIONS,
+    SQLITE_MAGIC,
     VERSION,
     NodeRecords,
     Records,

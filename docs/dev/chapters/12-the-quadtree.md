@@ -194,8 +194,11 @@ Keep the existing shore, water and causeway files there as well. A terrain-only 
 path-specific error when opened. Running the terrain packer without `--osm` leaves any installed sidecar
 in place.
 
-The packer writes CTG version 2 as a single SQLite file with R*Trees over the edge bounds.
-The coarsest levels use an index containing only their width band.
+The packer writes CTG version 3 as a single SQLite file with R*Trees over the edge bounds.
+The widest width band and the country map each have their own spatial index and packed line records.
+The country index is built from motorway, trunk and primary roads and their links. It keeps
+secondary paths connected between those roads, including connecting links, bridges, tunnels and
+roundabouts. The map can fetch these lines without loading routing or node records.
 The file holds the PBF SHA-256, projection, alignment and stationing versions, OSM source IDs,
 packed knots, shared profiles, junction mouths and turn rules. It contains street data only.
 The reader opens the manifest and fetches records as needed. Its read-only connection shares an
@@ -207,14 +210,36 @@ Decompress it to a temporary file beside the installed pack, verify its SHA-256,
 to `streets.ctg` before starting play.
 
 Version 1 gzip packs remain readable and still decompress and validate the whole graph on open.
-Deploy the updated reader before installing a version 2 pack. Both formats use the same path
-and public graph methods. Treat record dictionaries as read-only values and compare edges by
+Version 2 SQLite packs remain read-only and use batched record lookups. Their country map filters
+classes and tagged connectors within the query bounds and lacks version 3's pack-time pruning.
+Version 1 applies the same country class filter to the decoded graph.
+Install the updated reader before replacing the sidecar with a version 3 pack. All formats use the
+same path and public graph methods. Treat record dictionaries as read-only values and compare edges by
 stable ID. All lengths are metres in Contravía's x/z coordinates.
 Read the sidecar through `contravia.stream.street_graph.StreetGraph` or `Terrain.streets`.
 `query((x0, z0, x1, z1), level)` returns positive one-based edge references from
 conservative alignment boxes. `cell(level, a, b, origin=terrain.origin, cell=terrain.cell)` queries
 a terrain node. Level zero includes every physical edge. Higher levels apply the summary width
 bands. Edges retain their IDs, connectivity and station frame at all levels.
+`map_edges(bounds, level)` yields `(ref, points, width, surface, layer, joins_start, joins_end)`.
+Points include both ends and all knots in original OSM order. Width is the full physical width,
+surface is the raw OSM tag or `None`, and layer is the signed bridge or tunnel grade, zero on
+the ground. A join flag means a different physical edge shares that mouth. Levels 2–8 use the
+same width bands and conservative bounds as `query`. Level 9 and higher use the country selection.
+The order of map rows is unspecified.
+
+To compare query CPU and peak RSS on the same terrain cells with two pack versions, run
+the probe once per sidecar from a checkout with the game's dependencies installed.
+
+```bash
+PYTHONPATH=. python bench/map_graph.py data/stream/streets.ctg data/stream/island.ctr
+```
+
+The first query uses a fresh SQLite reader and the warm measurements reuse that reader.
+Operating-system disk caches are shared across runs. For a reproducible pack, run
+`stream pack --streets-only` twice with the same PBF and packer environment, to different output
+directories. Compare the resulting files with `cmp` and record their SHA-256 before compressing.
+
 
 `edge(ref)` accepts a signed reference or the stable string ID (way/start/end/occurrence).
 Its `a` and `b` follow OSM order. A positive mouth leaves `a` and a negative one leaves `b`.
