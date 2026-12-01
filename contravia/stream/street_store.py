@@ -136,6 +136,30 @@ class StreetStore:
             refs = [ref for ref, in rows]
         return tuple(sorted(refs))
 
+    def map_records(self, bounds, width, select_profile):
+        """Read edge records, shared profiles and endpoint nodes in batches."""
+        refs = self.query(bounds, width)
+        profiles = {}
+        for offset in range(0, len(refs), KEY_BATCH // 2):
+            edge_batch = self._map_lookup("edges", "ref", refs[offset:offset + KEY_BATCH // 2])
+            missing = {edge["profile"] + 1 for edge in edge_batch.values()} - profiles.keys()
+            profiles.update(self._map_lookup("profiles", "ref", missing))
+            selected = [(ref, edge, profiles[edge["profile"] + 1]) for ref, edge in edge_batch.items()
+                        if select_profile(profiles[edge["profile"] + 1])]
+            nodes = self._map_lookup("nodes", "id", {edge[k] for _, edge, _ in selected for k in ("a", "b")})
+            for ref, edge, profile in selected:
+                yield ref, edge, profile, nodes[edge["a"]], nodes[edge["b"]]
+
+    def _map_lookup(self, table, column, keys):
+        if not keys:
+            return {}
+        marks = ",".join("?" for _ in keys)
+        with self._lock:
+            rows = self._db.execute(
+                f"SELECT {column}, record FROM {table} WHERE {column} IN ({marks}) ORDER BY {column}", tuple(keys)
+            ).fetchall()
+        return {key: _unpack(record) for key, record in rows}
+
 
 class NodeRecords(Mapping):
     """Expose node rows by OSM string ID."""

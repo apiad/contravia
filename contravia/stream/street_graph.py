@@ -7,6 +7,7 @@ import json
 import math
 import sqlite3
 from collections import defaultdict
+from collections.abc import Iterator
 from pathlib import Path
 
 from contravia.stream.street_store import (
@@ -26,6 +27,24 @@ INDEX_CELL = 2000  # metres, anchored at world (0, 0)
 PROJECTION = "contravia.geo.to_local"
 # Same width bands as summary.min_width, with all streets kept at level zero.
 LOD_WIDTHS = (0, 6, 6, 8, 8, 8, COARSE_WIDTH)
+
+COUNTRY_LEVEL = 9
+PRIMARY_CLASSES = frozenset({"motorway", "trunk", "primary"})
+COUNTRY_CLASSES = PRIMARY_CLASSES | {"secondary"}
+MapEdge = tuple[int, tuple[tuple[float, float], ...], float, str | None, int, bool, bool]
+
+
+def _country_candidate(profile):
+    tags = profile["osm"]
+    return (tags["highway"].removesuffix("_link") in COUNTRY_CLASSES
+            or tags.get("junction") in {"roundabout", "circular"})
+
+
+def _map_edge(ref, edge, profile, start, end):
+    points = tuple(tuple(point) for point in (start["xz"], *edge["knots"], end["xz"]))
+    return (ref, points, profile["width_m"], profile["osm"].get("surface"), profile["layer"],
+            any(mouth not in (ref, -ref) for mouth in start["mouths"]),
+            any(mouth not in (ref, -ref) for mouth in end["mouths"]))
 
 
 def _cells(bounds):
@@ -209,6 +228,23 @@ class StreetGraph:
             candidates.update(self._index.get(cell, ()))
         return tuple(i for i in sorted(candidates)
                      if self.profile(i)["width_m"] >= width and _overlaps(self.edge(i)["bbox"], bounds))
+
+    def map_edges(self, bounds, level: int) -> Iterator[MapEdge]:
+        """Yield original-direction render metadata for physical edges overlapping bounds."""
+        _rectangle(bounds)
+        if level < 0:
+            raise ValueError("Street LOD must be nonnegative")
+        country = level >= COUNTRY_LEVEL
+        if self._store is not None:
+            width = 0 if country else LOD_WIDTHS[min(level, len(LOD_WIDTHS) - 1)]
+            for row in self._store.map_records(bounds, width, lambda p: not country or _country_candidate(p)):
+                yield _map_edge(*row)
+        else:
+            for ref in self.query(bounds, 0 if country else level):
+                edge = self.edge(ref)
+                profile = self.profiles[edge["profile"]]
+                if not country or _country_candidate(profile):
+                    yield _map_edge(ref, edge, profile, self.nodes[edge["a"]], self.nodes[edge["b"]])
 
     def cell(self, level: int, a: int, b: int, *, origin=(0, 0), cell: float = 200.0) -> tuple[int, ...]:
         """Query a terrain cell using its level-0 origin and base cell size."""
