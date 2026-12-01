@@ -132,11 +132,11 @@ class StreamApp:
             workers="thread", builders=2, material=self.material, crossfade=0.25, focus_radius=600.0,
         )
 
-    def _show_streets(self, *, reset=False) -> None:
+    def _show_streets(self) -> None:
         from contravia.stream.quadtree import StreetStreamer
 
         visible = self.street_surface is not None and self.layers.enabled(STREETS)
-        if self.street_streamer is not None and (reset or not visible):
+        if self.street_streamer is not None and not visible:
             self.street_streamer.close()
             self.street_streamer = None
             self.layers.cost[STREETS] = 0.0
@@ -393,7 +393,8 @@ class StreamApp:
     def _reset_location(self):
         if self.streamer is not None:
             self.streamer.cancel()
-        self._show_streets(reset=True)
+        if self.street_streamer is not None:
+            self.street_streamer.clear_visible()
         self.forest.reset()
         if self.navigation is not None:
             self.navigation.clear()

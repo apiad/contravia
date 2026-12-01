@@ -143,6 +143,7 @@ def test_player_follows_terrain_cut_and_clears_teleport(junction, monkeypatch):
         assert app.streamer is None and app.sea is None
         until(frame, lambda: app.street_streamer.visible_levels().get(0))
         app._layers_event({"only": "terrain,cover,streets"})
+        until(frame, lambda: app.streamer.settled and app.street_streamer.settled)
         app._fly_up()
         until(frame, lambda: app.flight is None)
         app.map = type(app.map)(1450, 1300, 200, 0)
@@ -157,8 +158,9 @@ def test_player_follows_terrain_cut_and_clears_teleport(junction, monkeypatch):
         assert ROUTE not in engine.lines.layers
         assert app.nav_panel not in engine.gui
         assert app.car.y == pytest.approx(22, abs=0.1)
+        streets = app.street_streamer
         app._teleport_event({"x": 35000, "z": 35000})
-        assert not app.street_streamer.drawn()
+        assert app.street_streamer is streets and not streets.drawn()
         assert app.navigation.status == "idle"
         assert app.car.y == pytest.approx(0, abs=0.1)
     finally:

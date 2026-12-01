@@ -115,6 +115,11 @@ class StreetStreamer(QuadStreamer):
         """Follow the resident terrain cut and warm its next nodes before their transition."""
         cut = None if terrain is None else {node for node in terrain.drawn() if node[0] <= self.max_level}
         prefetch = () if terrain is None else tuple(n for n in terrain.street_prefetch if n[0] <= self.max_level)
+        if (cut is None) != (self._terrain_cut is None):
+            self._cut = self._order = None
+            self._pass_at = self._sel = None
+            self._pass_started = self._cut_changed = False
+            self._queue.clear()
         if cut != self._terrain_cut or prefetch != self._prefetch:
             self._terrain_cut, self._prefetch = cut, prefetch
             self._street_selection = [] if cut is None else list(dict.fromkeys([*sorted(cut), *prefetch]))
@@ -142,6 +147,12 @@ class StreetStreamer(QuadStreamer):
         resident = [node for node in wanted if node in self._terrain_cut]
         resident.sort(key=lambda node: self._distance(node, x, z, height))
         return show, resident + [node for node in wanted if node not in self._terrain_cut], []
+
+    def clear_visible(self):
+        """Cancel queued work and remove old entities immediately after a teleport."""
+        self.cancel()
+        for node in tuple(self._drawn):
+            self._undraw(node)
 
     def visible_levels(self):
         """Count the visible meshes, excluding cells with no streets."""
