@@ -188,7 +188,7 @@ def band(terrain, x0: float, z0: float, side: float, step: float = STEP, *, fiel
             "d": d.ravel()[used]}
 
 
-def replace_band_cells(fine, positions, normals, colors, surfaces, faces, quads, side, step=STEP):
+def replace_band_cells(fine, positions, normals, colors, faces, quads, side, step=STEP):
     """Retile the coarse cells touched by the band, leaving exactly one face per fine triangle."""
     stride = quads + 3  # coarse vertices across the node plus the apron
     n = round(side / step)
@@ -250,13 +250,10 @@ def replace_band_cells(fine, positions, normals, colors, surfaces, faces, quads,
     share = fine["ground_share"][:, None]
     ground = interpolate(colors, source, mix)
     fine["colors"] = fine["colors"] * (1 - share) + ground * share
-    material = surfaces[source[np.arange(len(source)), np.argmax(mix, axis=1)]]
-    fine["surfaces"] = np.where(share[:, 0] >= rules.GREEN, material, 0).astype(np.int32)
     # Both sides of the band edge share its heights, including where it enters the water.
     _, fill_idx, band_idx = np.intersect1d(used, fine_ids, return_indices=True)
     verts[fill_idx, 1] = fine["positions"][band_idx, 1]
     return (np.concatenate((positions, verts)),
             np.concatenate((normals, interpolate(normals, indices, weights))),
             np.concatenate((colors, interpolate(colors, indices, weights))),
-            np.concatenate((surfaces, surfaces[indices[np.arange(len(used)), np.argmax(weights, axis=1)]])),
             np.concatenate((coarse_faces, remapped.reshape(-1, 3) + len(positions))).astype(np.uint32))

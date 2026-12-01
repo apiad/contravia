@@ -30,18 +30,22 @@ def sea_material():
 
 def ground_material(engine):
     """Four tileable scans in one mipmapped array, shared by every terrain node."""
-    from importlib.resources import files
-
     from manifoldx.resources import StandardMaterial
-    from manifoldx.textures import texture_array, write_layer
+    from manifoldx.textures import texture_array
+
+    tiles = texture_array(engine, 8, 512)
+    return StandardMaterial("#ffffff", roughness=0.95, vertex_colors=True, faded=True, baked=tiles)
+
+
+def upload_ground_tiles(engine, tiles):
+    """Upload once after the device opens, including on the Python backend."""
+    from importlib.resources import files
+    from manifoldx.textures import write_layer
 
     with files("contravia.stream").joinpath("ground_tiles.npz").open("rb") as source, np.load(source) as pack:
         levels = [pack[key] for key in sorted(pack.files, key=int, reverse=True)]
-    count, size = levels[0].shape[:2]
-    tiles = texture_array(engine, count, size)
-    for layer in range(count):
+    for layer in range(tiles.layers):
         write_layer(engine, tiles, layer, [level[layer] for level in levels])
-    return StandardMaterial("#ffffff", roughness=0.95, vertex_colors=True, faded=True, baked=tiles)
 
 
 def ground_weights(codes, field, x, z):

@@ -28,7 +28,7 @@ from manifoldx.streaming import MeshData
 
 from contravia.rules.cover import shade
 from contravia.rules.ground import GROUND, SEA
-from contravia.stream.cover import blend_table, close_tone, surfaces as surface_ids
+from contravia.stream.cover import blend_table, close_tone
 from contravia.stream.ctr import Store
 from contravia.stream.shore import STEP as SHORE_STEP
 from contravia.stream.shore import Coast, band, replace_band_cells, surface
@@ -245,11 +245,9 @@ class Terrain:
                 colors = close_tone(colors, codes.reshape(-1), minors.reshape(-1), xx.reshape(-1),
                                     zz.reshape(-1), slope)
             colors = shade(colors, normals, level)
-            surf = surface_ids(codes).reshape(-1)
         else:
             colors = np.tile(np.asarray(GROUND, np.float32), (len(positions), 1))
             colors = shade(colors, normals, level)
-            surf = np.zeros(len(positions), np.int32)
         k = quads + 2
         a0 = (np.arange(k)[:, None] * (k + 1) + np.arange(k)[None, :]).ravel()
         b0 = a0 + 1
@@ -264,22 +262,19 @@ class Terrain:
                 shore_step = field[0].step
                 fine = band(self, x0, z0, side, field=field)
         if fine is not None:
-            positions, normals, colors, surf, faces = replace_band_cells(
-                fine, positions, normals, colors, surf, faces, quads, side, step=shore_step)
+            positions, normals, colors, faces = replace_band_cells(
+                fine, positions, normals, colors, faces, quads, side, step=shore_step)
         if positions[:, 1].min() < SEA:  # the sea only cuts what reaches it: the island's inland nodes are left whole
-            at, faces = clip({"positions": positions, "normals": normals, "colors": colors,
-                              "surfaces": surf.astype(np.float32)[:, None]}, faces, SEA)
+            at, faces = clip({"positions": positions, "normals": normals, "colors": colors}, faces, SEA)
             positions, normals, colors = at["positions"], at["normals"], at["colors"]
-            surf = np.where(at["surfaces"][:, 0] >= 5.5, 11, 0).astype(np.int32)
         if fine is not None:
             base = len(positions)
             positions = np.concatenate([positions, np.asarray(fine["positions"], np.float32)])
             normals = np.concatenate([normals, np.asarray(fine["normals"], np.float32)])
             colors = np.concatenate([colors, np.asarray(fine["colors"], np.float32)])
-            surf = np.concatenate([surf, fine["surfaces"]])
             faces = np.concatenate([faces.ravel(), fine["faces"] + base])
             if fine["inland_water"]:
-                positions, normals, colors, surf, faces = _river_skirts(positions, normals, colors, surf, faces, side, drop)
+                positions, normals, colors, faces = _river_skirts(positions, normals, colors, faces, side, drop)
         # Surface IDs are categories. Interpolating 0 to 11 across a bank used to draw
         # every intervening pattern (including pavement). Interpolate layer weights instead.
         weights = None
@@ -316,7 +311,7 @@ class Terrain:
                         indices=np.asarray(faces, np.uint32).ravel(), surfaces=surf, facade=weights)
 
 
-def _river_skirts(positions, normals, colors, surfaces, faces, side, drop):
+def _river_skirts(positions, normals, colors, faces, side, drop):
     """Hang the seam vertically from the finished bank and water elevations."""
     triangles = faces.reshape(-1, 3)
     x, z = positions[:, 0], positions[:, 2]
@@ -333,7 +328,7 @@ def _river_skirts(positions, normals, colors, surfaces, faces, side, drop):
     c, d = (remap.reshape(-1, 2) + len(positions)).T
     walls = np.stack((b, a, c, b, c, d), axis=1).astype(np.uint32)
     return (np.concatenate((positions, lower)), np.concatenate((normals, normals[vertices])),
-            np.concatenate((colors, colors[vertices])), np.concatenate((surfaces, surfaces[vertices])),
+            np.concatenate((colors, colors[vertices])),
             np.concatenate((faces.ravel(), walls.ravel())))
 
 

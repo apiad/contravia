@@ -25,7 +25,7 @@ from contravia.input import Driver
 from contravia.rules import handling
 from contravia.stream.forest import Forest
 from contravia.stream.layers import COVER, NATURE, REGISTERED, TERRAIN, Layers
-from contravia.stream.materials import ground_material, sea_material, sea_mesh
+from contravia.stream.materials import ground_material, sea_material, sea_mesh, upload_ground_tiles
 from contravia.stream.world import Terrain
 
 CAPITOLIO = (23.13528, -82.35972)  # where a run starts unless --at says otherwise
@@ -389,6 +389,7 @@ class StreamApp:
         """Build the debug overlay once the engine's GUI is up."""
         from manifoldx.gui import Panel, Text
 
+        upload_ground_tiles(self.engine, self.material.baked)
         self.engine.gui.design_height = 720
         self.overlay = [Text("", style_overrides={"font_size": 14, "fg": "#f2f2e9"})
                         for _ in range(6 + len(self.layers.names))]
