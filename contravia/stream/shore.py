@@ -61,6 +61,16 @@ def surface(terrain, x0: float, z0: float, side: float, step: float = STEP):
 
     from contravia.rules.noise import fbm
 
+    from contravia.geo import CELL
+
+    water = getattr(terrain, "water", None)
+    if water is not None:
+        near_cell = getattr(water, "near", None)
+        if near_cell is None or any(near_cell(i, j)
+                                    for i in range(int(np.floor(x0 / CELL)), int(np.ceil((x0 + side) / CELL)))
+                                    for j in range(int(np.floor(z0 / CELL)), int(np.ceil((z0 + side) / CELL)))):
+            step /= 2
+
     n = int(round(side / step))
     m = int(np.ceil((rules.REACH + MARGIN) / step))
     t = np.arange(-m, n + m + 1) * step
@@ -69,7 +79,6 @@ def surface(terrain, x0: float, z0: float, side: float, step: float = STEP):
     causeways = getattr(terrain, "causeways", None)
     bank = causeways.top(x, z) if causeways is not None else np.full(x.shape, -np.inf)
     sea = np.maximum(h, bank) < SEA
-    water = getattr(terrain, "water", None)
     s = inland = None
     if water is not None:
         wet, level = water.raster(x, z)
@@ -79,9 +88,12 @@ def surface(terrain, x0: float, z0: float, side: float, step: float = STEP):
             s = rules.spread(np.where(wet, np.maximum(level - rules.WATER_Y, 0.0), 0.0), wet | sea, passes)
             inland = rules.spread(wet.astype(float), wet | sea, passes) > 0.5
             sea = sea | wet
-    if not sea.any() or sea.all():
+    if not sea.any() or (sea.all() and s is None):
         return None
     d = rules.signed(sea, step)
+    if s is not None:
+        # A blurred distance can erase a one-sample stream. Preserve the surveyed wet side.
+        d = np.where(wet, np.minimum(d, -step / 2), d)
     gz, gx = np.gradient(d, step)
     g = np.hypot(gx, gz)
     ux = np.where(g > 1e-6, gx / np.maximum(g, 1e-9), 0.0)
@@ -89,6 +101,8 @@ def surface(terrain, x0: float, z0: float, side: float, step: float = STEP):
     reach = np.maximum(rules.CLIFF_W - d, 0.0)  # from each node to the point CLIFF_W inland of the water
     top = terrain.height(x + ux * reach, z + uz * reach)
     near = np.abs(d) < rules.REACH
+    if s is not None:
+        near |= wet
     c = slice(m, m + n + 1)
     if not near[c, c].any():
         return None
@@ -147,6 +161,7 @@ def band(terrain, x0: float, z0: float, side: float, step: float = STEP, *, fiel
     if result is None:
         return None
     f, types = result
+    step = f.step
     d, y, nrm, rgb, out = f.d, f.y, f.n, f.rgb, f.out
     n = len(d) - 1
     x, z = np.meshgrid(np.arange(n + 1) * step, np.arange(n + 1) * step)
@@ -162,7 +177,12 @@ def band(terrain, x0: float, z0: float, side: float, step: float = STEP, *, fiel
     used = np.unique(faces)
     remap = np.full(len(x.ravel()), -1, np.int64)
     remap[used] = np.arange(len(used))
-    return {"positions": np.stack([x.ravel()[used], y.ravel()[used], z.ravel()[used]], axis=1),
+    # Carry the dry bank back into the coarse mesh's actual vertex colours and material.
+    ground_share = np.zeros(len(used))
+    for kind, (start, end) in enumerate(rules.BAND):
+        ground_share += f.w.reshape(-1, f.w.shape[-1])[used, kind] * rules.smooth(
+            start, end, d.ravel()[used])
+    return {"inland_water": f.s is not None, "ground_share": ground_share, "positions": np.stack([x.ravel()[used], y.ravel()[used], z.ravel()[used]], axis=1),
             "normals": nrm.reshape(-1, 3)[used], "colors": rgb.reshape(-1, 3)[used].astype(np.float32),
             "faces": remap[faces].ravel().astype(np.uint32), "types": types.ravel()[used],
             "d": d.ravel()[used]}
@@ -192,6 +212,11 @@ def replace_band_cells(fine, positions, normals, colors, surfaces, faces, quads,
     keep = np.ones(len(faces), bool)
     keep[first] = False
     keep[first + face_count] = False
+    if fine["inland_water"]:
+        # The old apron crosses a carved channel at the original ground height.
+        ring = keep.reshape(2, stride - 1, stride - 1)
+        ring[:, [0, -1], :] = False
+        ring[:, :, [0, -1]] = False
     coarse_faces = faces[keep]
 
     offsets = (np.arange(ratio)[:, None] * width + np.arange(ratio)).ravel()
@@ -205,24 +230,33 @@ def replace_band_cells(fine, positions, normals, colors, surfaces, faces, quads,
     used, remapped = np.unique(added, return_inverse=True)
 
     # Reuse the exact two coarse triangle planes outside the band.
-    row, col = np.divmod(used, width)
-    i = np.minimum(col // ratio, quads - 1)
-    j = np.minimum(row // ratio, quads - 1)
-    u, v = col / ratio - i, row / ratio - j
-    a = (j + 1) * stride + i + 1
-    flip = u + v > 1
-    indices = np.stack((a + np.where(flip, stride + 1, 0), a + 1, a + stride), axis=1)
-    weights = np.stack((np.abs(1 - u - v), np.where(flip, 1 - v, u), np.where(flip, 1 - u, v)), axis=1)
+    def coarse_weights(ids):
+        row, col = np.divmod(ids, width)
+        i = np.minimum(col // ratio, quads - 1)
+        j = np.minimum(row // ratio, quads - 1)
+        u, v = col / ratio - i, row / ratio - j
+        a = (j + 1) * stride + i + 1
+        flip = u + v > 1
+        indices = np.stack((a + np.where(flip, stride + 1, 0), a + 1, a + stride), axis=1)
+        weights = np.stack((np.abs(1 - u - v), np.where(flip, 1 - v, u), np.where(flip, 1 - u, v)), axis=1)
+        return indices, weights
 
-    def interpolate(values):
+    def interpolate(values, indices, weights):
         return np.sum(values[indices] * weights[..., None], axis=1).astype(values.dtype)
 
-    verts = interpolate(positions)
+    indices, weights = coarse_weights(used)
+    verts = interpolate(positions, indices, weights)
+    source, mix = coarse_weights(fine_ids)
+    share = fine["ground_share"][:, None]
+    ground = interpolate(colors, source, mix)
+    fine["colors"] = fine["colors"] * (1 - share) + ground * share
+    material = surfaces[source[np.arange(len(source)), np.argmax(mix, axis=1)]]
+    fine["surfaces"] = np.where(share[:, 0] >= rules.GREEN, material, 0).astype(np.int32)
     # Both sides of the band edge share its heights, including where it enters the water.
     _, fill_idx, band_idx = np.intersect1d(used, fine_ids, return_indices=True)
     verts[fill_idx, 1] = fine["positions"][band_idx, 1]
     return (np.concatenate((positions, verts)),
-            np.concatenate((normals, interpolate(normals))),
-            np.concatenate((colors, interpolate(colors))),
+            np.concatenate((normals, interpolate(normals, indices, weights))),
+            np.concatenate((colors, interpolate(colors, indices, weights))),
             np.concatenate((surfaces, surfaces[indices[np.arange(len(used)), np.argmax(weights, axis=1)]])),
             np.concatenate((coarse_faces, remapped.reshape(-1, 3) + len(positions))).astype(np.uint32))
