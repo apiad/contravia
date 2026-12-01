@@ -182,6 +182,13 @@ contravia stream pack --out data/stream/island.ctr --osm cuba-latest.osm.pbf --s
 ```
 
 Install `streets.ctg` next to `island.ctr` in the directory passed to `contravia stream play --data`.
+Play and bench both stream the road meshes against the resident terrain cut and use the same road height
+sampler for vehicle contact. A terrain-only pack still runs. Press `4` to hide or show street meshes while
+keeping vehicle contact and navigation. Press `M` to open the map, pan its center cross to a destination and
+press `P` to route there over public motor roads. `Backspace` clears the route, and `G` or `Enter` lands at the
+map center. The `F1` panel shows the visible street node count. The bench reports the resident street LODs
+and can be run with `--scene route` for a focused drive and `--layers terrain,cover,nature` for a
+street-rendering comparison.
 Keep the existing shore, water and causeway files there as well. A terrain-only installation returns
 `None` from `Terrain.streets`. A corrupt or incompatible graph raises a path-specific error when
 opened. Running the terrain packer without `--osm` leaves any installed sidecar in place.
