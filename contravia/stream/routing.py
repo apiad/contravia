@@ -59,12 +59,16 @@ class Router:
         points = [nodes[edge["a"]]["xz"], *edge["knots"], nodes[edge["b"]]["xz"]]
         return sum(dist(a, b) for a, b in pairwise(points))
 
-    def _snap(self, point, arrival):
+    def _nearest(self, point, *, through_only=False):
         x, z = point
         for radius in (25, 100, 400, 1600):
             best = (float(radius),)
             bounds = x - radius, z - radius, x + radius, z + radius
             for ref in self.graph.query(bounds, 0):
+                if through_only:
+                    profile = self.graph.profile(ref)
+                    if profile["osm"]["highway"] == "service" or profile["structure"] != "none":
+                        continue
                 directions = tuple(self._directions(ref))
                 if not directions:
                     continue
@@ -84,15 +88,31 @@ class Router:
                         station = ss[i] + u[i] * (ss[i + 1] - ss[i])
                         best = (ds[i], directions, station, alignment.length)
             if len(best) > 1:
-                _, directions, station, length = best
-                if min(station, length - station) <= NODE_SNAP:
-                    ref = abs(directions[0])
-                    node_id = self._node(ref, station > length / 2)
-                    node = self.graph.nodes[node_id]
-                    if _allows_node(node):
-                        return self._snap_node(node, arrival)
-                return {ref: (station, length) for ref in directions}
-        return {}
+                return best[1:]
+        return None
+
+    def spawn_near(self, point):
+        """Find a public surface road near the default spawn and face a permitted direction."""
+        snap = self._nearest(point, through_only=True)
+        if snap is None:
+            return None
+        directions, station, _ = snap
+        ref = directions[0]
+        points, tangents = self.graph.alignment(ref).sample([station])
+        return points[0], tangents[0] * (1 if ref > 0 else -1)
+
+    def _snap(self, point, arrival):
+        snap = self._nearest(point)
+        if snap is None:
+            return {}
+        directions, station, length = snap
+        if min(station, length - station) <= NODE_SNAP:
+            ref = abs(directions[0])
+            node_id = self._node(ref, station > length / 2)
+            node = self.graph.nodes[node_id]
+            if _allows_node(node):
+                return self._snap_node(node, arrival)
+        return {ref: (station, length) for ref in directions}
 
     def _snap_node(self, node, arrival):
         snaps = {}

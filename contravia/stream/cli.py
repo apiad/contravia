@@ -45,7 +45,7 @@ def main(argv: list[str] | None = None) -> None:
                        epilog="M opens the map. Pan to your destination and press P to route there. "
                               "Backspace clears the route, G lands, and 4 toggles street visibility.")
     p.add_argument("--data", default="data/stream", help="the folder holding island.ctr and optional streets.ctg")
-    p.add_argument("--at", type=_point, help="LAT,LON where the car starts (the Malecón by default)")
+    p.add_argument("--at", type=_point, help="exact LAT,LON where the car starts (near the Capitolio by default)")
     p.add_argument("--layers", default="all", help='"all", "none", or a comma-separated list of layers')
     p.add_argument("--screen", choices=["drive", "map"], default="drive", help="open driving or on the map")
     p.add_argument("--height", type=float, help="with --screen map: the camera's height over the island, in metres")

@@ -1,5 +1,6 @@
 """Exercise the normal player wiring against a real terrain/graph pack."""
 
+import re
 from time import monotonic, sleep
 
 import numpy as np
@@ -45,10 +46,13 @@ def junction(island):
     return island
 
 
-def test_route_obeys_directions_signed_turn_and_node_access(junction):
+def test_route_obeys_directions_and_signed_turn(junction):
     graph = StreetGraph.discover(junction)
     router = Router(graph)
     source, through, forbidden = (1150, 1300), (1450, 1300), (1300, 1450)
+    point, tangent = router.spawn_near((1150, 1315))
+    np.testing.assert_allclose(point, source, atol=0.01)
+    np.testing.assert_allclose(tangent, (1, 0), atol=0.01)
     route = router.route(source, through)
     np.testing.assert_allclose(route[[0, -1]], [source, through], atol=0.01)
     assert router.route(source, forbidden) is None
@@ -56,10 +60,17 @@ def test_route_obeys_directions_signed_turn_and_node_access(junction):
     assert router.route(source, (1300, 1300)) is not None
     assert router.route(through, source) is None
     assert any(rule["status"] == "unresolved" for rule in graph.turn_rules)
-    graph.nodes["2"]["osm"] = {"access": "private"}
-    assert router.route(source, through) is None
-    graph.nodes["2"]["osm"]["motorcar"] = "yes"
-    assert router.route(source, through) is not None
+
+
+@pytest.mark.parametrize("override, permitted", [("", False), ('<tag k="motorcar" v="yes"/>', True)])
+def test_packed_node_motor_access(junction, override, permitted):
+    osm = junction / "streets.osm"
+    osm.write_text(re.sub(r'(<node id="2" [^>]*)/>',
+                          r'\1><tag k="access" v="private"/>' + override + '</node>', osm.read_text()))
+    pack_streets(osm, junction)
+    graph = StreetGraph.discover(junction)
+    route = Router(graph).route((1150, 1300), (1450, 1300))
+    assert (route is not None) == permitted
 
 
 class ElevatedSurface:
