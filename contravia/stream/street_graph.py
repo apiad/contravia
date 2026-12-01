@@ -6,13 +6,14 @@ import gzip
 import json
 import math
 import sqlite3
-from collections import defaultdict
+from collections import defaultdict, deque
 from collections.abc import Iterator
 from pathlib import Path
 
 from contravia.stream.street_store import (
     COARSE_WIDTH,
     SQLITE_MAGIC,
+    INDEXED_VERSIONS,
     VERSION,
     NodeRecords,
     Records,
@@ -37,12 +38,62 @@ MapEdge = tuple[int, tuple[tuple[float, float], ...], float, str | None, int, bo
 def _country_candidate(profile):
     tags = profile["osm"]
     return (tags["highway"].removesuffix("_link") in COUNTRY_CLASSES
-            or tags.get("junction") in {"roundabout", "circular"})
+            or tags["highway"] == "tertiary_link"
+            or tags.get("junction") in {"roundabout", "circular"}
+            or profile["structure"] in {"bridge", "tunnel"})
+
+def _country_refs(edges, profiles):
+    """Keep major roads and the connected secondary network between their mouths."""
+    major = set()
+    links = defaultdict(set)
+    for ref, edge in enumerate(edges, 1):
+        profile = profiles[edge["profile"]]
+        if profile["osm"]["highway"].removesuffix("_link") in PRIMARY_CLASSES:
+            major.add(ref)
+        elif not _country_candidate(profile):
+            continue
+        links[edge["a"]].add(ref)
+        links[edge["b"]].add(ref)
+
+    # Walk from the primary network, leaving detached secondary roads and rings out.
+    keep = set(major)
+    pending = deque(major)
+    visited = set()
+    while pending:
+        edge = edges[pending.popleft() - 1]
+        for node in (edge["a"], edge["b"]):
+            if node not in visited:
+                visited.add(node)
+                for ref in links[node] - keep:
+                    keep.add(ref)
+                    pending.append(ref)
+
+    # Remove dead-end secondary branches recursively. A self-loop at a
+    # connected roundabout contributes two mouths to its node.
+    leaves = deque(node for node in visited if len(links[node]) == 1)
+    while leaves:
+        node = leaves.popleft()
+        if len(links[node]) != 1:
+            continue
+        ref = next(iter(links[node]))
+        edge = edges[ref - 1]
+        if ref in major or edge["a"] == edge["b"]:
+            continue
+        keep.remove(ref)
+        for end in (edge["a"], edge["b"]):
+            links[end].remove(ref)
+            if len(links[end]) == 1:
+                leaves.append(end)
+    return keep
+
+
+def _map_layer(profile):
+    return profile["layer"] if profile["structure"] != "none" else 0
 
 
 def _map_edge(ref, edge, profile, start, end):
     points = tuple(tuple(point) for point in (start["xz"], *edge["knots"], end["xz"]))
-    return (ref, points, profile["width_m"], profile["osm"].get("surface"), profile["layer"],
+    return (ref, points, profile["width_m"], profile["osm"].get("surface"), _map_layer(profile),
             any(mouth not in (ref, -ref) for mouth in start["mouths"]),
             any(mouth not in (ref, -ref) for mouth in end["mouths"]))
 
@@ -94,7 +145,7 @@ class StreetGraph:
             if magic == SQLITE_MAGIC:
                 self._store = store = StreetStore(path)
                 data = store.manifest
-                if data["format"] != "CTG" or data["version"] != VERSION:
+                if data["format"] != "CTG" or data["version"] not in INDEXED_VERSIONS or data["version"] != store.version:
                     raise ValueError("unsupported format or version")
                 self._metadata(data)
                 counts = data["counts"]
@@ -235,8 +286,10 @@ class StreetGraph:
         if level < 0:
             raise ValueError("Street LOD must be nonnegative")
         country = level >= COUNTRY_LEVEL
-        if self._store is not None:
-            width = 0 if country else LOD_WIDTHS[min(level, len(LOD_WIDTHS) - 1)]
+        width = 0 if country else LOD_WIDTHS[min(level, len(LOD_WIDTHS) - 1)]
+        if self._store is not None and self._store.version == VERSION and (country or width >= COARSE_WIDTH):
+            yield from self._store.map_lines(bounds, width, country)
+        elif self._store is not None:
             for row in self._store.map_records(bounds, width, lambda p: not country or _country_candidate(p)):
                 yield _map_edge(*row)
         else:
@@ -333,7 +386,14 @@ def build(pbf: str | Path, path: str | Path) -> dict:
     with NamedTemporaryFile(dir=path.parent, delete=False) as temp:
         temporary = Path(temp.name)
     try:
-        write(temporary, data)
+        country = _country_refs(edges, data["profiles"])
+        def map_rows():
+            for ref, edge in enumerate(edges, 1):
+                profile = data["profiles"][edge["profile"]]
+                if ref in country or profile["width_m"] >= COARSE_WIDTH:
+                    yield _map_edge(ref, edge, profile, nodes[edge["a"]], nodes[edge["b"]])
+
+        write(temporary, data, country, map_rows())
         temporary.chmod(0o644)
         os.replace(temporary, path)
     finally:
