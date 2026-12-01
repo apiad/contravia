@@ -1,0 +1,323 @@
+"""Generate the streamed road top from the physical axes and shared street profiles."""
+
+from __future__ import annotations
+
+from collections import defaultdict
+from functools import lru_cache
+from itertools import pairwise
+from math import atan2, ceil, floor, pi, tan
+
+import numpy as np
+import shapely
+from manifoldx.streaming import MeshData
+
+from contravia.stream.street_section import REACH, Band, section
+
+STEP = 4.0
+GRADE_STEP = 20.0
+CLEARANCE = 0.10
+STRUCTURE_HEIGHT = 5.0
+HEIGHT_TILE = 25.0
+EPS = 1e-8
+
+
+def _expand(bounds, distance):
+    x, z, u, v = bounds
+    return x - distance, z - distance, u + distance, v + distance
+
+
+def _cross(a, b):
+    return a[..., 0] * b[..., 1] - a[..., 1] * b[..., 0]
+
+
+class StreetSurface:
+    """Supply node-local meshes and heights from one world-space road surface."""
+
+    def __init__(self, terrain, graph):
+        self.terrain = terrain
+        self.graph = graph
+        # The caches hold immutable results. functools serializes cache access, and
+        # a concurrent miss can safely compute the same result twice.
+        self._alignment = lru_cache(maxsize=1024)(graph.alignment)
+        self._section = lru_cache(maxsize=1024)(lambda ref: section(graph.profile(ref)))
+        self._junction = lru_cache(maxsize=512)(self._make_junction)
+        self._height_tile = lru_cache(maxsize=64)(self._build_height_tile)
+
+    def _layer(self, ref):
+        profile = self.graph.profile(ref)
+        structure = profile["structure"]
+        if structure == "none":
+            return 0
+        layer = profile["layer"]
+        return max(1, layer) if structure == "bridge" else min(-1, layer)
+
+    def _cut(self, ref):
+        edge = self.graph.edge(ref)
+        return self._junction(edge["a" if ref > 0 else "b"])[0].get(ref, 0.0)
+
+    def _make_junction(self, node_id):
+        """Allocate trim per mouth and construct separate crossings for each grade."""
+        node = self.graph.nodes[node_id]
+        center = np.asarray(node["xz"])
+        by_level = defaultdict(list)
+        for ref in node["mouths"]:
+            curve = self._alignment(abs(ref))
+            if curve.length <= EPS:
+                continue
+            _, tangent = curve.sample([0 if ref > 0 else curve.length])
+            outward = tangent[0] if ref > 0 else -tangent[0]
+            bands, color = self._section(abs(ref))
+            by_level[self._layer(ref)].append((atan2(outward[1], outward[0]), ref, bands, color))
+        cuts, patches = {}, []
+        for layer, mouths in by_level.items():
+            if len(mouths) < 2:
+                continue
+            mouths.sort(key=lambda mouth: mouth[:2])
+            ends = []
+            for i, (angle, ref, bands, color) in enumerate(mouths):
+                before = (angle - mouths[i - 1][0]) % (2 * pi)
+                after = (mouths[(i + 1) % len(mouths)][0] - angle) % (2 * pi)
+                curve = self._alignment(abs(ref))
+                width = max(abs(bands[0].left), bands[-1].right)
+                gap = max(0.35, min(pi / 2, before, after))
+                # Both ends together may consume at most 60% of a physical link.
+                cut = min(curve.length * 0.30, REACH, width / tan(gap / 2))
+                cuts[ref] = cut
+                edge_end = cut if ref > 0 else curve.length - cut
+                position, tangent = curve.sample([edge_end])
+                normal = np.array([-tangent[0, 1], tangent[0, 0]])
+                left = position[0] + normal * bands[0].left
+                right = position[0] + normal * bands[-1].right
+                if ref < 0:
+                    left, right = right, left
+                patches.append((Polygon((center, left, right)), color, layer, None))
+                ring = self.graph.profile(ref)["osm"].get("junction") in {"roundabout", "circular"}
+                ends.append((angle, left, right, color, ring))
+            for (angle, _, right, color, ring), (next_angle, left, _, _, next_ring) in pairwise(ends + ends[:1]):
+                gap = (next_angle - angle) % (2 * pi)
+                if EPS < gap < 0.75 * pi and not (ring and next_ring):
+                    patches.append((Polygon((center, right, left)), color, layer, None))
+        return cuts, tuple(patches)
+
+    def _ribbon(self, ref, bounds, detailed):
+        """Sweep full station intervals before clipping, including the outermost bands."""
+        curve = self._alignment(ref)
+        if curve.length <= EPS:
+            return []
+        bands, road = self._section(ref)
+        start, end = self._cut(ref), curve.length - self._cut(-ref)
+        reach = max(abs(bands[0].left), bands[-1].right)
+        steps = []
+        for a, b in curve.spans(_expand(bounds, reach + STEP)):
+            a = max(start, floor(a / STEP) * STEP)
+            b = min(end, ceil(b / STEP) * STEP)
+            if a < b:
+                if steps and steps[-1][1] >= a:
+                    steps[-1] = (steps[-1][0], max(steps[-1][1], b))
+                else:
+                    steps.append((a, b))
+        layer = self._layer(ref)
+        result = []
+        for a, b in steps:
+            stations = np.asarray(curve.stations(STEP, a, b))
+            points, tangents = curve.sample(stations)
+            normal = np.stack((-tangents[:, 1], tangents[:, 0]), axis=1)
+            if not detailed:
+                reduced = []
+                for band in bands:
+                    if not band.rise and reduced and not reduced[-1].rise:
+                        reduced[-1] = Band(reduced[-1].left, band.right, road)
+                    else:
+                        reduced.append(Band(band.left, band.right, road, band.rise))
+                draw_bands = reduced
+            else:
+                draw_bands = bands
+            faded = np.clip(np.minimum(stations - start, end - stations) / STEP, 0, 1)
+            rows = np.arange(len(points) - 1)[:, None] + [0, 1, 1, 0]
+            for band in draw_bands:
+                sides = points[:, None] + normal[:, None] * np.asarray([band.left, band.right])[None, :, None]
+                quads = sides[rows, [0, 0, 1, 1]]
+                if not band.rise:
+                    for i, quad in enumerate(shapely.polygons(quads)):
+                        color = band.color
+                        if band.marking and (stations[i] < start + STEP or stations[i + 1] > end - STEP
+                                             or floor(stations[i] / STEP) % 2):
+                            color = road
+                        result.append((quad, color, layer, None))
+                    continue
+                # A nonplanar sweep has two affine patches. Keep their common
+                # station edge at one height even as the tangent rotates.
+                for corners in ([0, 1, 2], [0, 2, 3]):
+                    triangles = quads[:, corners]
+                    delta = triangles[:, 1:] - triangles[:, :1]
+                    dz = band.rise * faded[rows[:, corners]]
+                    valid = abs(_cross(delta[:, 0], delta[:, 1])) > EPS
+                    gradient = np.linalg.solve(delta[valid], (dz[valid, 1:] - dz[valid, :1])[..., None])[..., 0]
+                    base = dz[valid, 0] - np.sum(gradient * triangles[valid, 0], axis=1)
+                    result.extend((poly, band.color, layer, (g, h))
+                                  for poly, g, h in zip(shapely.polygons(triangles[valid]), gradient, base))
+        return result
+
+    def _pieces(self, bounds, level):
+        refs = self.graph.query(_expand(bounds, REACH * 2), level)
+        patches = []
+        nodes = set()
+        for ref in refs:
+            edge = self.graph.edge(ref)
+            nodes.update((edge["a"], edge["b"]))
+            patches.extend(self._ribbon(ref, bounds, detailed=level == 0))
+        for node in sorted(nodes):
+            x, z = self.graph.nodes[node]["xz"]
+            x0, z0, x1, z1 = _expand(bounds, REACH * 2)
+            if x0 <= x <= x1 and z0 <= z <= z1:
+                patches.extend(self._junction(node)[1])
+        return patches
+
+    def _triangles(self, bounds, level):
+        """Assign same-grade overlaps once, then cut on the shared terrain planes."""
+        pieces = self._pieces(bounds, level)
+        if not pieces:
+            return np.empty((0, 3, 3)), np.empty((0, 3))
+        geometries = np.asarray([piece[0] for piece in pieces])
+        geometries = shapely.make_valid(geometries)
+        geometries = shapely.intersection(geometries, shapely.box(*bounds))
+        layers = np.asarray([piece[2] for piece in pieces])
+        left, right = shapely.STRtree(geometries).query(geometries, predicate="intersects")
+        keep = (left > right) & (layers[left] == layers[right])
+        left, right = left[keep], right[keep]
+        # Adjacent strips share their exact boundary. Only subtract intersections
+        # of interiors, including a tight inner bend folded over itself.
+        meet = shapely.relate_pattern(geometries[left], geometries[right], "2********")
+        overlaps = defaultdict(list)
+        for i, j in zip(left[meet], right[meet]):
+            overlaps[i].append(j)
+        for i, previous in overlaps.items():
+            geometries[i] = geometries[i].difference(shapely.union_all(geometries[previous]))
+
+        geometries, owners = _parts(geometries, np.arange(len(geometries)))
+        if not len(geometries):
+            return np.empty((0, 3, 3)), np.empty((0, 3))
+        geometries, cells, owners = _grade_parts(geometries, owners)
+        parts, parents = shapely.get_parts(shapely.constrained_delaunay_triangles(geometries), return_index=True)
+        if not len(parts):
+            return np.empty((0, 3, 3)), np.empty((0, 3))
+        xz = shapely.get_coordinates(parts).reshape(-1, 4, 2)[:, :3]
+        valid = abs(_cross(xz[:, 1] - xz[:, 0], xz[:, 2] - xz[:, 0])) > EPS
+        xz, parents = xz[valid], parents[valid]
+        if not len(xz):
+            return np.empty((0, 3, 3)), np.empty((0, 3))
+        owners = owners[parents]
+        y = self._grade(xz, cells[parents]) + layers[owners, None] * STRUCTURE_HEIGHT
+        rises = np.asarray([(*piece[3][0], piece[3][1]) if piece[3] is not None else (0, 0, 0) for piece in pieces])
+        y += np.sum(xz * rises[owners, None, :2], axis=-1) + rises[owners, None, 2]
+        colors = np.asarray([piece[1] for piece in pieces])
+        return np.stack((xz[..., 0], y, xz[..., 1]), axis=-1), colors[owners]
+
+    def _grade(self, xz, cells):
+        # Split the grid on u+v=1. Each generated triangle stays on one plane of
+        # this common field, including triangles clipped at a cell/LOD boundary.
+        offsets = np.array([[0, 0], [1, 0], [0, 1], [1, 1]])
+        unique, index = np.unique((cells[:, None] + offsets).reshape(-1, 2), axis=0, return_inverse=True)
+        samples = np.empty(len(unique))
+        # Sample in compact windows even when a coarse LOD cell spans a province.
+        groups = np.floor_divide(unique, 32)
+        order = np.lexsort((groups[:, 1], groups[:, 0]))
+        boundaries = np.flatnonzero(np.any(np.diff(groups[order], axis=0), axis=1)) + 1
+        for group in np.split(order, boundaries):
+            points = unique[group] * GRADE_STEP
+            samples[group] = self.terrain.height(points[:, 0], points[:, 1])
+        a, b, c, d = samples[index].reshape(-1, 4).T[:, :, None]
+        u, v = np.moveaxis(xz / GRADE_STEP - cells[:, None], -1, 0)
+        return np.where(u + v <= 1, a + u * (b - a) + v * (c - a),
+                        d + (1 - u) * (c - d) + (1 - v) * (b - d)) + CLEARANCE
+
+    def mesh(self, level, a, b):
+        """Return triangles with node-local x/z and absolute y."""
+        x, z, side = self.terrain.node_box(level, a, b)
+        triangles, colors = self._triangles((x, z, x + side, z + side), level)
+        if not len(triangles):
+            return None
+        normals = np.cross(triangles[:, 1] - triangles[:, 0], triangles[:, 2] - triangles[:, 0])
+        flip = normals[:, 1] < 0
+        triangles[flip] = triangles[flip][:, [0, 2, 1]]
+        normals[flip] *= -1
+        normals /= np.linalg.norm(normals, axis=1)[:, None]
+        positions = (triangles - [x, 0, z]).reshape(-1, 3).astype(np.float32)
+        return MeshData(positions, np.repeat(normals, 3, axis=0).astype(np.float32),
+                        np.repeat(colors, 3, axis=0).astype(np.float32),
+                        np.arange(len(positions), dtype=np.uint32))
+
+    def _build_height_tile(self, a, b):
+        x, z = a * HEIGHT_TILE, b * HEIGHT_TILE
+        return self._triangles((x, z, x + HEIGHT_TILE, z + HEIGHT_TILE), 0)[0]
+
+    def height(self, x, z, near=None):
+        """Sample the rendered top, preferring the closest deck to a vertical hint."""
+        x, z = np.broadcast_arrays(np.asarray(x, dtype=float), np.asarray(z, dtype=float))
+        hints = None if near is None else np.broadcast_to(near, x.shape)
+        result = np.empty(x.shape, dtype=float)
+        misses = np.ones(x.shape, dtype=bool)
+        for i in np.ndindex(x.shape):
+            p = np.array([x[i], z[i]])
+            if not np.all(np.isfinite(p)):
+                continue
+            a, b = np.floor(p / HEIGHT_TILE).astype(int)
+            heights = _hits(self._height_tile(a, b), p)
+            # At a tile edge, an outer road boundary can belong only to the
+            # preceding tile. Check it if the primary tile has no triangle.
+            if not len(heights):
+                xs = (a, a - 1) if p[0] == a * HEIGHT_TILE else (a,)
+                zs = (b, b - 1) if p[1] == b * HEIGHT_TILE else (b,)
+                heights = np.concatenate([_hits(self._height_tile(u, v), p) for u in xs for v in zs])
+            if len(heights):
+                hint = hints[i] if hints is not None else np.inf
+                result[i] = heights[np.argmin(np.abs(heights - hint))] if np.isfinite(hint) else max(heights)
+                misses[i] = False
+        if np.any(misses):
+            hint = None if hints is None else hints[misses]
+            result[misses] = self.terrain.height(x[misses], z[misses], near=hint)
+        return result.item() if result.ndim == 0 else result
+
+
+Polygon = shapely.Polygon
+
+
+def _parts(geometries, owners):
+    # A repaired or clipped polygon can split or have line-only contacts.
+    for _ in range(2):
+        geometries, indexes = shapely.get_parts(geometries, return_index=True)
+        owners = owners[indexes]
+    keep = (shapely.get_type_id(geometries) == shapely.GeometryType.POLYGON) & (shapely.area(geometries) > EPS)
+    return geometries[keep], owners[keep]
+
+
+def _grade_parts(polygons, owners):
+    grid = GRADE_STEP
+    bounds = shapely.bounds(polygons) / grid
+    lower = np.floor(bounds[:, :2]).astype(int)
+    upper = np.ceil(bounds[:, 2:]).astype(int)
+    cells, indexes = [], []
+    for i, ((a, b), (u, v)) in enumerate(zip(lower, upper)):
+        for x in range(a, u):
+            for z in range(b, v):
+                cells.append((x, z))
+                indexes.append(i)
+    cells, indexes = np.asarray(cells), np.asarray(indexes)
+    corners = np.array([[[1, 0], [0, 1], [0, 0]], [[1, 0], [0, 1], [1, 1]]])
+    planes = shapely.polygons(((cells[:, None, None] + corners) * grid).reshape(-1, 3, 2))
+    parts = shapely.intersection(polygons[np.repeat(indexes, 2)], planes)
+    parts, fragments = _parts(parts, np.arange(len(parts)))
+    return parts, cells[fragments // 2], owners[indexes[fragments // 2]]
+
+
+def _hits(triangles, point):
+    if not len(triangles):
+        return np.empty(0)
+    xz = triangles[..., [0, 2]]
+    p, q, r = np.moveaxis(xz, 1, 0)
+    area = _cross(q - p, r - p)
+    u = _cross(point - p, r - p) / area
+    v = _cross(q - p, point - p) / area
+    inside = (u >= -EPS) & (v >= -EPS) & (u + v <= 1 + EPS)
+    a, b, c = triangles[inside, :, 1].T
+    return a + u[inside] * (b - a) + v[inside] * (c - a)

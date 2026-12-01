@@ -1,0 +1,179 @@
+"""Verify the world-space street top through meshes and the driving height API."""
+
+import os
+from concurrent.futures import ThreadPoolExecutor
+from math import cos, radians, sin
+from pathlib import Path
+
+import numpy as np
+import pytest
+import shapely
+
+from contravia.street_alignment import Alignment
+from contravia.stream.streets import StreetSurface, _hits
+
+
+class Ground:
+    cell = 20
+    origin = (0, 0)
+
+    def node_box(self, level, a, b):
+        side = self.cell * (1 << level)
+        return a * side, b * side, side
+
+    def height(self, x, z, near=None):
+        return 2 + np.asarray(x) * 0.02 + np.asarray(z) * 0.01 + np.asarray(x) * np.asarray(z) * 0.0007
+
+
+class Graph:
+    """A small in-memory graph implementing the same signed mouth contract."""
+
+    def __init__(self, nodes, lines):
+        self.nodes = {str(i): {"xz": p, "mouths": []} for i, p in enumerate(nodes)}
+        self.lines = {}
+        for ref, (i, j, knots, tags) in enumerate(lines, 1):
+            tags = dict(tags)
+            width = tags.pop("width", 8)
+            layer = tags.pop("layer", 0)
+            structure = "bridge" if layer > 0 else "tunnel" if layer < 0 else "none"
+            osm = {"highway": "secondary", "shoulder": "no", **tags}
+            profile = dict(width_m=width, lanes_forward_osm=None, lanes_backward_osm=None, lanes_osm=None,
+                           lanes_forward=1, lanes_backward=1, structure=structure, layer=layer, osm=osm)
+            self.lines[ref] = ({"a": str(i), "b": str(j)}, Alignment([nodes[i], *knots, nodes[j]]), profile)
+            self.nodes[str(i)]["mouths"].append(ref)
+            self.nodes[str(j)]["mouths"].append(-ref)
+
+    def alignment(self, ref):
+        return self.lines[abs(ref)][1]
+
+    def edge(self, ref):
+        return self.lines[abs(ref)][0]
+
+    def profile(self, ref):
+        return self.lines[abs(ref)][2]
+
+    def query(self, bounds, level):
+        return tuple(self.lines)
+
+
+def triangles(surface, level, a, b):
+    mesh = surface.mesh(level, a, b)
+    assert mesh is not None
+    assert np.isfinite(mesh.normals).all()
+    assert (mesh.normals[:, 1] > 0).all()
+    x, z, _ = surface.terrain.node_box(level, a, b)
+    return mesh.positions[mesh.indices].reshape(-1, 3, 3).astype(float) + [x, 0, z]
+
+
+def assert_single_ownership(mesh):
+    polys = shapely.polygons(mesh[..., [0, 2]])
+    assert sum(shapely.area(polys)) == pytest.approx(shapely.union_all(polys).area, abs=1e-4)
+
+
+@pytest.mark.parametrize("fine, coarse, border", [(0, 0, 20), (0, 1, 40), (1, 2, 80)])
+def test_shared_border_at_multiple_lods(fine, coarse, border):
+    graph = Graph([(0, 12), (130, 9)], [(0, 1, [(24, 16), (39, 12), (80, 14)], {})])
+    surface = StreetSurface(Ground(), graph)
+    left = triangles(surface, fine, border // (20 << fine) - 1, 0)
+    right = triangles(surface, coarse, border // (20 << coarse), 0)
+    matched = 0
+    for z in np.arange(5, 23, 0.05):
+        a = _hits(left, (border, z))
+        b = _hits(right, (border, z))
+        assert bool(len(a)) == bool(len(b))
+        if len(a):
+            matched += 1
+            assert np.max(abs(a - b[0])) < 0.001
+            assert surface.height(border, z) == pytest.approx(a[0], abs=0.001)
+    assert matched > 100
+
+
+@pytest.mark.parametrize("angles", [(0, 90, 180), (0, 90, 180, 270), (8, 63, 180, 240),
+                                     (11, 34, 141, 230, 327), (8, 15, 73, 176, 230, 300)])
+def test_ordered_intersections_have_one_continuous_top(angles):
+    center = (20, 20)
+    nodes = [center] + [(20 + 55 * cos(radians(a)), 20 + 55 * sin(radians(a))) for a in angles]
+    surface = StreetSurface(Ground(), Graph(nodes, [(0, i, [], {}) for i in range(1, len(nodes))]))
+    assert_single_ownership(triangles(surface, 2, 0, 0))
+    for ref in range(1, len(nodes)):
+        curve = surface.graph.alignment(ref)
+        s = surface._cut(ref)
+        xz, _ = curve.sample([s - 0.001, s, s + 0.001])
+        y = surface.height(*xz.T)
+        assert np.max(abs(np.diff(y))) < 0.001
+        assert np.all(y > Ground().height(*xz.T))
+    assert surface.height(*center) == pytest.approx(Ground().height(*center) + 0.1)
+
+
+def test_detached_carriageways_cross_via_a_distinct_link():
+    graph = Graph([(5, 12), (20, 12), (55, 12), (5, 43), (20, 43), (55, 43), (20, 5), (20, 55)],
+                  [(0, 1, [], {}), (1, 2, [], {}), (3, 4, [], {}), (4, 5, [], {}),
+                   (6, 1, [], {}), (1, 4, [], {}), (4, 7, [], {})])
+    surface = StreetSurface(Ground(), graph)
+    assert_single_ownership(triangles(surface, 2, 0, 0))
+    assert surface.height(20, 25) > Ground().height(20, 25)
+    assert surface.height(37, 25) == Ground().height(37, 25)
+
+
+def test_ring_keeps_its_island_and_joins_the_access():
+    from math import tau
+
+    ring = [(40 + 25 * cos(i * tau / 8), 40 + 25 * sin(i * tau / 8)) for i in range(8)]
+    graph = Graph([*ring, (95, 40)], [(i, (i + 1) % 8, [], {"junction": "roundabout"}) for i in range(8)]
+                  + [(0, 8, [], {})])
+    surface = StreetSurface(Ground(), graph)
+    assert_single_ownership(triangles(surface, 3, 0, 0))
+    assert surface.height(40, 40) == Ground().height(40, 40)
+    assert surface.height(65, 40) > Ground().height(65, 40)
+    assert surface.height(95, 40) > Ground().height(95, 40)
+    assert surface.height(95.01, 40) == Ground().height(95.01, 40)
+
+
+def test_height_selects_a_deck_and_can_sample_arrays_in_parallel():
+    graph = Graph([(0, 10), (40, 10), (20, 0), (20, 40), (20, 0), (20, 40)],
+                  [(0, 1, [], {}), (2, 3, [], {"layer": 1}), (4, 5, [], {"layer": -1})])
+    surface = StreetSurface(Ground(), graph)
+    ground = Ground().height(20, 10)
+    with ThreadPoolExecutor(max_workers=3) as pool:
+        result = list(pool.map(lambda y: surface.height(20, 10, near=ground + y), [-5, 0, 5]))
+    np.testing.assert_allclose(result, ground + np.array([-4.9, 0.1, 5.1]))
+    assert surface.height(20, 10) == pytest.approx(result[-1])
+    np.testing.assert_allclose(surface.height([[20], [60]], [10, 12], near=ground),
+                               [np.array([surface.height(20, z, near=ground) for z in [10, 12]]),
+                                Ground().height(60, np.array([10, 12]))])
+
+
+def test_wide_bands_enter_cells_with_no_centerline():
+    graph = Graph([(2, 12), (2, 76)], [(0, 1, [], {"width": 42, "sidewalk": "both"})])
+    surface = StreetSurface(Ground(), graph)
+    mesh = triangles(surface, 0, 1, 2)
+    assert _hits(mesh, (21, 43)).size
+    assert surface.height(21, 43) == pytest.approx(_hits(mesh, (21, 43))[0], abs=0.001)
+    assert surface.height(30, 43) == Ground().height(30, 43)
+
+
+def test_varadero_six_mouth_crossing_preserves_the_real_short_link():
+    from contravia.stream.world import Terrain
+
+    path = os.environ.get("CONTRAVIA_STREET_PILOT")
+    if not path:
+        pytest.skip("Set CONTRAVIA_STREET_PILOT to the folder containing island.ctr and streets.ctg")
+    ground = Terrain(Path(path) / "island.ctr")
+    try:
+        graph = ground.streets
+        surface = StreetSurface(ground, graph)
+        mouths = graph.nodes["353819520"]["mouths"]
+        assert len(mouths) == 6
+        ref = min(mouths, key=lambda ref: graph.alignment(ref).length)
+        curve = graph.alignment(ref)
+        assert curve.length == pytest.approx(5.81, abs=0.01)
+        assert curve.length - surface._cut(ref) - surface._cut(-ref) > 2
+        points, _ = curve.sample(np.linspace(0, curve.length, 121))
+        cells = np.floor(points / ground.cell - ground.origin).astype(int)
+        meshes = {(a, b): triangles(surface, 0, a, b) for a, b in set(map(tuple, cells))}
+        ys = surface.height(*points.T)
+        for p, y, (a, b) in zip(points, ys, cells):
+            assert min(abs(_hits(meshes[a, b], p) - y)) < 0.001
+        assert np.max(abs(np.diff(ys))) < 0.05
+    finally:
+        ground.close()
