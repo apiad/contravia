@@ -1,6 +1,6 @@
 """The night sky's packing and where its stars land."""
 
-from datetime import datetime
+from datetime import UTC, datetime
 
 import numpy as np
 
@@ -18,7 +18,7 @@ def test_red_stars_get_higher_bins():
 
 
 def test_betelgeuse_stands_in_the_east_on_a_november_night():
-    when = datetime(2026, 11, 15, 23, 0)
+    when = datetime(2026, 11, 16, 4, 0, tzinfo=UTC)
     v, values, _, _ = load_points(when)
     kind, mag = unpack(values)
     d = v @ sky.equatorial_to_local(when).T
