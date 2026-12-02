@@ -563,6 +563,20 @@ def test_compound_junction_keeps_the_short_link_and_service_destination():
     for ref, edge in enumerate(edges, 1):
         _, alignment, profile = graph.lines[ref]
         graph.lines[ref] = edge, alignment, profile
+    surface = StreetSurface(Ground(), graph)
+    assert surface.ground_corridor_boundary(1) is None
+    assert surface.ground_junction_boundary("1") is None
+    owner, rings, approaches = surface.ground_junction_boundary("0")
+    assert owner == "0" and rings
+    for polygon in rings:
+        assert shapely.LinearRing(polygon[0][:, [0, 2]]).is_ccw
+    for _, ref, station, mouth, _ in approaches:
+        ident, (left, right) = surface.ground_corridor_boundary(ref)
+        assert ident == abs(ref)
+        ends = np.stack((left[0], right[-1])) if ref > 0 else np.stack((right[0], left[-1]))
+        np.testing.assert_allclose(ends[:, 0], station, atol=0.001)
+        np.testing.assert_allclose(ends[:, 1:], mouth, atol=0.001)
+
     router = Router(graph)
     route = router.route((-30, 0), (32, 0))
     assert route is not None

@@ -486,6 +486,63 @@ class StreetSurface:
             edges.append(np.column_stack((stations, points[:, 0], y, points[:, 1])))
         return edges[0], edges[1][::-1]
 
+    def ground_corridor_boundary(self, ref):
+        """Return ground-facing corridor sides, keyed by source edge and global station."""
+        ref = abs(ref)
+        edge = self._edge(ref)
+        if self._layer(ref) or "compound_owner" in edge:
+            return None
+        return ref, self.corridor_boundaries(ref)
+
+    def ground_junction_boundary(self, node_id):
+        """Return the packed ground rings and the mouth edges shared with corridors.
+
+        Rings are ordered with the road to the left on exterior and hole
+        boundaries. Mouths describe where the ring meets another packed piece.
+        A compound boundary is emitted only by its owner.
+        """
+        if not self._packed:
+            raise ValueError("Junction boundaries require a normalized street pack")
+        node = self.graph.nodes[node_id]
+        owner = node.get("compound_owner")
+        if owner is not None and owner != node_id:
+            return None
+        junction = node.get("junction")
+        if not junction:
+            return None
+        compound = node.get("compound")
+        if compound:
+            exterior = [(ident, row) for ident, ref in compound["external_mouths"]
+                        for row in self.graph.nodes[ident]["junction"]["mouths"] if row[0] == ref]
+            packed_rings = compound["boundaries"]
+        else:
+            exterior = [(node_id, mouth) for mouth in junction["mouths"]]
+            packed_rings = junction["boundaries"]
+        if any(self._layer(row[0]) for _, row in exterior):
+            return None
+
+        refs = {row[0] for _, row in exterior}
+        if compound:
+            refs.update(link[0] for link in compound["internal_links"])
+        ramps = any(any(self._grade_ramp(ref, self._alignment(ref).length)[:2]) for ref in refs)
+
+        def xyz(points, mouth=None):
+            points = np.asarray(points, dtype=float)
+            x, z = points.T
+            grade = self.grade_at(points)
+            if mouth is not None:
+                ref, station = mouth
+                grade = self.route_height(ref, np.full(len(points), station), points)
+            elif ramps:
+                grade = self.height(x, z, near=grade)
+            return np.column_stack((x, grade, z))
+
+        rings = tuple(tuple(xyz(ring) for ring in polygon) for polygon in packed_rings)
+        mouths = tuple((ident, ref, station, xyz([left, right], (ref, station)),
+                        self.graph.nodes[ident].get("osm", {}))
+                       for ident, (ref, _, station, _, left, right) in exterior)
+        return node_id, rings, mouths
+
     def _build_height_tile(self, a, b):
         x, z = a * HEIGHT_TILE, b * HEIGHT_TILE
         triangles, _ = self._triangles((x, z, x + HEIGHT_TILE, z + HEIGHT_TILE), 0, contact=True)
