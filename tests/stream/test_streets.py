@@ -701,3 +701,25 @@ def test_packed_projected_crossing_does_not_invent_a_turn_between_levels():
     surface = StreetSurface(Ground(), graph)
     assert surface.ground_corridor_boundary(1) is not None
     assert surface.ground_corridor_boundary(2) is None
+
+
+def test_reservation_retries_with_unequal_tangent_arms_on_a_skew_service_crossing():
+    from contravia.stream.road_network import resolve_junction
+    from contravia.stream.road_validation import stock_car
+
+    graph = Graph([(0, 0), (17.83, 23.78), (-9.44, -12.62), (-3.62, 2.55), (37.57, -26.32)], [
+        (1, 0, [], {"highway": "service", "width": 4}),
+        (0, 2, [], {"highway": "service", "width": 4}),
+        (3, 0, [], {"highway": "service", "width": 4}),
+        (0, 4, [], {"highway": "service", "width": 4}),
+    ])
+    profiles = [graph.profile(ref) for ref in graph.lines]
+    for profile in profiles[:2]:
+        profile.update(lanes_forward=1, lanes_backward=0, lanes_osm=1)
+    edges = [dict(graph.edge(ref), knots=[], profile=ref - 1) for ref in graph.lines]
+    junction = resolve_junction(graph.nodes["0"], edges, profiles, graph.nodes, vehicle=stock_car())
+
+    move, = (move for move in junction["movements"] if move[:4] == (-4, 0, 2, 0))
+    assert move[6] is None
+    p, q, r, s = np.asarray(move[4])
+    assert np.linalg.norm(q - p) != pytest.approx(np.linalg.norm(s - r))

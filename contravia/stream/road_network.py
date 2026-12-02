@@ -160,7 +160,8 @@ def _resolve_junction(node, edges, profiles, nodes, rules, vehicle, *, extra=0.0
     elif extensions:
         clearance = shapely.union_all([area, *shapely.polygons(extensions)]).buffer(0.001)
         shapely.prepare(clearance)
-    movements = _movements(node, mouths, lane_ends, rules or {}, clearance, vehicle)
+    movements = _movements(node, mouths, lane_ends, rules or {}, clearance, vehicle,
+                           retry_tangents=bool(extra))
     result = {"mouths": ends, "triangles": triangles, "boundaries": boundaries, "movements": movements}
     if transition is not None:
         result["transition"] = transition
@@ -207,10 +208,13 @@ def _turn(before, after):
     return {side, f"slight_{side}", f"sharp_{side}", f"merge_to_{side}"}
 
 
-def _movements(node, mouths, lane_ends, rules, clearance, vehicle, vehicle_class="motorcar"):
+def _movements(node, mouths, lane_ends, rules, clearance, vehicle, vehicle_class="motorcar", *, retry_tangents=False):
     if not _allows_node(node, vehicle_class) or not fits_posted_limits(node.get("osm", {}), vehicle):
         return []
     movements = []
+    handles = ((1, 1), (1.35, 1.35), (0.75, 0.75))
+    if retry_tangents:
+        handles += ((1, 1.5), (1.5, 1))
     boundary = shapely.boundary(clearance) if vehicle is not None else None
     if boundary is not None:
         shapely.prepare(boundary)
@@ -243,9 +247,9 @@ def _movements(node, mouths, lane_ends, rules, clearance, vehicle, vehicle_class
                 if handle <= EPS:
                     continue
                 reason = None
-                for factor in (1, 1.35, 0.75):
-                    arm = factor * handle
-                    controls = [start, start + before * arm, finish - after * arm, finish]
+                for entry, exit in handles:
+                    controls = [start, start + before * (entry * handle),
+                                finish - after * (exit * handle), finish]
                     if vehicle is None:
                         break
                     reason = check_movement(controls, clearance, vehicle, boundary=boundary)
@@ -451,7 +455,8 @@ def _pack_vehicle_classes(data, class_envelopes):
             eligible = {}
             for name, envelope in class_envelopes.items():
                 moves = _movements(current, mouths, lane_ends, rules[name].get(member, {}),
-                                   clearance, envelope, name)
+                                   clearance, envelope, name,
+                                   retry_tangents=bool(junction.get("extra_reserve_m")))
                 allowed = [move for move in moves if move[6] is None]
                 statistics[name]["eligible"] += len(allowed)
                 statistics[name].update(move[6] for move in moves if move[6] is not None)
