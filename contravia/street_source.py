@@ -211,6 +211,15 @@ def _via_way_paths(sequence, starts, enter, departures):
     return []
 
 
+# These edits replaced the via node on both member ways in the same OSM
+# changeset that removed it from the relation. Keep the raw relation in the
+# pack, and use the replacement only while its restriction and members match.
+_VIA_NODE_REPLACEMENTS = {
+    13042070: ("only_right_turn", 132558259, 450135908, 13338706906, 175244276),
+    13119033: ("only_straight_on", 370807310, 44456815, 13596123945, 179000481),
+}
+
+
 def movement_rules(edges, profiles, restrictions):
     """Signed one-based edge references. Preserve unsupported relations for review."""
     incoming, outgoing = defaultdict(list), defaultdict(list)
@@ -243,6 +252,15 @@ def movement_rules(edges, profiles, restrictions):
         via = [str(n) for role, ty, n in members if (role, ty) == ("via", "n")]
         kind = tags.get("restriction", "")
         roles = {role for role, _, _ in members}
+        replacement = _VIA_NODE_REPLACEMENTS.get(rel["id"])
+        if replacement is not None and len(members) == 2:
+            expected_kind, expected_from, expected_to, node, changeset = replacement
+            if (tags == {"type": "restriction", "restriction": expected_kind}
+                    and frm == [expected_from] and to == [expected_to]
+                    and len(incoming[str(node), expected_from]) == 1
+                    and len(outgoing[str(node), expected_to]) == 1):
+                via = [str(node)]
+                rule["via_node_replacement"] = {"node": node, "changeset": changeset}
         if not {"from", "via", "to"} <= roles:
             rule["reason"] = "incomplete_members"
         elif any(role == "via" and ty == "w" for role, ty, _ in members):
@@ -265,7 +283,7 @@ def movement_rules(edges, profiles, restrictions):
             else:
                 rule["reason"] = "disconnected_or_unresolved_via_way"
         if (
-            len(members) == 3
+            (len(members) == 3 or "via_node_replacement" in rule)
             and len(frm) == len(to) == len(via) == 1
             and private_motorcar
             and not any(k.startswith("restriction:") for k in tags)

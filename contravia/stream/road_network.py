@@ -12,8 +12,8 @@ from contravia.stream.routing import _allows_node, _allows_profile, _excepted
 from contravia.stream.street_section import REACH, SURFACE_STEP, lane_offsets, packed_section
 from contravia.street_alignment import Alignment
 
-RULES_VERSION = 4
-READABLE_RULES = (1, 2, 3, RULES_VERSION)
+RULES_VERSION = 5
+READABLE_RULES = (1, 2, 3, 4, RULES_VERSION)
 EPS = 1e-6
 THROUGH_ANGLE = pi / 6
 MAX_COMPOUND_NODES = 8
@@ -70,7 +70,8 @@ def resolve_junction(node, edges, profiles, nodes, rules=None, vehicle=None, *, 
     return result
 
 
-def _resolve_junction(node, edges, profiles, nodes, rules, vehicle, *, extra=0.0, shared_clearance=None, demands=None):
+def _resolve_junction(node, edges, profiles, nodes, rules, vehicle, *, extra=0.0, shared_clearance=None,
+                      demands=None, ring_retry=False):
     """Return ordered mouths and footprint triangles with mouth-height references."""
     if len(node["mouths"]) < 2:
         return None
@@ -86,12 +87,13 @@ def _resolve_junction(node, edges, profiles, nodes, rules, vehicle, *, extra=0.0
         width = max(abs(bands[0].left), bands[-1].right)
         gap = max(0.35, min(pi / 2, before, after))
         reserve = width / tan(gap / 2)
-        if vehicle is not None and (len(mouths) > 2 or extra) and profile["structure"] == "none":
-            reserve = max(reserve, vehicle.minimum_radius + vehicle.front + extra)
+        arm_extra = 0 if ring_retry and _is_ring(profile) else extra
+        if vehicle is not None and (len(mouths) > 2 or arm_extra) and profile["structure"] == "none":
+            reserve = max(reserve, vehicle.minimum_radius + vehicle.front + arm_extra)
         if plan is not None:
             reserve = max(reserve, plan[0][i])
         cap = curve.length * 0.30
-        if extra:
+        if arm_extra:
             # Keep a real road section between the mouths, even when both
             # junctions take their longest permitted reservation.
             cap = max(cap, (curve.length - 2) * 0.40)
@@ -208,13 +210,16 @@ def _turn(before, after):
     return {side, f"slight_{side}", f"sharp_{side}", f"merge_to_{side}"}
 
 
-def _movements(node, mouths, lane_ends, rules, clearance, vehicle, vehicle_class="motorcar", *, retry_tangents=False):
+def _movements(node, mouths, lane_ends, rules, clearance, vehicle, vehicle_class="motorcar", *,
+               retry_tangents=False, ring_retry=False):
     if not _allows_node(node, vehicle_class) or not fits_posted_limits(node.get("osm", {}), vehicle):
         return []
     movements = []
     handles = ((1, 1), (1.35, 1.35), (0.75, 0.75))
     if retry_tangents:
         handles += ((1, 1.5), (1.5, 1))
+    if ring_retry:
+        handles += ((1.58, 0.79), (0.79, 1.58))
     boundary = shapely.boundary(clearance) if vehicle is not None else None
     if boundary is not None:
         shapely.prepare(boundary)
@@ -419,6 +424,82 @@ def _node_rules(turn_rules, vehicle_class):
     return rules
 
 
+def _is_ring(profile):
+    return profile["osm"].get("junction") in {"roundabout", "circular"}
+
+
+def _junction_lanes(node, junction, edges, profiles, nodes):
+    mouths = _mouths(node, edges, profiles, nodes)
+    stations = {ref: station for ref, _, station, *_ in junction["mouths"]}
+    lane_ends = {}
+    for _, ref, curve, _, profile in mouths:
+        positions, tangents = curve.sample([stations[ref]])
+        position, tangent = positions[0], tangents[0]
+        normal = np.array([-tangent[1], tangent[0]])
+        lane_ends[ref] = _lane_ends(ref, profile, position, tangent, normal)
+    return mouths, lane_ends
+
+
+def _moves_on_surface(node, junction, lanes, rules, clearance, vehicle, name):
+    return _movements(node, *lanes, rules, clearance, vehicle, name,
+                      retry_tangents=bool(junction.get("extra_reserve_m")),
+                      ring_retry=bool(junction.get("ring_branch_retry")))
+
+
+def _eligible(moves):
+    return {tuple(move[:4]) for move in moves if move[6] is None}
+
+
+def _recover_ring_access(nodes, edges, profiles, turn_rules, stock, fleet):
+    """Reserve more of a branch when the ring mouths and every existing turn can stay."""
+    rules = {name: _node_rules(turn_rules, name) for name in ("motorcar", *fleet)}
+    aprons = max((stock, *fleet.values()), key=lambda car: max(car.front, car.rear))
+    recovered = 0
+    for ident in sorted(nodes):
+        node = nodes[ident]
+        junction = node.get("junction")
+        if (not junction or len(junction["mouths"]) != 3 or "compound_owner" in node
+                or junction.get("extra_reserve_m")):
+            continue
+        mouth_profiles = {ref: profiles[edges[abs(ref) - 1]["profile"]] for ref in node["mouths"]}
+        ring = {ref for ref, profile in mouth_profiles.items() if _is_ring(profile)}
+        if len(ring) != 2 or any(p["structure"] != "none" or p["layer"] for p in mouth_profiles.values()):
+            continue
+        blocked = {tuple(move[:4]) for move in junction["movements"] if move[6] == "steering_radius"
+                   and (-move[0] in ring) != (move[2] in ring)}
+        if not blocked:
+            continue
+        trial = _resolve_junction(node, edges, profiles, nodes, rules["motorcar"].get(ident, {}), stock,
+                                  extra=10.0, ring_retry=True)
+        trial.update(extra_reserve_m=10.0, ring_branch_retry=True)
+        original_surface = _compound_surface([ident], set(), edges, profiles, nodes, aprons)
+        node["junction"] = trial
+        try:
+            trial_surface = _compound_surface([ident], set(), edges, profiles, nodes, aprons)
+        finally:
+            node["junction"] = junction
+        if original_surface is None or trial_surface is None:
+            continue
+        trial_lanes = _junction_lanes(node, trial, edges, profiles, nodes)
+        moves = _moves_on_surface(node, trial, trial_lanes, rules["motorcar"].get(ident, {}),
+                                  trial_surface[0], stock, "motorcar")
+        eligible = _eligible(moves)
+        if not (blocked & eligible) or not _eligible(junction["movements"]) <= eligible:
+            continue
+        original_lanes = _junction_lanes(node, junction, edges, profiles, nodes)
+        for name, vehicle in fleet.items():
+            turns = rules[name].get(ident, {})
+            old = _moves_on_surface(node, junction, original_lanes, turns, original_surface[0], vehicle, name)
+            new = _moves_on_surface(node, trial, trial_lanes, turns, trial_surface[0], vehicle, name)
+            if not _eligible(old) <= _eligible(new):
+                break
+        else:
+            trial["movements"] = moves
+            node["junction"] = trial
+            recovered += 1
+    return recovered
+
+
 def _pack_vehicle_classes(data, class_envelopes):
     nodes, edges, profiles = data["nodes"], data["edges"], data["profiles"]
     limits = max(class_envelopes.values(), key=lambda vehicle: max(vehicle.front, vehicle.rear))
@@ -447,19 +528,11 @@ def _pack_vehicle_classes(data, class_envelopes):
         for member in group:
             current = nodes[member]
             junction = current["junction"]
-            mouths = _mouths(current, edges, profiles, nodes)
-            stations = {ref: station for ref, _, station, *_ in junction["mouths"]}
-            lane_ends = {}
-            for _, ref, curve, _, profile in mouths:
-                positions, tangents = curve.sample([stations[ref]])
-                position, tangent = positions[0], tangents[0]
-                normal = np.array([-tangent[1], tangent[0]])
-                lane_ends[ref] = _lane_ends(ref, profile, position, tangent, normal)
+            lanes = _junction_lanes(current, junction, edges, profiles, nodes)
             eligible = {}
             for name, envelope in class_envelopes.items():
-                moves = _movements(current, mouths, lane_ends, rules[name].get(member, {}),
-                                   clearance, envelope, name,
-                                   retry_tangents=bool(junction.get("extra_reserve_m")))
+                moves = _moves_on_surface(current, junction, lanes, rules[name].get(member, {}),
+                                          clearance, envelope, name)
                 allowed = [move for move in moves if move[6] is None]
                 statistics[name]["eligible"] += len(allowed)
                 statistics[name].update(move[6] for move in moves if move[6] is not None)
@@ -494,11 +567,14 @@ def normalize(data, *, validate=False, include_fleet=False):
             if short:
                 reservations[ident] = short
     compounds = _resolve_compounds(nodes, edges, profiles, rules, vehicle, reservations) if vehicle else {}
+    envelopes = fleet_envelopes() if validate and include_fleet else {}
+    if vehicle:
+        expanded += _recover_ring_access(nodes, edges, profiles, data.get("turn_rules", ()), vehicle, envelopes)
     for node in nodes.values():
         if junction := node.get("junction"):
             movements += len(junction["movements"])
             failures.update(move[6] for move in junction["movements"] if move[6] is not None)
-    fleet = _pack_vehicle_classes(data, fleet_envelopes()) if validate and include_fleet else {}
+    fleet = _pack_vehicle_classes(data, envelopes) if envelopes else {}
     return {"junctions": count, "expanded_junctions": expanded, "compounds": compounds,
             "vehicle_classes": fleet, "movements": movements,
             "unresolved_restrictions": dict(sorted(unresolved.items())),

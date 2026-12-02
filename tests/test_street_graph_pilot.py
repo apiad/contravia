@@ -36,6 +36,26 @@ def test_topology_metadata_and_signed_turn_roundtrip(tmp_path):
     assert movement_rules(g["edges"], g["profiles"], [conditioned])[0]["status"] == "unresolved"
 
 
+def test_replaced_osm_via_preserves_raw_relation_and_requires_unique_directed_members():
+    via = "13338706906"
+    edges = [
+        {"a": "start", "b": via, "profile": 0, "osm_ways": [132558259]},
+        {"a": via, "b": "end", "profile": 0, "osm_ways": [450135908]},
+    ]
+    profiles = [{"forward": True, "backward": False}]
+    source = {"id": 13042070, "tags": {"type": "restriction", "restriction": "only_right_turn"},
+              "members": [["from", "w", 132558259], ["to", "w", 450135908]]}
+    rule, = movement_rules(edges, profiles, [source])
+    assert rule["source"] == source
+    assert rule["via_node_replacement"] == {"node": int(via), "changeset": 175244276}
+    assert (rule["status"], rule["effect"], rule["via"], rule["arrival"], rule["departure"]) == (
+        "resolved", "only", via, 1, 2)
+
+    ambiguous, = movement_rules([*edges, {**edges[1], "b": "other"}], profiles, [source])
+    assert ambiguous["reason"] == "incomplete_members"
+    assert "via_node_replacement" not in ambiguous
+
+
 def test_clipping_ports_preserve_identity_across_direction():
     a, b = ("1", -84, 21.5), ("2", -81, 21.5)
     first, last = clipped(a, b, BOUNDS)
