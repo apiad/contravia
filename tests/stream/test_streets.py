@@ -732,3 +732,27 @@ def test_quinta_west_uses_its_own_ramp_grade_under_an_overlapping_shoulder(varad
     heights = varadero.height(*points.T, near=-4.5)
     assert np.max(np.abs(np.diff(heights))) < 0.01
     _assert_matches_mesh(varadero, points, heights)
+
+
+def test_compound_stops_at_an_untagged_closed_source_loop():
+    from contravia.stream.road_network import normalize
+
+    graph = Graph([(0, 0), (3.4, 0), (-50, 0), (50, 0), (0, 40), (3.4, -40), (3.4, 4)], [
+        (0, 1, [], {"width": 10}),
+        (2, 0, [], {"width": 10}),
+        (1, 3, [], {"width": 10}),
+        (0, 4, [], {"width": 4}),
+        (1, 5, [], {"width": 8}),
+        (1, 6, [], {"width": 4, "highway": "service"}),
+        (6, 6, [(15, 15), (3.4, 26), (-8, 15)], {"width": 4, "highway": "service"}),
+    ])
+    edges = [dict(graph.edge(ref), knots=graph.alignment(ref).curves[:-1, -1].tolist(),
+                  profile=ref - 1) for ref in graph.lines]
+    profiles = [graph.profile(ref) for ref in graph.lines]
+    normalize(dict(edges=edges, profiles=profiles, nodes=graph.nodes), validate=True)
+
+    compound = graph.nodes["0"]["compound"]
+    assert compound["nodes"] == ["0", "1"]
+    assert ("1", 6) in compound["external_mouths"]
+    assert "compound_owner" not in graph.nodes["6"]
+    assert graph.nodes["6"]["mouths"] == [-6, 7, -7]

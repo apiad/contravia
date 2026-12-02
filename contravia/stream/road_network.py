@@ -289,9 +289,12 @@ def _flat_junction(node, edges, profiles):
     if node.get("osm", {}).get("barrier"):
         return False
     for ref, *_ in node["junction"]["mouths"]:
-        profile = profiles[edges[abs(ref) - 1]["profile"]]
+        edge = edges[abs(ref) - 1]
+        profile = profiles[edge["profile"]]
         tags = profile["osm"]
-        if (profile["layer"] or profile["structure"] != "none"
+        # A closed source loop can be an untagged ring. Keep its axis and
+        # decisions outside neighboring compounds before expanding a group.
+        if (edge["a"] == edge["b"] or profile["layer"] or profile["structure"] != "none"
                 or tags.get("junction") in {"roundabout", "circular"}
                 or tags.get("median") in {"yes", "raised", "grass"}
                 or tags.get("divider") in {"kerb", "grass"}):
