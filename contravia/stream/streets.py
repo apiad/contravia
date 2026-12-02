@@ -53,18 +53,19 @@ def _raised_pieces(triangles, heights, color, layer):
             for poly, g, h in zip(shapely.polygons(triangles[valid]), gradient, base)]
 
 
-class ContactWarmup:
-    """Prepare nearby exact contact tiles with at most one outstanding build."""
+class NearbyWarmup:
+    """Prepare nearby cached tiles with at most one outstanding build."""
 
-    def __init__(self, surface):
-        self._tile = surface._height_tile
-        self._worker = ThreadPoolExecutor(max_workers=1, thread_name_prefix="street-contact")
+    def __init__(self, tile, size, name):
+        self._tile = tile
+        self._size = size
+        self._worker = ThreadPoolExecutor(max_workers=1, thread_name_prefix=name)
         self._pending = None
         self._center = None
         self._neighbors = set()
 
     def focus(self, x, z):
-        x, z = x / HEIGHT_TILE, z / HEIGHT_TILE
+        x, z = x / self._size, z / self._size
         a, b = center = floor(x), floor(z)
         if center != self._center:
             self._center = center
@@ -87,6 +88,13 @@ class ContactWarmup:
     def close(self):
         """Join any active build before the terrain and graph are unmapped."""
         self._worker.shutdown(wait=True, cancel_futures=True)
+
+
+class ContactWarmup(NearbyWarmup):
+    """Prepare exact contact tiles just ahead of the car."""
+
+    def __init__(self, surface):
+        super().__init__(surface._height_tile, HEIGHT_TILE, "street-contact")
 
 
 class StreetSurface:

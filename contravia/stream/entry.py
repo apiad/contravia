@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import math
+from functools import lru_cache
 from pathlib import Path
 from time import perf_counter
 
@@ -26,6 +27,7 @@ MAP_TOP = 200.0  # metres: the height `M` lifts the camera to, a map over the ca
 TAU = 1.5  # pixels of screen error a node may show before it splits
 FAR_DRIVE = 15_000.0  # metres, as the old game's clear-weather fog
 FPS_SMOOTH = 0.1
+SEA_OPENING_CELL = 200
 RECENTRE = 2_000.0  # metres from the engine's origin before it moves to the camera
 
 
@@ -47,6 +49,7 @@ class StreamApp:
         self.graph = self.terrain.streets
         self.street_surface = None
         self._contact_warmup = None
+        self._sea_warmup = None
         self.street_map = None
         self.navigation = None
         if self.graph is not None:
@@ -59,6 +62,18 @@ class StreamApp:
                 self._contact_warmup = ContactWarmup(self.street_surface)
             else:
                 self.street_surface = surface_factory(self.terrain, self.graph)
+            structures = getattr(self.street_surface, "structures", None)
+            if structures is not None:
+                from contravia.stream.streets import NearbyWarmup
+
+                @lru_cache(maxsize=32)
+                def sea_opening_at(a, b):
+                    size = SEA_OPENING_CELL
+                    bounds = ((a - 2) * size, (b - 2) * size, (a + 3) * size, (b + 3) * size)
+                    return structures.sea_opening(bounds)
+
+                self._sea_opening_at = sea_opening_at
+                self._sea_warmup = NearbyWarmup(sea_opening_at, SEA_OPENING_CELL, "sea-opening")
             self.street_map = StreetMap(self.terrain, self.graph,
                                         grade_offset=getattr(self.street_surface, "grade_offset", None))
             self.navigation = Navigation(engine, self.terrain, self.graph, self.street_surface)
@@ -178,14 +193,14 @@ class StreamApp:
             self._street_staging = None
 
     def _focus(self, x, z, height, *, map_scale=0):
-        if self.layers.enabled(TERRAIN) and hasattr(self.street_surface, "structures"):
-            a, b = math.floor(x / 200), math.floor(z / 200)
+        if self.layers.enabled(TERRAIN) and self._sea_warmup is not None:
+            a, b = math.floor(x / SEA_OPENING_CELL), math.floor(z / SEA_OPENING_CELL)
             if self._sea_cell != (a, b):
                 self._sea_cell = (a, b)
-                bounds = ((a - 2) * 200, (b - 2) * 200, (a + 3) * 200, (b + 3) * 200)
-                opening = self.street_surface.structures.sea_opening(bounds)
+                opening = self._sea_opening_at(a, b)
                 if not opening.is_empty or self._sea_has_opening:
                     self._show_sea(opening)
+            self._sea_warmup.focus(x, z)
         if self.street_streamer is not None:
             from contravia.stream.street_map import map_style
 
@@ -617,6 +632,8 @@ class StreamApp:
             self.engine.gui.remove(self.nav_panel)
             self.engine.gui.remove(self.nav_cross)
         self.forest.close()
+        if self._sea_warmup is not None:
+            self._sea_warmup.close()
         if self._contact_warmup is not None:
             self._contact_warmup.close()
         self.terrain.close()

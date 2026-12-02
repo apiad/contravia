@@ -131,6 +131,17 @@ class Structures:
             keep[1:-1] &= keep[:-2] | keep[2:]
         return keep
 
+    def _structure_ends(self, ref):
+        """Find the ends that open out of an underground alignment."""
+        surface = self.surface
+        edge = surface._edge(ref)
+        starts = surface.graph.nodes[edge["a"]]["mouths"]
+        ends = surface.graph.nodes[edge["b"]]["mouths"]
+        layer = surface._layer(ref)
+        portal_a = layer < 0 and not any(m != ref and surface._layer(m) < 0 for m in starts)
+        portal_b = layer < 0 and not any(m != -ref and surface._layer(m) < 0 for m in ends)
+        return starts, ends, portal_a, portal_b
+
     def parts(self, ref):
         """Sweep the undersides, walls, roofs and portal faces over a single section."""
         profile = self.profile(ref)
@@ -138,12 +149,7 @@ class Structures:
             return (), (), np.empty((0, 3, 3)), ()
         surface = self.surface
         curve = surface._alignment(ref)
-        edge = surface._edge(ref)
-        starts = surface.graph.nodes[edge["a"]]["mouths"]
-        ends = surface.graph.nodes[edge["b"]]["mouths"]
-        layer = surface._layer(ref)
-        portal_a = layer < 0 and not any(m != ref and surface._layer(m) < 0 for m in starts)
-        portal_b = layer < 0 and not any(m != -ref and surface._layer(m) < 0 for m in ends)
+        starts, ends, portal_a, portal_b = self._structure_ends(ref)
         transition_a, transition_b = profile.stations[[0, -1]]
         start = transition_a if portal_a else 0
         end = transition_b if portal_b else curve.length
@@ -244,20 +250,27 @@ class Structures:
             if any(self.surface._node_layer(edge[end]) < 0 for end in ("a", "b")):
                 yield ref
 
-    def approach(self, ref):
-        """Construct the open cut using the road's own ramp and width."""
+    def _approach_stations(self, ref):
         from contravia.stream.streets import EPS, STEP
 
         surface = self.surface
         curve = surface._alignment(ref)
         if curve.length <= EPS:
-            return (), (), ()
+            return None
         grade = surface._grade_ramp(ref, curve.length)
-        stations = np.asarray(sorted(set(curve.stations(STEP)).union(surface._ramp_anchors(curve.length, grade))))
+        return np.asarray(sorted(set(curve.stations(STEP)).union(surface._ramp_anchors(curve.length, grade))))
+
+    def approach(self, ref):
+        """Construct the open cut using the road's own ramp and width."""
+        stations = self._approach_stations(ref)
+        if stations is None:
+            return (), (), ()
         return self.open_cut(ref, stations)
 
-    def open_cut(self, ref, stations):
+    def open_cut(self, ref, stations, *, water_only=False):
         """Sweep retaining walls along a ramp or the short road in front of a portal."""
+        from contravia.rules.ground import WATER_Y
+
         surface = self.surface
         curve = surface._alignment(ref)
         points, tangent = curve.sample(stations)
@@ -267,6 +280,11 @@ class Structures:
         right = points + normal * bands[-1].right
         offset = surface.grade_offset(ref, stations, curve.length)
         opened = (offset[:-1] < -0.02) | (offset[1:] < -0.02)
+        floor = surface.grade_at(points) + offset
+        submerged = (floor[:-1] < WATER_Y) | (floor[1:] < WATER_Y)
+        water = tuple(_footprints(left, right, opened & submerged))
+        if water_only:
+            return (), (), water
         parts = []
         floors = []
         for side, outward in ((left, -normal), (right, normal)):
@@ -283,12 +301,7 @@ class Structures:
             floors.append(_xyz(floor_edge, bottom[:, 1] - rules.WALL))
         slab = _sweep(*floors).reshape(-1, 2, 3, 3)[opened].reshape(-1, 3, 3)
         parts.append((slab, rules.UNDERSIDE_COLOR))
-        from contravia.rules.ground import WATER_Y
-
-        floor = surface.grade_at(points) + offset
-        submerged = (floor[:-1] < WATER_Y) | (floor[1:] < WATER_Y)
-        return (tuple(parts), tuple(_footprints(left, right, opened)),
-                tuple(_footprints(left, right, opened & submerged)))
+        return tuple(parts), tuple(_footprints(left, right, opened)), water
 
     def opening(self, bounds, level):
         """Union the local portal and approach footprints used to cut the ground."""
@@ -299,8 +312,25 @@ class Structures:
 
     def sea_opening(self, bounds):
         """Cut the sea plane where it crosses a low, open tunnel approach."""
-        cuts = [g for ref in self.approaches(bounds, 0) for g in self.approach(ref)[2]]
-        cuts.extend(g for ref in self.refs(bounds) if self.surface._layer(ref) < 0 for g in self.parts(ref)[3])
+        cuts = []
+        for ref in self.approaches(bounds, 0):
+            stations = self._approach_stations(ref)
+            if stations is not None:
+                cuts.extend(self.open_cut(ref, stations, water_only=True)[2])
+        for ref in self.refs(bounds):
+            if self.surface._layer(ref) >= 0:
+                continue
+            _, _, portal_a, portal_b = self._structure_ends(ref)
+            if not (portal_a or portal_b):
+                continue
+            profile = self.profile(ref)
+            if profile is None:
+                continue
+            start, end = profile.stations[[0, -1]]
+            length = self.surface._alignment(ref).length
+            for present, a, b in ((portal_a, 0, start), (portal_b, end, length)):
+                if present and b > a:
+                    cuts.extend(self.open_cut(ref, [a, b], water_only=True)[2])
         return shapely.union_all(cuts)
 
     def piers(self, ref, profile):
