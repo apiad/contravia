@@ -226,16 +226,66 @@ class Router:
             refs.append(finish[0])
             finish = previous[finish]
         refs.reverse()
+        return self._sample_route(refs, starts[refs[0]][0], ends[refs[-1]][0], height, cancelled)
+
+    def _joins(self, refs, start, end):
+        """Read the selected physical movement and the cut station on each leg."""
+        joins = []
+        lane = None
+        for i, (arrival, departure) in enumerate(pairwise(refs)):
+            node = self.graph.nodes[self._node(arrival, True)]
+            junction = node.get("junction")
+            if not junction:
+                joins.append(None)
+                lane = None
+                continue
+            candidates = [move for move in junction.get("movements", ())
+                          if move[0] == arrival and move[2] == departure
+                          and (len(move) < 7 or move[6] is None)]
+            mouths = {ref: station for ref, _, station, *_ in junction["mouths"]}
+            a, b = mouths.get(-arrival), mouths.get(departure)
+            if (not candidates or a is None or b is None
+                    or (i == 0 and (a - start) * arrival < 0)
+                    or (i == len(refs) - 2 and (end - b) * departure < 0)):
+                joins.append(None)
+                lane = None
+                continue
+            move = min(candidates, key=lambda row: (lane is not None and row[1] != lane, row[1], row[3]))
+            lane = move[3]
+            joins.append((a, b, np.asarray(move[4])))
+        return [None, *joins, None]
+
+    def _sample_route(self, refs, start, end, height, cancelled):
+        joins = self._joins(refs, start, end) if getattr(self.graph, "road_rules", 0) else [None] * (len(refs) + 1)
         sections = []
-        for i, ref in enumerate(refs):
+        for i, (ref, incoming, outgoing) in enumerate(zip(refs, joins, joins[1:])):
             if cancelled():
                 return None
             alignment = self.graph.alignment(ref)
-            a = starts[ref][0] if i == 0 else (0 if ref > 0 else alignment.length)
-            b = ends[ref][0] if i == len(refs) - 1 else (alignment.length if ref > 0 else 0)
+            a = incoming[1] if incoming else start if i == 0 else (0 if ref > 0 else alignment.length)
+            b = outgoing[0] if outgoing else end if i == len(refs) - 1 else (alignment.length if ref > 0 else 0)
             stations = np.asarray(alignment.stations(8, min(a, b), max(a, b)))
-            points, _ = alignment.sample(stations)
+            if ref < 0:
+                stations = stations[::-1]
+            points, tangents = alignment.sample(stations)
+            normal = np.stack((-tangents[:, 1], tangents[:, 0]), axis=1)
+            offset_a = (incoming[2][-1] - points[0]) @ normal[0] if incoming else 0
+            offset_b = (outgoing[2][0] - points[-1]) @ normal[-1] if outgoing else 0
+            if a != b:
+                t = (stations - a) / (b - a)
+                blend = t**2 * (3 - 2 * t)
+                points += (offset_a + (offset_b - offset_a) * blend)[:, None] * normal
             if height is not None:
                 points = np.column_stack((points[:, 0], height(ref, stations, points), points[:, 1]))
-            sections.append(points if ref > 0 else points[::-1])
+            sections.append(points)
+            if outgoing:
+                _, station, controls = outgoing
+                count = max(3, int(np.ceil(np.linalg.norm(np.diff(controls, axis=0), axis=1).sum())))
+                t = np.linspace(0, 1, count)[:, None]
+                u = 1 - t
+                xz = u**3 * controls[0] + 3 * t * u**2 * controls[1] + 3 * t**2 * u * controls[2] + t**3 * controls[3]
+                if height is not None:
+                    y = height(refs[i + 1], np.asarray([station]), controls[-1:])[0]
+                    xz = np.column_stack((xz[:, 0], np.linspace(points[-1, 1], y, count), xz[:, 1]))
+                sections.append(xz)
         return np.concatenate(sections)

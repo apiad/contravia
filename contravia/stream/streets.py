@@ -554,11 +554,14 @@ class _HeightTriangles:
     def __init__(self, triangles):
         xz = triangles[..., [0, 2]]
         p, q, r = np.moveaxis(xz, 1, 0)
-        self.origin = p.copy()
-        self.edge_u = q - p
-        self.edge_v = r - p
-        self.area = _cross(self.edge_u, self.edge_v)
-        a, b, c = triangles[:, :, 1].T
+        edge_u, edge_v = q - p, r - p
+        area = _cross(edge_u, edge_v)
+        valid = np.abs(area) > EPS
+        self.origin = p[valid]
+        self.edge_u = edge_u[valid]
+        self.edge_v = edge_v[valid]
+        self.area = area[valid]
+        a, b, c = triangles[valid, :, 1].T
         self.base = a.copy()
         self.rise_u = b - a
         self.rise_v = c - a

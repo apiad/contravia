@@ -329,7 +329,13 @@ def test_via_way_rule_depends_on_actual_route_prefix(island):
         route = Router(graph).route
         assert route((1150, 1300), (1650, 1300)) is None
         assert route((1150, 1300), (1450, 1300)) is not None
-        assert route((1300, 1450), (1650, 1300)) is not None
+        turning = route((1300, 1450), (1650, 1300))
+        assert turning is not None
+        movement, = [move for move in graph.nodes["2"]["junction"]["movements"] if move[0] == 4]
+        controls = np.asarray(movement[4])
+        midpoint = np.array([1, 3, 3, 1]) @ controls / 8
+        assert np.min(np.linalg.norm(turning - midpoint, axis=1)) < 0.6
+        assert np.min(np.linalg.norm(turning - [1300, 1300], axis=1)) > 1
         assert route((1400, 1300), (1650, 1300)) is not None
     finally:
         graph.close()

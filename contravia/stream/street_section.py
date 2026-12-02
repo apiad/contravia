@@ -92,7 +92,7 @@ def section(profile, *, sidewalks=True):
         sidewalk = tags.get("sidewalk:" + side, tags.get("sidewalk", "both" if urban else "no"))
         shoulder = tags.get("shoulder:" + side, tags.get("shoulder", "both" if rural else "no"))
 
-        def add(offset, end, color, rise=(0.0, 0.0)):
+        def add(offset, end, color, rise=(0.0, 0.0), *, sign=sign):
             a, b = sorted((sign * offset, sign * end))
             bands.append(Band(a, b, color, rise if sign > 0 else rise[::-1]))
 

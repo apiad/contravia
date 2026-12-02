@@ -6,9 +6,9 @@ import gzip
 import json
 import math
 import sqlite3
-from dataclasses import astuple
 from collections import defaultdict, deque
 from collections.abc import Iterator
+from dataclasses import astuple
 from itertools import pairwise
 from pathlib import Path
 

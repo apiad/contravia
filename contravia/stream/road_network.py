@@ -6,10 +6,10 @@ from math import atan2, cos, pi, tan
 import numpy as np
 import shapely
 
-from contravia.street_alignment import Alignment
 from contravia.stream.road_validation import check_movement, stock_car
 from contravia.stream.routing import _allows_node
 from contravia.stream.street_section import REACH, lane_offsets, packed_section
+from contravia.street_alignment import Alignment
 
 RULES_VERSION = 1
 EPS = 1e-6
