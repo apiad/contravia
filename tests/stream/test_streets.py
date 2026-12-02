@@ -500,3 +500,26 @@ def test_longer_reservation_only_replaces_geometry_when_it_adds_valid_turns():
     assert result["extra_reserve_m"] in (2, 4)
     for _, cut, _, length, _, _ in result["mouths"]:
         assert 2 * cut < length
+
+
+
+def test_two_arm_bend_can_reserve_room_for_a_legal_continuation():
+    from contravia.stream.road_network import _resolve_junction, resolve_junction
+    from contravia.stream.road_validation import stock_car
+
+    graph = Graph([(0, 0), (50, 0), (0, 50)], [
+        (0, 1, [], {"width": 7.6, "shoulder": "both"}),
+        (0, 2, [], {"width": 7.6, "shoulder": "both"}),
+    ])
+    edges = [dict(graph.edge(ref), knots=[], profile=ref - 1) for ref in graph.lines]
+    profiles = [graph.profile(ref) for ref in graph.lines]
+    stock = stock_car()
+    node = graph.nodes["0"]
+    original = _resolve_junction(node, edges, profiles, graph.nodes, None, stock)
+    result = resolve_junction(node, edges, profiles, graph.nodes, vehicle=stock)
+
+    assert all(move[6] == "steering_radius" for move in original["movements"])
+    assert {(move[0], move[2]) for move in result["movements"] if move[6] is None} == {
+        (-1, 2), (-2, 1),
+    }
+    assert all(2 * cut < length for _, cut, _, length, _, _ in result["mouths"])

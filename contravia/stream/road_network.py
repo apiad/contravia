@@ -36,8 +36,15 @@ def _mouths(node, edges, profiles, nodes):
 def resolve_junction(node, edges, profiles, nodes, rules=None, vehicle=None):
     """Resolve geometry and retry tight turns without losing a valid movement."""
     result = _resolve_junction(node, edges, profiles, nodes, rules, vehicle)
-    if (result is None or vehicle is None or len(result["mouths"]) < 3
-            or not any(move[6] == "steering_radius" for move in result["movements"])):
+    if result is None or vehicle is None:
+        return result
+    two_arms = len(result["mouths"]) == 2
+    reasons = {"steering_radius"}
+    if two_arms:
+        # An anchored bend or section change may need more room than
+        # the corner cut alone reserves.
+        reasons.add("swept_footprint")
+    if not any(move[6] in reasons for move in result["movements"]):
         return result
     if any(profiles[edges[abs(ref) - 1]["profile"]]["structure"] != "none" for ref in node["mouths"]):
         return result
@@ -51,7 +58,9 @@ def resolve_junction(node, edges, profiles, nodes, rules=None, vehicle=None):
         recovered = allowed(trial)
         if original < recovered:
             trial["extra_reserve_m"] = extra
-            return trial
+            result, original = trial, recovered
+            if not two_arms or len(recovered) == len(trial["movements"]):
+                break
     return result
 
 
@@ -70,7 +79,7 @@ def _resolve_junction(node, edges, profiles, nodes, rules, vehicle, *, extra=0.0
         width = max(abs(bands[0].left), bands[-1].right)
         gap = max(0.35, min(pi / 2, before, after))
         reserve = width / tan(gap / 2)
-        if vehicle is not None and len(mouths) > 2 and profile["structure"] == "none":
+        if vehicle is not None and (len(mouths) > 2 or extra) and profile["structure"] == "none":
             reserve = max(reserve, vehicle.minimum_radius + vehicle.front + extra)
         cap = curve.length * 0.30
         if extra:
