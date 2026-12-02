@@ -10,15 +10,26 @@ SEA_COLOUR = (0.03, 0.14, 0.22)  # the deep tone the old game's sea uses
 SEA_SIZE = 4_000_000.0  # metres a side: past the horizon from the map's highest camera
 
 
-def sea_mesh(half: float = SEA_SIZE / 2, y: float = WATER_Y) -> dict:
+def sea_mesh(half: float = SEA_SIZE / 2, y: float = WATER_Y, *, opening=None, origin=(0, 0)) -> dict:
     """A square of sea facing +Y, centred on the origin, its corners `half` metres out."""
     positions = np.array([[-half, y, -half], [half, y, -half], [half, y, half], [-half, y, half]], np.float32)
     from manifoldx.resources import SURFACE_WATER
 
-    return {"positions": positions, "normals": np.tile(np.float32([0, 1, 0]), (4, 1)),
-            "colors": np.tile(np.float32(SEA_COLOUR), (4, 1)), "surfaces": np.full(4, SURFACE_WATER, np.int32),
-            "facade": np.tile(np.float32([0.8, 0.6, 100, 1]), (4, 1)),
-            "indices": np.array([0, 2, 1, 0, 3, 2], np.uint32)}
+    indices = np.array([0, 2, 1, 0, 3, 2], np.uint32)
+    if opening is not None and not opening.is_empty:
+        import shapely
+
+        hole = shapely.transform(opening, lambda xz: xz - origin)
+        sea = shapely.box(-half, -half, half, half).difference(hole)
+        faces = shapely.orient_polygons(shapely.constrained_delaunay_triangles(sea), exterior_cw=True)
+        xz = shapely.get_coordinates(faces).reshape(-1, 4, 2)[:, :3].reshape(-1, 2)
+        positions = np.column_stack((xz[:, 0], np.full(len(xz), y), xz[:, 1])).astype(np.float32)
+        indices = np.arange(len(positions), dtype=np.uint32)
+    count = len(positions)
+    return {"positions": positions, "normals": np.tile(np.float32([0, 1, 0]), (count, 1)),
+            "colors": np.tile(np.float32(SEA_COLOUR), (count, 1)),
+            "surfaces": np.full(count, SURFACE_WATER, np.int32),
+            "facade": np.tile(np.float32([0.8, 0.6, 100, 1]), (count, 1)), "indices": indices}
 
 
 def ground_material(engine):

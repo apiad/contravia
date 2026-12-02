@@ -71,6 +71,8 @@ class StreamApp:
         self.material = ground_material(engine)
         self.streamer = None
         self.sea = None
+        self._sea_cell = None
+        self._sea_has_opening = False
         self._show_streamer()
         self._show_sea()
         self._show_streets()
@@ -176,6 +178,14 @@ class StreamApp:
             self._street_staging = None
 
     def _focus(self, x, z, height, *, map_scale=0):
+        if self.layers.enabled(TERRAIN) and hasattr(self.street_surface, "structures"):
+            a, b = math.floor(x / 200), math.floor(z / 200)
+            if self._sea_cell != (a, b):
+                self._sea_cell = (a, b)
+                bounds = ((a - 2) * 200, (b - 2) * 200, (a + 3) * 200, (b + 3) * 200)
+                opening = self.street_surface.structures.sea_opening(bounds)
+                if not opening.is_empty or self._sea_has_opening:
+                    self._show_sea(opening)
         if self.street_streamer is not None:
             from contravia.stream.street_map import map_style
 
@@ -223,10 +233,11 @@ class StreamApp:
     def _node(self, level: int, a: int, b: int):
         """A node's mesh: the cover's tones and materials only while that layer is on."""
         return self.terrain.mesh(level, a, b, cover=self.layers.enabled(COVER),
-                                 nature=self.layers.enabled(NATURE), scatter_clear=self.scatter_clear)
+                                 nature=self.layers.enabled(NATURE), scatter_clear=self.scatter_clear,
+                                 structures=getattr(self.street_surface, "structures", None))
 
 
-    def _show_sea(self) -> None:
+    def _show_sea(self, opening=None) -> None:
         """Spawn the sea plane while the terrain layer is on, or destroy it with the layer."""
         from manifoldx.components import Material, Mesh, Transform
 
@@ -235,8 +246,13 @@ class StreamApp:
             self.sea = None
         if not self.layers.enabled(TERRAIN):
             return
+        self._sea_has_opening = opening is not None and not opening.is_empty
+        if opening is None:
+            self._sea_cell = None
         cx, cz = self.terrain.centre
-        self.sea = self.engine.spawn(Mesh(sea_mesh()), Material(self.material),
+        if self._sea_has_opening:
+            cx, cz = opening.centroid.coords[0]
+        self.sea = self.engine.spawn(Mesh(sea_mesh(opening=opening, origin=(cx, cz))), Material(self.material),
                                      Transform(pos=(cx, 0.0, cz)))
 
     def _layers_event(self, payload) -> None:

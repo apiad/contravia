@@ -1,0 +1,376 @@
+"""Build streamed structures from the same world-space stations as the road."""
+
+from dataclasses import dataclass
+from functools import lru_cache
+
+import numpy as np
+import shapely
+
+from contravia.stream.rules import structures as rules
+
+
+@dataclass(frozen=True)
+class Profile:
+    stations: np.ndarray
+    heights: np.ndarray
+    correction: np.ndarray
+
+
+def solve(stations, ground, offsets, layer):
+    """Solve the deck grade once, respecting endpoint transitions and terrain clearance."""
+    y = ground + offsets
+    grade = max(rules.PROFILE_GRADE, abs(y[-1] - y[0]) / (stations[-1] - stations[0]))
+    distances = np.diff(stations) * grade
+    direction = np.sign(layer)
+    target = direction * y
+    # The least raised profile that can reach all clearance samples at this grade.
+    shifted = np.r_[0, np.cumsum(distances)]
+    lower = np.maximum(np.maximum.accumulate(target + shifted) - shifted,
+                       (np.maximum.accumulate((target - shifted)[::-1])[::-1] + shifted))
+    # The ramps already join the streets at these two sections. Where available
+    # clearance and a feasible grade conflict, the fixed mouths take precedence.
+    limit = np.minimum(target[0] + shifted, target[-1] + shifted[-1] - shifted)
+    heights = direction * np.minimum(lower, limit)
+    heights[[0, -1]] = y[[0, -1]]
+    return Profile(stations, heights, heights - y)
+
+
+def _xyz(points, heights):
+    return np.column_stack((points[:, 0], heights, points[:, 1]))
+
+
+def _quad(a, b, c, d):
+    return np.array([a, b, c, a, c, d]).reshape(2, 3, 3)
+
+
+def _sweep(a, b):
+    return np.concatenate([_quad(u, v, y, x) for u, v, x, y in zip(a[:-1], a[1:], b[:-1], b[1:])])
+
+
+def _footprints(left, right, mask):
+    rows = np.stack((left[:-1], left[1:], right[1:], right[:-1]), axis=1)
+    return shapely.make_valid(shapely.polygons(rows[mask]))
+
+
+class Structures:
+    """Share complete profiles between road, shells, openings and contact queries."""
+
+    def __init__(self, surface):
+        self.surface = surface
+        self.profile = lru_cache(maxsize=256)(self.profile)
+        self.parts = lru_cache(maxsize=128)(self.parts)
+        self.approach = lru_cache(maxsize=128)(self.approach)
+        self._near_tunnels = lru_cache(maxsize=64)(self._near_tunnels)
+
+    def profile(self, ref):
+        from contravia.stream.streets import EPS, STEP
+
+        surface = self.surface
+        curve = surface._alignment(ref)
+        start, end = surface._cut(ref), curve.length - surface._cut(-ref)
+        if end - start <= EPS:
+            return None
+        grade = surface._grade_ramp(ref, curve.length)
+        stations = np.asarray(sorted(set(curve.stations(STEP, start, end)).union(
+            s for s in surface._ramp_anchors(curve.length, grade) if start < s < end)))
+        ground = surface.grade_at(curve.sample(stations)[0])
+        offsets = surface.grade_offset(ref, stations, curve.length)
+        return solve(stations, ground, offsets, surface._layer(ref))
+
+    def refs(self, bounds, level=0):
+        from contravia.stream.street_section import REACH
+        from contravia.stream.streets import _expand
+
+        return (ref for ref in self.surface.graph.query(_expand(bounds, REACH), level)
+                if self.surface._layer(ref))
+
+    def _clear_side(self, ref, side, bottom, top):
+        """Keep wall spans out of nearby traffic at its actual driving height."""
+        from contravia.stream.street_section import REACH
+        from contravia.stream.streets import _expand, _layer_height
+
+        surface = self.surface
+        bounds = (*side.min(axis=0), *side.max(axis=0))
+        segments = shapely.linestrings(np.stack((side[:-1], side[1:]), axis=1))
+        keep = np.ones(len(segments), dtype=bool)
+        for other in surface.graph.query(_expand(bounds, REACH), 0):
+            if other == ref:
+                continue
+            for geom, _, layer, rise in surface._ribbon(other, _expand(bounds, rules.WALL), False):
+                geom = shapely.make_valid(geom)
+                if geom.is_empty:
+                    continue
+                for i in np.flatnonzero(keep & shapely.intersects(segments, geom)):
+                    overlap = shapely.intersection(segments[i], geom)
+                    xz = np.asarray(shapely.point_on_surface(overlap).coords[0])
+                    y = surface.grade_at(xz[None])[0] + _layer_height(layer)
+                    if rise is not None:
+                        y += xz @ rise[0] + rise[1]
+                    if y + 2.5 > min(bottom[i:i+2]) and y < max(top[i:i+2]):
+                        keep[i] = False
+        return keep
+
+    def parts(self, ref):
+        """Sweep the undersides, walls, roofs and portal faces over a single section."""
+        profile = self.profile(ref)
+        if profile is None:
+            return (), (), np.empty((0, 3, 3)), ()
+        surface = self.surface
+        curve = surface._alignment(ref)
+        edge = surface._edge(ref)
+        starts = surface.graph.nodes[edge["a"]]["mouths"]
+        ends = surface.graph.nodes[edge["b"]]["mouths"]
+        layer = surface._layer(ref)
+        portal_a = layer < 0 and not any(m != ref and surface._layer(m) < 0 for m in starts)
+        portal_b = layer < 0 and not any(m != -ref and surface._layer(m) < 0 for m in ends)
+        transition_a, transition_b = profile.stations[[0, -1]]
+        start = transition_a if portal_a else 0
+        end = transition_b if portal_b else curve.length
+        stations = np.unique(np.r_[start, profile.stations, end])
+        points, tangents = curve.sample(stations)
+        normal = tangents[:, ::-1] * [-1, 1]
+        bands, _ = surface._section(ref)
+        left = points + normal * bands[0].left
+        right = points + normal * bands[-1].right
+        base = (surface.grade_offset(ref, stations, curve.length)
+                + np.interp(stations, profile.stations, profile.correction))
+        ly, ry = surface.grade_at(left) + base, surface.grade_at(right) + base
+        bridge = surface._layer(ref) > 0
+        bottom_l, bottom_r = _xyz(left, ly - rules.DECK), _xyz(right, ry - rules.DECK)
+        inner_l, inner_r = _xyz(left, ly), _xyz(right, ry)
+        outer_l, outer_r = left - normal * rules.WALL, right + normal * rules.WALL
+        parts = [(_sweep(bottom_r, bottom_l), rules.UNDERSIDE_COLOR)]
+        if bridge:
+            for inner, outer, low in ((inner_l, outer_l, bottom_l), (inner_r, outer_r, bottom_r)):
+                top = inner.copy()
+                top[:, 1] += rules.PARAPET
+                rim = _xyz(outer, top[:, 1])
+                foot = _xyz(outer, low[:, 1])
+                keep = self._clear_side(ref, inner[:, [0, 2]], low[:, 1], top[:, 1])
+                parts.extend((_sweep(a, b).reshape(-1, 2, 3, 3)[keep].reshape(-1, 3, 3), rules.CONCRETE_COLOR)
+                             for a, b in ((inner, top), (top, rim), (rim, foot), (foot, low)))
+            for i, mouths, signed_ref in ((0, starts, ref), (-1, ends, -ref)):
+                if not any(m != signed_ref and surface._layer(m) > 0 for m in mouths):
+                    parts.append((_quad(inner_l[i], inner_r[i], bottom_r[i], bottom_l[i]), rules.CONCRETE_COLOR))
+            parts.extend(self.piers(ref, profile))
+            return tuple(parts), (), np.empty((0, 3, 3)), ()
+        roof_y = np.maximum(ly, ry) + rules.ROOF
+        roof_l, roof_r = _xyz(left, roof_y), _xyz(right, roof_y)
+        top_l, top_r = _xyz(outer_l, roof_y + rules.WALL), _xyz(outer_r, roof_y + rules.WALL)
+        roof = _sweep(roof_l, roof_r)
+        parts.append((roof, rules.UNDERSIDE_COLOR))
+        parts.append((_sweep(top_l, top_r), rules.CONCRETE_COLOR))
+        for side, bottom, ceiling, outer, top in ((left, bottom_l, roof_l, outer_l, top_l),
+                                                  (right, bottom_r, roof_r, outer_r, top_r)):
+            outer_bottom = _xyz(outer, bottom[:, 1])
+            keep = (self._clear_side(ref, side, bottom[:, 1], ceiling[:, 1])
+                    & self._clear_side(ref, outer, bottom[:, 1], top[:, 1]))
+            for a, b in ((bottom, ceiling), (top, outer_bottom)):
+                parts.append((_sweep(a, b).reshape(-1, 2, 3, 3)[keep].reshape(-1, 3, 3), rules.CONCRETE_COLOR))
+        gl, gr = surface.grade_at(outer_l), surface.grade_at(outer_r)
+        cuts, water_cuts = [], []
+        portals = [(i, a, b) for present, i, a, b in ((portal_a, 0, 0, transition_a),
+                                                     (portal_b, -1, transition_b, curve.length)) if present]
+        for i, a, b in portals:
+            if b > a:
+                faces, opening, water = self.open_cut(ref, [a, b])
+                parts.extend(faces)
+                cuts.extend(opening)
+                water_cuts.extend(water)
+            # The façade closes the wall and roof thickness around the opening.
+            l, r = top_l[i].copy(), top_r[i].copy()
+            l[1] = max(l[1], gl[i] + rules.COPING)
+            r[1] = max(r[1], gr[i] + rules.COPING)
+            parts.extend((_quad(a, b, c, d), rules.CONCRETE_COLOR) for a, b, c, d in (
+                (roof_l[i], roof_r[i], r, l),
+                (bottom_l[i], roof_l[i], l, _xyz(outer_l, ly - rules.DECK)[i]),
+                (bottom_r[i], roof_r[i], r, _xyz(outer_r, ry - rules.DECK)[i])))
+        # Avoid slicing away the cover above a buried bore. Where it stands clear
+        # of the terrain, the complete footprint removes any intersecting ground.
+        exposed = roof_y + rules.WALL > np.minimum(gl, gr)
+        cuts.extend(_footprints(outer_l, outer_r, exposed[:-1] | exposed[1:]))
+        return tuple(parts), tuple(cuts), roof, tuple(water_cuts)
+
+    def _near_tunnels(self, a, b):
+        x, z = a * 25, b * 25
+        return tuple(ref for ref in self.refs((x, z, x + 25, z + 25)) if self.surface._layer(ref) < 0)
+
+    def roof(self, x, z, above):
+        """Return the lowest bore ceiling above an eye on the tunnel's deck."""
+        from contravia.stream.streets import _hits
+
+        nearest = None
+        for ref in self._near_tunnels(int(x // 25), int(z // 25)):
+            roof = self.parts(ref)[2]
+            for y in _hits(roof, (x, z)):
+                if 0 < y - above <= rules.ROOF and (nearest is None or y < nearest):
+                    nearest = y
+        return nearest
+
+    def approaches(self, bounds, level):
+        """Find untagged links that carry the open ramp to a tunnel mouth."""
+        from contravia.stream.street_section import REACH
+        from contravia.stream.streets import _expand
+
+        for ref in self.surface.graph.query(_expand(bounds, REACH), level):
+            if self.surface._layer(ref):
+                continue
+            edge = self.surface._edge(ref)
+            if any(self.surface._node_layer(edge[end]) < 0 for end in ("a", "b")):
+                yield ref
+
+    def approach(self, ref):
+        """Construct the open cut using the road's own ramp and width."""
+        from contravia.stream.streets import EPS, STEP
+
+        surface = self.surface
+        curve = surface._alignment(ref)
+        if curve.length <= EPS:
+            return (), (), ()
+        grade = surface._grade_ramp(ref, curve.length)
+        stations = np.asarray(sorted(set(curve.stations(STEP)).union(surface._ramp_anchors(curve.length, grade))))
+        return self.open_cut(ref, stations)
+
+    def open_cut(self, ref, stations):
+        """Sweep retaining walls along a ramp or the short road in front of a portal."""
+        surface = self.surface
+        curve = surface._alignment(ref)
+        points, tangent = curve.sample(stations)
+        normal = tangent[:, ::-1] * [-1, 1]
+        bands, _ = surface._section(ref)
+        left = points + normal * bands[0].left
+        right = points + normal * bands[-1].right
+        offset = surface.grade_offset(ref, stations, curve.length)
+        opened = (offset[:-1] < -0.02) | (offset[1:] < -0.02)
+        parts = []
+        for side in (left, right):
+            y = surface.grade_at(side)
+            bottom, top = _xyz(side, y + np.minimum(offset, 0)), _xyz(side, y + rules.COPING)
+            retain = opened & self._clear_side(ref, side, bottom[:, 1], top[:, 1])
+            faces = _sweep(bottom, top).reshape(-1, 2, 3, 3)[retain].reshape(-1, 3, 3)
+            parts.append((faces, rules.CONCRETE_COLOR))
+        from contravia.rules.ground import WATER_Y
+
+        floor = surface.grade_at(points) + offset
+        submerged = (floor[:-1] < WATER_Y) | (floor[1:] < WATER_Y)
+        return (tuple(parts), tuple(_footprints(left, right, opened)),
+                tuple(_footprints(left, right, opened & submerged)))
+
+    def opening(self, bounds, level):
+        """Union the local portal and approach footprints used to cut the ground."""
+        footprints = [g for ref in self.refs(bounds, level) if self.surface._layer(ref) < 0
+                      for g in self.parts(ref)[1]]
+        footprints.extend(g for ref in self.approaches(bounds, level) for g in self.approach(ref)[1])
+        return shapely.intersection(shapely.union_all(footprints), shapely.box(*bounds))
+
+    def sea_opening(self, bounds):
+        """Cut the sea plane where it crosses a low, open tunnel approach."""
+        cuts = [g for ref in self.approaches(bounds, 0) for g in self.approach(ref)[2]]
+        cuts.extend(g for ref in self.refs(bounds) if self.surface._layer(ref) < 0 for g in self.parts(ref)[3])
+        return shapely.union_all(cuts)
+
+    def piers(self, ref, profile):
+        """Only put a pier where its volume clears every other carriageway."""
+        from contravia.stream.street_section import REACH
+        from contravia.stream.streets import _expand
+
+        surface = self.surface
+        curve = surface._alignment(ref)
+        start, end = profile.stations[[0, -1]]
+        for station in np.arange(start + rules.PIER_EVERY / 2, end, rules.PIER_EVERY):
+            points, tangents = curve.sample([station])
+            point, tangent = points[0], tangents[0] * rules.PIER
+            normal = tangent[::-1] * [-1, 1]
+            ring = point + np.array([tangent + normal, -tangent + normal, -tangent - normal, tangent - normal])
+            top = np.interp(station, profile.stations, profile.heights) - rules.DECK
+            ground = surface.terrain.height(*points.T)[0]
+            if top - ground < rules.CLEAR_PIER:
+                continue
+            footprint = shapely.Polygon(ring)
+            bounds = footprint.bounds
+            for other in surface.graph.query(_expand(bounds, REACH), 0):
+                if other == ref:
+                    continue
+                edge = surface._edge(other)
+                road = surface._ribbon(other, bounds, False)
+                junctions = [patch for end in ("a", "b") for patch in surface._junction(edge[end])[1]]
+                if any(piece[0].intersects(footprint) for piece in (*road, *junctions)):
+                    break
+            else:
+                low = _xyz(np.vstack((ring, ring[0])), np.full(5, ground - rules.PIER_FOOT))
+                high = _xyz(np.vstack((ring, ring[0])), np.full(5, top))
+                yield _sweep(low, high), rules.CONCRETE_COLOR
+
+
+def clip_sections(structures, bounds, level):
+    """Clip shell triangles in 3D, including vertical faces on a node boundary."""
+    x, z, u, v = bounds
+    triangles, colors = [], []
+    parts = [part for ref in structures.refs(bounds, level) for part in structures.parts(ref)[0]]
+    parts.extend(part for ref in structures.approaches(bounds, level) for part in structures.approach(ref)[0])
+    for faces, color in parts:
+        low, high = faces.min(axis=1), faces.max(axis=1)
+        keep = (high[:, 0] >= x) & (high[:, 2] >= z) & (low[:, 0] < u) & (low[:, 2] < v)
+        for face in faces[keep]:
+            polygon = list(face)
+            for axis, edge, sense in ((0, x, 1), (2, z, 1), (0, u, -1), (2, v, -1)):
+                clipped = []
+                for a, b in zip(polygon, polygon[1:] + polygon[:1]):
+                    inside, following = sense * (a[axis] - edge) >= 0, sense * (b[axis] - edge) >= 0
+                    if inside:
+                        clipped.append(a)
+                    if inside != following:
+                        clipped.append(a + (b - a) * ((edge - a[axis]) / (b[axis] - a[axis])))
+                polygon = clipped
+            for i in range(1, len(polygon) - 1):
+                a, b, c = polygon[0], polygon[i], polygon[i + 1]
+                if np.linalg.norm(np.cross(b - a, c - a)) > 1e-8:
+                    triangles.extend(((a, b, c), (a, c, b)))
+                    colors.extend((color, color))
+    return np.asarray(triangles).reshape(-1, 3, 3), np.asarray(colors).reshape(-1, 3)
+
+
+def cut_ground(opening, channels, faces):
+    """Subtract the opening from terrain faces and interpolate their vertex data."""
+    from contravia.stream.streets import _cross, _parts
+
+    faces = faces.reshape(-1, 3)
+    xz = channels['positions'][faces][..., [0, 2]]
+    bounds = np.array(opening.bounds)
+    low, high = xz.min(axis=1), xz.max(axis=1)
+    candidates = np.flatnonzero(((high >= bounds[:2]) & (low <= bounds[2:])).all(axis=1))
+    if not len(candidates):
+        return channels, faces
+    polys = shapely.polygons(xz[candidates])
+    meets = (shapely.area(polys) > 1e-10) & shapely.intersects(polys, opening)
+    cut = candidates[meets]
+    if not len(cut):
+        return channels, faces
+    keep = np.ones(len(faces), dtype=bool)
+    keep[cut] = False
+    difference = shapely.difference(polys[meets], opening)
+    parts, parents = _parts(difference, cut)
+    tris, owners = shapely.get_parts(shapely.constrained_delaunay_triangles(parts), return_index=True)
+    if not len(tris):
+        return channels, faces[keep]
+    coords = shapely.get_coordinates(tris).reshape(-1, 4, 2)[:, :3]
+    source = parents[owners]
+    original = xz[source]
+    a, b = original[:, 1] - original[:, 0], original[:, 2] - original[:, 0]
+    winding = _cross(a, b)
+    flip = _cross(coords[:, 1] - coords[:, 0], coords[:, 2] - coords[:, 0]) * winding < 0
+    coords[flip] = coords[flip][:, [0, 2, 1]]
+    delta = coords - original[:, :1]
+    u = _cross(delta, b[:, None]) / winding[:, None]
+    v = _cross(a[:, None], delta) / winding[:, None]
+    weights = np.stack((1 - u - v, u, v), axis=-1)
+    offset = len(channels['positions'])
+    result = {}
+    for key, values in channels.items():
+        sampled = values[faces[source]]
+        if values.ndim == 1:
+            extra = np.repeat(sampled[:, 0], 3)
+        else:
+            extra = (weights @ sampled).reshape(-1, values.shape[1])
+        result[key] = np.concatenate((values, extra.astype(values.dtype)))
+    return result, np.concatenate((faces[keep], np.arange(offset, offset + coords.size // 2).reshape(-1, 3)))

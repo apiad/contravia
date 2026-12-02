@@ -12,14 +12,21 @@ import numpy as np
 import shapely
 from manifoldx.streaming import MeshData
 
-from contravia.stream.street_section import REACH, Band, section
+from contravia.stream.street_section import KERB, MEDIAN, PAVEMENT, REACH, Band, section
+from contravia.stream.structures import Structures, clip_sections
 
 STEP = 4.0
 GRADE_STEP = 20.0
 CLEARANCE = 0.10
 STRUCTURE_HEIGHT = 5.0
+TUNNEL_DEPTH = 8.5
 HEIGHT_TILE = 25.0
 EPS = 1e-8
+
+
+def _layer_height(layer):
+    return np.where(np.asarray(layer) < 0, np.asarray(layer) * TUNNEL_DEPTH,
+                    np.asarray(layer) * STRUCTURE_HEIGHT)
 
 
 def _expand(bounds, distance):
@@ -96,6 +103,7 @@ class StreetSurface:
         self._node_layer = lru_cache(maxsize=1024)(self._make_node_layer)
         self._junction = lru_cache(maxsize=512)(self._make_junction)
         self._height_tile = lru_cache(maxsize=64)(self._build_height_tile)
+        self.structures = Structures(self)
 
     def _layer(self, ref):
         profile = self.graph.profile(ref)
@@ -114,18 +122,26 @@ class StreetSurface:
     def _grade_ramp(self, ref, length):
         edge = self._edge(abs(ref))
         layer = self._layer(ref)
-        start = (self._node_layer(edge["a"]) - layer) * STRUCTURE_HEIGHT
-        end = (self._node_layer(edge["b"]) - layer) * STRUCTURE_HEIGHT
-        ramp = min(length / 2 if start and end else length, 45.0)
+        start = _layer_height(self._node_layer(edge["a"])) - _layer_height(layer)
+        end = _layer_height(self._node_layer(edge["b"])) - _layer_height(layer)
+        ramp = min(length / 2 if start and end else length, 60.0 if layer == 0 and min(start, end) < 0 else 45.0)
         return start, end, ramp
+
+    @staticmethod
+    def _ramp_anchors(length, grade):
+        start, end, ramp = grade
+        throat = min(8.0, ramp * 0.25)
+        return (throat if start < 0 else 0.0, ramp, length - ramp,
+                length - throat if end < 0 else length)
 
     @staticmethod
     def _ramp_at(stations, length, grade):
         start, end, ramp = grade
         if start * end > 0 and length <= 2 * ramp:
             return start + stations / length * (end - start)
-        return (start * np.maximum(0, 1 - stations / ramp)
-                + end * np.maximum(0, 1 - (length - stations) / ramp))
+        a, _, _, b = StreetSurface._ramp_anchors(length, grade)
+        return (start * np.clip((ramp - stations) / (ramp - a), 0, 1)
+                + end * np.clip((stations - (length - ramp)) / (ramp - length + b), 0, 1))
 
     def _cut(self, ref):
         edge = self._edge(abs(ref))
@@ -167,7 +183,7 @@ class StreetSurface:
             if ref < 0:
                 left, right = right, left
             grade = self._grade_ramp(ref, curve.length)
-            rise = (self._layer(ref) - layer) * STRUCTURE_HEIGHT + self._ramp_at(edge_end, curve.length, grade)
+            rise = (_layer_height(self._layer(ref)) - _layer_height(layer)) + self._ramp_at(edge_end, curve.length, grade)
             points = np.array([[center, left, right]])
             patches.extend(_raised_pieces(points, np.array([[0, rise, rise]]), color, layer))
             ends.append((angle, left, right, color, rise))
@@ -204,12 +220,15 @@ class StreetSurface:
                     steps.append((a, b))
         layer = self._layer(ref)
         result = []
+        profile = self.structures.profile(ref) if layer else None
         grade = self._grade_ramp(ref, curve.length)
         for a, b in steps:
             regular = curve.stations(STEP, a, b)
-            anchors = (grade[2], curve.length - grade[2]) if grade[0] or grade[1] else ()
+            anchors = self._ramp_anchors(curve.length, grade) if grade[0] or grade[1] else ()
             stations = np.asarray(sorted(set(regular).union(s for s in anchors if a < s < b)))
             deck_rise = self._ramp_at(stations, curve.length, grade)
+            if profile is not None:
+                deck_rise += np.interp(stations, profile.stations, profile.correction)
             points, tangents = curve.sample(stations)
             normal = np.stack((-tangents[:, 1], tangents[:, 0]), axis=1)
             if not detailed:
@@ -278,8 +297,8 @@ class StreetSurface:
         cells = np.floor(contact / GRADE_STEP).astype(int)
         road_y = self._grade(contact[:, None], cells)[:, 0]
         offsets = np.asarray([
-            (*rise[0], rise[1] + layer * STRUCTURE_HEIGHT) if rise is not None
-            else (0, 0, layer * STRUCTURE_HEIGHT)
+            (*rise[0], rise[1] + _layer_height(layer)) if rise is not None
+            else (0, 0, _layer_height(layer))
             for _, _, layer, rise in pieces
         ])[patch]
         road_y += np.sum(contact * offsets[:, :2], axis=1) + offsets[:, 2]
@@ -292,6 +311,9 @@ class StreetSurface:
         pieces = self._pieces(bounds, level)
         if not pieces:
             return np.empty((0, 3, 3)), np.empty((0, 3))
+        # At a grade-separated fork a sidewalk may overlap the diverging lane.
+        # Give the lane the shared area so its centre carries no kerb step.
+        pieces.sort(key=lambda piece: bool(piece[2]) and piece[1] in (KERB, MEDIAN, PAVEMENT))
         geometries = np.asarray([piece[0] for piece in pieces])
         if contact:
             # Drop pieces outside the tile before repairing and clipping them.
@@ -329,7 +351,7 @@ class StreetSurface:
         if not len(xz):
             return np.empty((0, 3, 3)), np.empty((0, 3))
         owners = owners[parents]
-        y = self._grade(xz, cells[parents]) + layers[owners, None] * STRUCTURE_HEIGHT
+        y = self._grade(xz, cells[parents]) + _layer_height(layers[owners, None])
         rises = np.asarray([(*piece[3][0], piece[3][1]) if piece[3] is not None else (0, 0, 0) for piece in pieces])
         y += np.sum(xz * rises[owners, None, :2], axis=-1) + rises[owners, None, 2]
         colors = np.asarray([piece[1] for piece in pieces])
@@ -353,16 +375,28 @@ class StreetSurface:
         return np.where(u + v <= 1, a + u * (b - a) + v * (c - a),
                         d + (1 - u) * (c - d) + (1 - v) * (b - d)) + CLEARANCE
 
-    def mesh(self, level, a, b):
+    def grade_at(self, points):
+        """Evaluate the common terrain grade triangles at world positions."""
+        return self._grade(points[:, None], np.floor(points / GRADE_STEP).astype(int))[:, 0]
+
+    def mesh(self, level, a, b, *, structures=True):
         """Return triangles with node-local x/z and absolute y."""
         x, z, side = self.terrain.node_box(level, a, b)
         triangles, colors = self._triangles((x, z, x + side, z + side), level)
-        if not len(triangles):
+        if not len(triangles) and not structures:
             return None
         normals = np.cross(triangles[:, 1] - triangles[:, 0], triangles[:, 2] - triangles[:, 0])
         flip = normals[:, 1] < 0
         triangles[flip] = triangles[flip][:, [0, 2, 1]]
         normals[flip] *= -1
+        if structures:
+            bounds = (x, z, x + side, z + side)
+            shell, paint = clip_sections(self.structures, bounds, level)
+            triangles = np.concatenate((triangles, shell))
+            colors = np.concatenate((colors, paint))
+            normals = np.concatenate((normals, np.cross(shell[:, 1] - shell[:, 0], shell[:, 2] - shell[:, 0])))
+        if not len(triangles):
+            return None
         normals /= np.linalg.norm(normals, axis=1)[:, None]
         positions = (triangles - [x, 0, z]).reshape(-1, 3).astype(np.float32)
         return MeshData(positions, np.repeat(normals, 3, axis=0).astype(np.float32),
@@ -378,9 +412,9 @@ class StreetSurface:
         stations = np.asarray(stations, dtype=float)
         if length <= EPS:
             layer = self._node_layer(self._edge(abs(ref))["a"])
-            return np.full(stations.shape, layer * STRUCTURE_HEIGHT)
+            return np.full(stations.shape, _layer_height(layer))
         grade = self._grade_ramp(ref, length)
-        return self._layer(ref) * STRUCTURE_HEIGHT + self._ramp_at(stations, length, grade)
+        return _layer_height(self._layer(ref)) + self._ramp_at(stations, length, grade)
 
     def route_height(self, ref, stations, positions):
         """Return the centreline grade at original-direction stations and world x/z.
@@ -392,9 +426,12 @@ class StreetSurface:
         positions = np.asarray(positions, dtype=float)
         if not len(stations):
             return np.empty(0)
-        cells = np.floor(positions / GRADE_STEP).astype(int)
-        y = self._grade(positions[:, None, :], cells)[:, 0]
-        return y + self.grade_offset(ref, stations, self._alignment(abs(ref)).length)
+        ref = abs(ref)
+        y = self.grade_at(positions) + self.grade_offset(ref, stations, self._alignment(ref).length)
+        profile = self.structures.profile(ref) if self._layer(ref) else None
+        if profile is not None:
+            y += np.interp(stations, profile.stations, profile.correction)
+        return y
 
     def _build_height_tile(self, a, b):
         x, z = a * HEIGHT_TILE, b * HEIGHT_TILE
@@ -420,6 +457,10 @@ class StreetSurface:
         if hint is not None and isfinite(hint):
             return heights[np.argmin(np.abs(heights - hint))]
         return heights.max()
+
+    def roof(self, x, z, above):
+        """Keep the driving camera in the bore at grade-separated crossings."""
+        return self.structures.roof(x, z, above)
 
     def height(self, x, z, near=None):
         """Sample the rendered top, preferring the closest deck to a vertical hint."""

@@ -224,6 +224,7 @@ class StreetGraph:
             raise ValueError("unsupported coordinate, station or index contract")
         self.source_sha256 = data["source_sha256"]
         self.source_bounds = data["bounds_wsen"]
+        self.province_shapes = data.get("province_shapes", {})
         if len(bytes.fromhex(self.source_sha256)) != 32:
             raise ValueError("invalid source digest")
 
@@ -405,6 +406,7 @@ def build(pbf: str | Path, path: str | Path) -> dict:
     import os
     from tempfile import NamedTemporaryFile
 
+    from contravia.stream.probe import province_shapes
     from contravia.street_source import pack, read
 
     with open(pbf, "rb") as source:
@@ -413,7 +415,8 @@ def build(pbf: str | Path, path: str | Path) -> dict:
     data = pack(roads, controls, restrictions, None, preserve_ways=True)
     del roads, controls, restrictions
     data.update(format="CTG", version=VERSION, projection=PROJECTION, alignment=ALIGNMENT,
-                stationing=STATIONING, index_cell=INDEX_CELL, source_sha256=digest)
+                stationing=STATIONING, index_cell=INDEX_CELL, source_sha256=digest,
+                province_shapes={name: shape.wkb_hex for name, shape in province_shapes(pbf).items()})
     data["profiles"] = [_profile(profile) for profile in data["profiles"]]
     nodes, edges = data["nodes"], data["edges"]
     mouths = defaultdict(list)

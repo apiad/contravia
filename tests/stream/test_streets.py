@@ -57,7 +57,7 @@ class Graph:
 
 
 def triangles(surface, level, a, b):
-    mesh = surface.mesh(level, a, b)
+    mesh = surface.mesh(level, a, b, structures=False)
     assert mesh is not None
     assert np.isfinite(mesh.normals).all()
     assert (mesh.normals[:, 1] > 0).all()
@@ -136,7 +136,7 @@ def test_height_selects_a_deck_and_can_sample_arrays_in_parallel():
     ground = Ground().height(20, 10)
     with ThreadPoolExecutor(max_workers=3) as pool:
         result = list(pool.map(lambda y: surface.height(20, 10, near=ground + y), [-5, 0, 5]))
-    np.testing.assert_allclose(result, ground + np.array([-4.9, 0.1, 5.1]))
+    np.testing.assert_allclose(result, ground + np.array([-8.4, 0.1, 5.1]))
     assert surface.height(20, 10) == pytest.approx(result[-1])
     np.testing.assert_allclose(surface.height([[20], [60]], [10, 12], near=ground),
                                [np.array([surface.height(20, z, near=ground) for z in [10, 12]]),
@@ -243,7 +243,8 @@ def test_structure_joins_explicit_approaches_at_shared_nodes(layer):
             assert np.min(np.abs(_hits(mesh, (x, 10)) - y)) < 0.001
     base = Ground().height(60, 10) + 0.1
     assert surface.height(60, 10, near=base) == pytest.approx(base)
-    assert surface.height(60, 10, near=base + layer * 5) == pytest.approx(base + layer * 5)
+    deck = base + (5 if layer > 0 else -8.5)
+    assert surface.height(60, 10, near=deck) == pytest.approx(deck)
 
 
 def test_tagged_section_boxes_measured_width_and_slopes_kerbs_at_both_lods():
@@ -333,8 +334,8 @@ def test_grade_offset_uses_supplied_stations_and_length_without_terrain_or_align
         pytest.fail("The map supplies the alignment length")
 
     monkeypatch.setattr(surface, "_alignment", unexpected_alignment)
-    np.testing.assert_allclose(surface.grade_offset(-1, [0, 20, 40], 40), [0, -2.5, -5])
-    np.testing.assert_allclose(surface.grade_offset(2, [0, 20, 40], 40), [-5, -5, -5])
+    np.testing.assert_allclose(surface.grade_offset(-1, [0, 20, 40], 40), [0, -5.3125, -8.5])
+    np.testing.assert_allclose(surface.grade_offset(2, [0, 20, 40], 40), [-8.5, -8.5, -8.5])
 
 
 def test_scatter_checks_the_footprint_and_the_height_of_each_deck():

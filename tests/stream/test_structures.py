@@ -1,0 +1,80 @@
+"""Exercise the shared profile through rendered meshes and wheel contact."""
+
+import numpy as np
+import pytest
+import shapely
+
+from contravia.stream.probe import wheel_steps
+from contravia.stream.streets import StreetSurface, _hits
+from contravia.stream.structures import cut_ground
+from tests.stream.test_streets import Graph, Ground
+
+
+class Flat(Ground):
+    def height(self, x, z, near=None):
+        return np.full(np.broadcast(x, z).shape, 20.0)
+
+
+def test_bridge_deck_and_shell_cross_the_same_cell_edge():
+    graph = Graph([(5, 10), (77, 10)], [(0, 1, [], {"layer": 1})])
+    surface = StreetSurface(Flat(), graph)
+    profile = surface.structures.profile(1)
+    for cell in (0, 1):
+        road = surface.mesh(0, cell, 0, structures=False)
+        shell = surface.mesh(0, cell, 0)
+        assert len(shell.indices) > len(road.indices)
+        top = road.positions[road.indices].reshape(-1, 3, 3) + [20 * cell, 0, 0]
+        assert _hits(top, (20, 10))[0] == pytest.approx(profile.heights[0], abs=1e-5)
+        assert np.isfinite(shell.normals).all()
+        assert np.min(shell.positions[:, 0]) >= 0
+        assert np.max(shell.positions[:, 0]) <= 20
+    assert wheel_steps(surface, 1) < 0.05
+
+
+def test_two_tunnel_mouths_join_the_approaches_and_open_the_ground():
+    graph = Graph([(-50, 10), (5, 10), (77, 10), (140, 10)],
+                  [(0, 1, [], {}), (1, 2, [], {"layer": -1}), (2, 3, [], {})])
+    surface = StreetSurface(Flat(), graph)
+    profile = surface.structures.profile(2)
+    np.testing.assert_allclose(profile.heights, 11.6)
+    assert wheel_steps(surface, 2) < 0.05
+    for station in profile.stations[[0, -1]]:
+        q = graph.alignment(2).sample(station + np.array([-0.01, 0, 0.01]))[0]
+        assert np.ptp(surface.height(*q.T, near=11.6)) < 0.01
+    for x in (4, 78):
+        opening = surface.structures.opening((x - 3, 0, x + 3, 20), 0)
+        assert opening.covers(shapely.Point(x, 10))
+        assert not opening.covers(shapely.Point(x, 16))
+
+
+def test_parallel_tunnel_walls_stay_out_of_both_driving_envelopes():
+    graph = Graph([(5, 6), (77, 6), (77, 10), (5, 10)],
+                  [(0, 1, [], {"layer": -1}), (2, 3, [], {"layer": -1})])
+    surface = StreetSurface(Flat(), graph)
+    mesh = surface.mesh(0, 1, 0)
+    wall = mesh.positions[np.abs(mesh.normals[:, 2]) > 0.99]
+    assert len(wall)
+    assert not np.any((wall[:, 2] > 4) & (wall[:, 2] < 12))
+    assert surface.roof(25, 6, 12.6) == pytest.approx(17.1)
+    assert surface.roof(25, 10, 12.6) == pytest.approx(17.1)
+
+
+def test_piers_clear_the_width_of_every_crossing_road():
+    graph = Graph([(0, 10), (60, 10), (12, -30), (12, 30)],
+                  [(0, 1, [], {"layer": 1}), (2, 3, [], {})])
+    surface = StreetSurface(Flat(), graph)
+    piers = list(surface.structures.piers(1, surface.structures.profile(1)))
+    assert len(piers) == 1
+    assert piers[0][0][..., 0].mean() == pytest.approx(36.0)
+
+
+def test_cut_ground_preserves_winding_and_interpolates_attributes():
+    positions = np.array([[0, 0, 0], [0, 0, 10], [10, 10, 0]], dtype=np.float32)
+    hole = shapely.box(1, 1, 2, 2)
+    channels, faces = cut_ground(hole, {"positions": positions}, np.array([0, 1, 2]))
+    triangles = channels["positions"][faces]
+    np.testing.assert_allclose(triangles[..., 0], triangles[..., 1])
+    assert np.all(np.cross(triangles[:, 1] - triangles[:, 0], triangles[:, 2] - triangles[:, 0])[:, 1] > 0)
+    remaining = shapely.union_all(shapely.polygons(triangles[..., [0, 2]]))
+    assert remaining.area == pytest.approx(49)
+    assert remaining.intersection(hole).area == 0

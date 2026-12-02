@@ -62,6 +62,14 @@ def main(argv: list[str] | None = None) -> None:
     p.add_argument("--size", type=_size, default=(1920, 1080), help="the frame, as 1920x1080")
     p.add_argument("--layers", default="all", help="the layers to draw, as in play")
 
+    from contravia.geo import PROVINCES
+
+    p = sub.add_parser("probe", help="measure the wheel contact steps over a province's structures")
+    p.add_argument("--province", required=True, choices=[name for name, _ in PROVINCES])
+    p.add_argument("--structures", action="store_true", required=True)
+    p.add_argument("--data", default="data/stream", help="the folder holding island.ctr and streets.ctg")
+    p.add_argument("--osm", help="the source PBF, for street graphs packed without province boundaries")
+
     args = parser.parse_args(argv)
     if args.command in ("play", "bench"):
         select_core()
@@ -78,6 +86,15 @@ def main(argv: list[str] | None = None) -> None:
             pack_streets(args.osm, Path(args.out).parent)
         else:
             pack(args.data, args.out, step=args.step, levels=args.levels, jobs=args.jobs, osm=args.osm)
+    elif args.command == "probe":
+        from contravia.stream.probe import run
+
+        try:
+            status = run(args.data, args.province, args.osm)
+        except (OSError, ValueError) as exc:
+            parser.error(str(exc))
+        if status:
+            raise SystemExit(status)
     elif args.command == "play":
         from contravia.stream.entry import main as play
 
