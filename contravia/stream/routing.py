@@ -151,21 +151,33 @@ class Router:
         return snaps
 
     def _outgoing(self, incoming):
+        """Return permitted signed exits without imposing an arrival lane."""
+        return sorted({ref for ref, _ in self._steps(incoming)})
+
+    def _steps(self, incoming, lane=None):
         node_id = self._node(incoming, True)
         node = self.graph.nodes[node_id]
         if not _allows_node(node):
             return
         junction = node.get("junction")
         if junction is not None:
-            yield from sorted({move[2] for move in junction["movements"]
-                               if move[0] == incoming and (len(move) < 7 or move[6] is None)})
+            choices = set()
+            for move in junction["movements"]:
+                if move[0] != incoming or (len(move) >= 7 and move[6] is not None):
+                    continue
+                if lane is not None and move[1] != lane:
+                    continue
+                out = move[2]
+                internal = "compound_owner" in node and "compound_owner" in self.graph.edge(out)
+                choices.add((out, move[3] if internal else None))
+            yield from sorted(choices)
             return
         if getattr(self.graph, "road_rules", 0):
             return
         forbid, only = self.rules.get((node_id, incoming), ((), ()))
         for ref in node["mouths"]:
             if ref not in forbid and (not only or ref in only) and ref in self._directions(abs(ref)):
-                yield ref
+                yield ref, None
 
     def route(self, start, end, cancelled=lambda: False, *, height=None):
         """Sample a public motor route in XZ, or in XYZ with the supplied edge height sampler."""
@@ -179,13 +191,14 @@ class Router:
         frontier, costs, previous = [], {}, {}
         serial = count()
         best, finish, last = float("inf"), None, None
+        last_lane = None
 
         def partial(ref, snap, from_start):
             station, length = snap[ref]
             return station if (ref > 0) == from_start else length - station
 
-        def push(ref, active, cost, parent):
-            state = (ref, active)
+        def push(ref, active, lane, cost, parent):
+            state = (ref, active, lane)
             if cost < costs.get(state, float("inf")):
                 costs[state], previous[state] = cost, parent
                 node = self.graph.nodes[self._node(ref, True)]
@@ -196,12 +209,12 @@ class Router:
                 delta = (ends[ref][0] - starts[ref][0]) * (1 if ref > 0 else -1)
                 if 0 <= delta < best:
                     best, last = delta, ref
-            push(ref, self._advance((), ref), partial(ref, starts, False), None)
+            push(ref, self._advance((), ref), None, partial(ref, starts, False), None)
 
         visited = 0
         while frontier:
             estimate, _, cost, state = heappop(frontier)
-            ref, active = state
+            ref, active, lane = state
             if estimate >= best or cancelled():
                 break
             if cost != costs[state]:
@@ -209,26 +222,28 @@ class Router:
             visited += 1
             if visited > SEARCH_LIMIT:
                 raise SearchLimit
-            for outgoing in self._outgoing(ref):
+            for outgoing, next_lane in self._steps(ref, lane):
                 continuation = self._advance(active, outgoing)
                 if continuation is None:
                     continue
                 if outgoing in ends:
                     total = cost + partial(outgoing, ends, True)
                     if total < best:
-                        best, finish, last = total, state, outgoing
-                push(outgoing, continuation, cost + edge_length(abs(outgoing)), state)
+                        best, finish, last, last_lane = total, state, outgoing, next_lane
+                push(outgoing, continuation, next_lane, cost + edge_length(abs(outgoing)), state)
 
         if last is None or cancelled():
             return None
-        refs = [last]
+        refs, lanes = [last], [last_lane]
         while finish is not None:
             refs.append(finish[0])
+            lanes.append(finish[2])
             finish = previous[finish]
         refs.reverse()
-        return self._sample_route(refs, starts[refs[0]][0], ends[refs[-1]][0], height, cancelled)
+        lanes.reverse()
+        return self._sample_route(refs, starts[refs[0]][0], ends[refs[-1]][0], height, cancelled, lanes)
 
-    def _joins(self, refs, start, end):
+    def _joins(self, refs, start, end, lanes):
         """Read the selected physical movement and the cut station on each leg."""
         joins = []
         lane = None
@@ -241,7 +256,9 @@ class Router:
                 continue
             candidates = [move for move in junction.get("movements", ())
                           if move[0] == arrival and move[2] == departure
-                          and (len(move) < 7 or move[6] is None)]
+                          and (len(move) < 7 or move[6] is None)
+                          and (lanes[i] is None or move[1] == lanes[i])
+                          and (lanes[i + 1] is None or move[3] == lanes[i + 1])]
             mouths = {ref: station for ref, _, station, *_ in junction["mouths"]}
             a, b = mouths.get(-arrival), mouths.get(departure)
             if (not candidates or a is None or b is None
@@ -255,8 +272,9 @@ class Router:
             joins.append((a, b, np.asarray(move[4])))
         return [None, *joins, None]
 
-    def _sample_route(self, refs, start, end, height, cancelled):
-        joins = self._joins(refs, start, end) if getattr(self.graph, "road_rules", 0) else [None] * (len(refs) + 1)
+    def _sample_route(self, refs, start, end, height, cancelled, lanes):
+        joins = (self._joins(refs, start, end, lanes) if getattr(self.graph, "road_rules", 0)
+                 else [None] * (len(refs) + 1))
         sections = []
         for i, (ref, incoming, outgoing) in enumerate(zip(refs, joins, joins[1:])):
             if cancelled():

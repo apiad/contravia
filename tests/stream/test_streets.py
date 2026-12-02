@@ -523,3 +523,57 @@ def test_two_arm_bend_can_reserve_room_for_a_legal_continuation():
         (-1, 2), (-2, 1),
     }
     assert all(2 * cut < length for _, cut, _, length, _, _ in result["mouths"])
+
+
+def test_compound_junction_keeps_the_short_link_and_service_destination():
+    from contravia.stream.road_network import normalize
+    from contravia.stream.routing import Router
+
+    graph = Graph([(0, 0), (3.4, 0), (-50, 0), (50, 0), (0, 40), (3.4, -40), (3.4, 4)], [
+        (0, 1, [], {"width": 10}),
+        (2, 0, [], {"width": 10}),
+        (1, 3, [], {"width": 10}),
+        (0, 4, [], {"width": 4}),
+        (1, 5, [], {"width": 8}),
+        (1, 6, [], {"width": 4, "highway": "service"}),
+    ])
+    graph.road_rules = 3
+    graph.turn_rules = ()
+    edges = [dict(graph.edge(ref), knots=[], profile=ref - 1) for ref in graph.lines]
+    profiles = [graph.profile(ref) for ref in graph.lines]
+    for profile in profiles:
+        profile.update(general_access=True, forward=True, backward=True)
+    stats = normalize(dict(edges=edges, profiles=profiles, nodes=graph.nodes), validate=True)
+
+    compound = graph.nodes["0"]["compound"]
+    assert stats["compounds"] == {"constructed": 1}
+    assert compound["nodes"] == ["0", "1"]
+    assert compound["external_mouths"] == [("0", -2), ("0", 4), ("1", 3), ("1", 5), ("1", 6)]
+    (ref, start, end, length), = compound["internal_links"]
+    assert ref == 1 and length == pytest.approx(end - start)
+    assert 0 < start < end < graph.alignment(ref).length
+    assert edges[ref - 1]["compound_owner"] == "0"
+    assert graph.nodes["6"]["mouths"] == [-6]
+
+    for rings in compound["boundaries"]:
+        polygon = shapely.Polygon(rings[0], rings[1:])
+        assert polygon.is_valid and polygon.exterior.is_ccw
+        assert all(not ring.is_ccw for ring in polygon.interiors)
+
+    for ref, edge in enumerate(edges, 1):
+        _, alignment, profile = graph.lines[ref]
+        graph.lines[ref] = edge, alignment, profile
+    router = Router(graph)
+    route = router.route((-30, 0), (32, 0))
+    assert route is not None
+    np.testing.assert_allclose(route[[0, -1]], [(-30, 0), (32, 0)])
+    assert router.route((3.4, -30), (3.4, 3.5)) is not None
+
+    # The geometrically reachable corridor must disappear when the far
+    # junction accepts only a different lane on the short internal link.
+    far = graph.nodes["1"]["junction"]
+    far["movements"] = [
+        (*move[:1], move[1] + 10, *move[2:]) if move[0] == 1 else move
+        for move in far["movements"]
+    ]
+    assert router.route((-30, 0), (32, 0)) is None

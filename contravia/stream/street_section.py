@@ -12,6 +12,7 @@ YELLOW = (0.78, 0.53, 0.12)
 
 # Also bounds the index halo. The production pack is checked against this envelope.
 REACH = 64.0
+SURFACE_STEP = 4.0
 
 
 @dataclass(frozen=True)

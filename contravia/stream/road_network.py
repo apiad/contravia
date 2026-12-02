@@ -1,20 +1,22 @@
 """Resolve junction footprints before the streaming reader opens the road pack."""
 
 from collections import Counter, defaultdict
-from math import atan2, cos, pi, tan
+from math import atan2, ceil, cos, dist, floor, pi, tan
 
 import numpy as np
 import shapely
 
 from contravia.stream.road_validation import check_movement, stock_car
 from contravia.stream.routing import _allows_node
-from contravia.stream.street_section import REACH, lane_offsets, packed_section
+from contravia.stream.street_section import REACH, SURFACE_STEP, lane_offsets, packed_section
 from contravia.street_alignment import Alignment
 
-RULES_VERSION = 2
-READABLE_RULES = (1, RULES_VERSION)
+RULES_VERSION = 3
+READABLE_RULES = (1, 2, RULES_VERSION)
 EPS = 1e-6
 THROUGH_ANGLE = pi / 6
+MAX_COMPOUND_NODES = 8
+MAX_COMPOUND_SPAN = 64.0
 
 
 def _mouths(node, edges, profiles, nodes):
@@ -33,9 +35,9 @@ def _mouths(node, edges, profiles, nodes):
     return sorted(mouths, key=lambda mouth: mouth[:2])
 
 
-def resolve_junction(node, edges, profiles, nodes, rules=None, vehicle=None):
+def resolve_junction(node, edges, profiles, nodes, rules=None, vehicle=None, *, demands=None):
     """Resolve geometry and retry tight turns without losing a valid movement."""
-    result = _resolve_junction(node, edges, profiles, nodes, rules, vehicle)
+    result = _resolve_junction(node, edges, profiles, nodes, rules, vehicle, demands=demands)
     if result is None or vehicle is None:
         return result
     two_arms = len(result["mouths"]) == 2
@@ -54,17 +56,20 @@ def resolve_junction(node, edges, profiles, nodes, rules=None, vehicle=None):
 
     original = allowed(result)
     for extra in (2.0, 4.0):
-        trial = _resolve_junction(node, edges, profiles, nodes, rules, vehicle, extra=extra)
+        trial_demands = {} if demands is not None else None
+        trial = _resolve_junction(node, edges, profiles, nodes, rules, vehicle, extra=extra, demands=trial_demands)
         recovered = allowed(trial)
         if original < recovered:
             trial["extra_reserve_m"] = extra
             result, original = trial, recovered
+            if demands is not None:
+                demands.update(trial_demands)
             if not two_arms or len(recovered) == len(trial["movements"]):
                 break
     return result
 
 
-def _resolve_junction(node, edges, profiles, nodes, rules, vehicle, *, extra=0.0):
+def _resolve_junction(node, edges, profiles, nodes, rules, vehicle, *, extra=0.0, shared_clearance=None, demands=None):
     """Return ordered mouths and footprint triangles with mouth-height references."""
     if len(node["mouths"]) < 2:
         return None
@@ -96,7 +101,9 @@ def _resolve_junction(node, edges, profiles, nodes, rules, vehicle, *, extra=0.0
         if ref < 0:
             left, right = right, left
         ends.append((ref, cut, station, curve.length, left, right))
-        if vehicle is not None:
+        if demands is not None:
+            demands[ref] = reserve
+        if vehicle is not None and shared_clearance is None:
             span = min(vehicle.front, curve.length - cut)
             delta = tangent * span * (1 if ref > 0 else -1)
             extensions.append([left, right, right + delta, left + delta])
@@ -141,15 +148,20 @@ def _resolve_junction(node, edges, profiles, nodes, rules, vehicle, *, extra=0.0
 
     polygons = shapely.polygons([[point for point, _ in corners] for _, corners in triangles])
     area = shapely.orient_polygons(shapely.union_all(polygons[shapely.area(polygons) > EPS]))
-    boundaries = []
-    for polygon in shapely.get_parts(area):
-        boundaries.append([ring.coords[:] for ring in [polygon.exterior, *polygon.interiors]])
+    boundaries = _rings(area)
     clearance = area
-    if extensions:
+    if shared_clearance is not None:
+        clearance = shared_clearance
+    elif extensions:
         clearance = shapely.union_all([area, *shapely.polygons(extensions)]).buffer(0.001)
         shapely.prepare(clearance)
     movements = _movements(node, mouths, lane_ends, rules or {}, clearance, vehicle)
     return {"mouths": ends, "triangles": triangles, "boundaries": boundaries, "movements": movements}
+
+
+def _rings(area):
+    return [[ring.coords[:] for ring in [polygon.exterior, *polygon.interiors]]
+            for polygon in shapely.get_parts(area) if polygon.geom_type == "Polygon"]
 
 
 def _inside_first(lanes, ref):
@@ -224,6 +236,143 @@ def _movements(node, mouths, lane_ends, rules, clearance, vehicle):
     return movements
 
 
+def _footprint_sections(ref, start, end, edges, profiles, nodes):
+    """Use the same global station lattice as the rendered carriageway."""
+    edge = edges[abs(ref) - 1]
+    curve = Alignment([nodes[edge["a"]]["xz"], *edge["knots"], nodes[edge["b"]]["xz"]])
+    stations = curve.stations(SURFACE_STEP, start, end)
+    if len(stations) < 2:
+        return ()
+    points, tangents = curve.sample(stations)
+    normals = np.stack((-tangents[:, 1], tangents[:, 0]), axis=1)
+    bands, _ = packed_section(profiles[edge["profile"]])
+    sides = points[:, None] + normals[:, None] * np.array([bands[0].left, bands[-1].right])[None, :, None]
+    rows = np.arange(len(points) - 1)[:, None] + [0, 1, 1, 0]
+    return shapely.polygons(sides[rows, [0, 0, 1, 1]])
+
+
+def _flat_junction(node, edges, profiles):
+    if node.get("osm", {}).get("barrier"):
+        return False
+    for ref, *_ in node["junction"]["mouths"]:
+        profile = profiles[edges[abs(ref) - 1]["profile"]]
+        tags = profile["osm"]
+        if (profile["layer"] or profile["structure"] != "none"
+                or tags.get("junction") in {"roundabout", "circular"}
+                or tags.get("median") in {"yes", "raised", "grass"}
+                or tags.get("divider") in {"kerb", "grass"}):
+            return False
+    return True
+
+
+def _compound_members(nodes, edges, profiles, reservations):
+    """Find connected overlaps; keep cycles and oversized groups unchanged."""
+    neighbors = defaultdict(list)
+    for ref, edge in enumerate(edges, 1):
+        a, b = edge["a"], edge["b"]
+        if a == b or a not in reservations or b not in reservations:
+            continue
+        a_cut, length, a_demand = reservations[a].get(ref, (0, 0, 0))
+        b_cut, _, b_demand = reservations[b].get(-ref, (0, 0, 0))
+        if (not a_cut or not b_cut or length > MAX_COMPOUND_SPAN
+                or a_demand + b_demand <= length):
+            continue
+        if _flat_junction(nodes[a], edges, profiles) and _flat_junction(nodes[b], edges, profiles):
+            neighbors[a].append((b, ref))
+            neighbors[b].append((a, ref))
+    seen = set()
+    for root in sorted(neighbors):
+        if root in seen:
+            continue
+        seen.add(root)
+        group, inner = [root], set()
+        for ident in group:
+            for other, ref in neighbors[ident]:
+                inner.add(ref)
+                if other not in seen:
+                    seen.add(other)
+                    group.append(other)
+        if (len(group) > MAX_COMPOUND_NODES or len(inner) != len(group) - 1
+                or any(dist(nodes[a]["xz"], nodes[b]["xz"]) > MAX_COMPOUND_SPAN
+                       for i, a in enumerate(group) for b in group[:i])):
+            yield group, None
+        else:
+            yield group, inner
+
+
+def _compound_surface(group, internal, edges, profiles, nodes, vehicle):
+    faces, strips, exterior, links, aprons = [], [], [], [], []
+    members = set(group)
+    for ident in group:
+        junction = nodes[ident]["junction"]
+        faces.extend(shapely.Polygon(rings[0], rings[1:]) for rings in junction["boundaries"])
+        for ref, _, station, length, *_ in junction["mouths"]:
+            edge = edges[abs(ref) - 1]
+            other = edge["b" if ref > 0 else "a"]
+            if other in members and abs(ref) not in internal:
+                return None  # An additional link closes a cycle inside the group.
+            far_junction = nodes[other].get("junction") or {}
+            far_station = next((row[2] for row in far_junction.get("mouths", ()) if row[0] == -ref),
+                               length if ref > 0 else 0)
+            if abs(ref) in internal:
+                if ref > 0:
+                    strips.extend(_footprint_sections(ref, station, far_station, edges, profiles, nodes))
+                    links.append((ref, station, far_station, far_station - station))
+                continue
+            exterior.append((ident, ref))
+            # Include the actual rendered interval past the mouth. Rounding
+            # outwards preserves the vertices of the uncut rendered ribbon.
+            overhang = max(vehicle.front, vehicle.rear)
+            if ref > 0:
+                start, end = station, min(far_station, ceil((station + overhang) / SURFACE_STEP) * SURFACE_STEP)
+            else:
+                start, end = max(far_station, floor((station - overhang) / SURFACE_STEP) * SURFACE_STEP), station
+            aprons.extend(_footprint_sections(ref, start, end, edges, profiles, nodes))
+    if len(exterior) < 2 or not all(p.is_valid for p in (*faces, *strips, *aprons)):
+        return None
+    surface = shapely.orient_polygons(shapely.union_all([*faces, *strips]))
+    clearance = shapely.union_all([surface, *aprons]).buffer(0.001)
+    shapely.prepare(clearance)
+    return clearance, {"nodes": sorted(group), "external_mouths": sorted(exterior),
+                       "internal_links": sorted(links), "boundaries": _rings(surface)}
+
+
+def _resolve_compounds(nodes, edges, profiles, rules, vehicle, reservations):
+    stats = Counter()
+    for group, internal in _compound_members(nodes, edges, profiles, reservations):
+        if internal is None:
+            stats["bounded_or_cyclic"] += 1
+            continue
+        if not any(move[6] for ident in group for move in nodes[ident]["junction"]["movements"]):
+            continue
+        surface = _compound_surface(group, internal, edges, profiles, nodes, vehicle)
+        if surface is None:
+            stats["invalid_surface"] += 1
+            continue
+        clearance, compound = surface
+        changes = {}
+        for ident in group:
+            node = nodes[ident]
+            original = node["junction"]
+            trial = _resolve_junction(node, edges, profiles, nodes, rules.get(ident), vehicle,
+                                      extra=original.get("extra_reserve_m", 0), shared_clearance=clearance)
+            allowed = {tuple(move[:4]) for move in trial["movements"] if move[6] is None}
+            if any(move[6] is None and tuple(move[:4]) not in allowed for move in original["movements"]):
+                stats["regression"] += 1
+                break
+            changes[ident] = trial["movements"]
+        else:
+            owner = min(group)
+            nodes[owner]["compound"] = compound
+            for ref in internal:
+                edges[ref - 1]["compound_owner"] = owner
+            for ident, movements in changes.items():
+                nodes[ident]["compound_owner"] = owner
+                nodes[ident]["junction"]["movements"] = movements
+            stats["constructed"] += 1
+    return dict(sorted(stats.items()))
+
+
 def normalize(data, *, validate=False):
     """Resolve each junction once in stable OSM identifier order."""
     nodes, edges, profiles = data["nodes"], data["edges"], data["profiles"]
@@ -234,18 +383,27 @@ def normalize(data, *, validate=False):
             (only if rule["effect"] == "only" else forbid).add(rule["departure"])
     vehicle = stock_car() if validate else None
     failures = Counter()
+    reservations = {}
     count = movements = expanded = 0
     unresolved = Counter(rule["reason"] for rule in data.get("turn_rules", ())
                          if rule["status"] == "unresolved")
     for ident in sorted(nodes):
         node = nodes[ident]
-        junction = resolve_junction(node, edges, profiles, nodes, rules.get(ident), vehicle)
+        demands = {} if vehicle else None
+        junction = resolve_junction(node, edges, profiles, nodes, rules.get(ident), vehicle, demands=demands)
         if junction is not None:
             node["junction"] = junction
             count += 1
             expanded += "extra_reserve_m" in junction
+            short = {ref: (cut, length, demands[ref]) for ref, cut, _, length, *_ in junction["mouths"]
+                     if demands is not None and length <= MAX_COMPOUND_SPAN}
+            if short:
+                reservations[ident] = short
+    compounds = _resolve_compounds(nodes, edges, profiles, rules, vehicle, reservations) if vehicle else {}
+    for node in nodes.values():
+        if junction := node.get("junction"):
             movements += len(junction["movements"])
             failures.update(move[6] for move in junction["movements"] if move[6] is not None)
-    return {"junctions": count, "expanded_junctions": expanded, "movements": movements,
+    return {"junctions": count, "expanded_junctions": expanded, "compounds": compounds, "movements": movements,
             "unresolved_restrictions": dict(sorted(unresolved.items())),
             "movement_failures": dict(sorted(failures.items()))}

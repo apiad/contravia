@@ -12,10 +12,12 @@ import numpy as np
 import shapely
 from manifoldx.streaming import MeshData
 
-from contravia.stream.street_section import KERB, MEDIAN, PAVEMENT, REACH, Band, packed_section, section
+from contravia.stream.street_section import (
+    KERB, MEDIAN, PAVEMENT, REACH, Band, packed_section, section,
+)
+from contravia.stream.street_section import SURFACE_STEP as STEP
 from contravia.stream.structures import Structures, clip_sections
 
-STEP = 4.0
 GRADE_STEP = 20.0
 CLEARANCE = 0.10
 STRUCTURE_HEIGHT = 5.0
