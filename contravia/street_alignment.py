@@ -66,7 +66,11 @@ class Alignment:
         return half * (np.linalg.norm(a + t * (b + t * c), axis=-1) @ GAUSS_W)
 
     def _station(self, span, t):
-        part = min(int(t * SUBDIVISIONS), SUBDIVISIONS - 1)
+        if t == 1.0:
+            # The stored prefix defines the end station. Reintegrating the
+            # last part independently can round one value beyond it.
+            return float(self._prefix[(span + 1) * SUBDIVISIONS])
+        part = int(t * SUBDIVISIONS)
         return float(self._prefix[span * SUBDIVISIONS + part] + self._integral(
             self.derivatives[span], np.float64(part / SUBDIVISIONS), np.float64(t)
         ))

@@ -351,3 +351,12 @@ def test_country_connector_uses_source_way_at_the_departure_end():
     assert _short_connectors({"a", "c"}, set(), edges, profiles, nodes) == {1, 2}
     edges[1]["osm_ways"].reverse()
     assert _short_connectors({"a", "c"}, set(), edges, profiles, nodes) == set()
+
+
+def test_clipped_alignment_uses_the_canonical_last_station():
+    from contravia.street_alignment import Alignment
+
+    curve = Alignment([(0, 7), (10, 5), (20, -3), (30, -9)])
+    interval, = curve.spans((-100, -100, 100, 100))
+    assert interval == (0, curve.length)
+    assert curve.stations(0.25, *interval)[-1] == curve.length
