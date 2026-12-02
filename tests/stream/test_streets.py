@@ -723,3 +723,12 @@ def test_reservation_retries_with_unequal_tangent_arms_on_a_skew_service_crossin
     assert move[6] is None
     p, q, r, s = np.asarray(move[4])
     assert np.linalg.norm(q - p) != pytest.approx(np.linalg.norm(s - r))
+
+
+def test_quinta_west_uses_its_own_ramp_grade_under_an_overlapping_shoulder(varadero):
+    start = [-5339.170795, 662.629514]
+    end = [-5338.890137, 662.392147]
+    points = np.linspace(start, end, 31)
+    heights = varadero.height(*points.T, near=-4.5)
+    assert np.max(np.abs(np.diff(heights))) < 0.01
+    _assert_matches_mesh(varadero, points, heights)

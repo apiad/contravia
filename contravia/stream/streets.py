@@ -222,7 +222,7 @@ class StreetSurface:
                 patches.extend(_raised_pieces(points, np.array([[0, rise, next_rise]]), color, layer))
         return cuts, tuple(patches)
 
-    def _ribbon(self, ref, bounds, detailed):
+    def _ribbon(self, ref, bounds, detailed, *, ramp_shoulders=None):
         """Sweep full station intervals before clipping, including the outermost bands."""
         curve = self._alignment(ref)
         if curve.length <= EPS:
@@ -246,6 +246,12 @@ class StreetSurface:
         result = []
         profile = self.structures.profile(ref) if layer else None
         grade = self._grade_ramp(ref, curve.length)
+        split_shoulders = ramp_shoulders is not None and (grade[0] or grade[1])
+        half_width = self.graph.profile(ref)["width_m"] / 2 if split_shoulders else 0
+
+        def shoulder(band):
+            return split_shoulders and (band.right <= -half_width + EPS or band.left >= half_width - EPS)
+
         for a, b in steps:
             regular = curve.stations(STEP, a, b)
             anchors = self._ramp_anchors(curve.length, grade) if grade[0] or grade[1] else ()
@@ -258,7 +264,8 @@ class StreetSurface:
             if not detailed:
                 reduced = []
                 for band in bands:
-                    if not any(band.rise) and reduced and not any(reduced[-1].rise):
+                    if (not any(band.rise) and reduced and not any(reduced[-1].rise)
+                            and shoulder(reduced[-1]) == shoulder(band)):
                         reduced[-1] = Band(reduced[-1].left, band.right, road)
                     else:
                         reduced.append(Band(band.left, band.right, road, band.rise))
@@ -268,6 +275,7 @@ class StreetSurface:
             faded = np.clip(np.minimum(stations - start, end - stations) / STEP, 0, 1)
             rows = np.arange(len(points) - 1)[:, None] + [0, 1, 1, 0]
             for band in draw_bands:
+                patches = ramp_shoulders if shoulder(band) else result
                 sides = points[:, None] + normal[:, None] * np.asarray([band.left, band.right])[None, :, None]
                 quads = sides[rows, [0, 0, 1, 1]]
                 if not any(band.rise) and not np.any(deck_rise):
@@ -276,29 +284,32 @@ class StreetSurface:
                         if band.marking and (stations[i] < start + STEP or stations[i + 1] > end - STEP
                                              or floor(stations[i] / STEP) % 2):
                             color = road
-                        result.append((quad, color, layer, None))
+                        patches.append((quad, color, layer, None))
                     continue
                 # A nonplanar sweep has two affine patches. Keep their common
                 # station edge at one height even as the tangent rotates.
                 heights = deck_rise[rows] + faded[rows] * np.asarray(band.rise)[[0, 0, 1, 1]]
                 for corners in ([0, 1, 2], [0, 2, 3]):
-                    result.extend(_raised_pieces(quads[:, corners], heights[:, corners], band.color, layer))
+                    patches.extend(_raised_pieces(quads[:, corners], heights[:, corners], band.color, layer))
         return result
 
     def _pieces(self, bounds, level, *, detailed=True):
         refs = self.graph.query(_expand(bounds, REACH * 2), level)
-        patches = []
+        patches, ramp_shoulders = [], []
         nodes = set()
         for ref in refs:
             edge = self._edge(abs(ref))
             nodes.update((edge["a"], edge["b"]))
-            patches.extend(self._ribbon(ref, bounds, detailed=detailed and level == 0))
+            patches.extend(self._ribbon(ref, bounds, detailed=detailed and level == 0,
+                                        ramp_shoulders=ramp_shoulders))
         for node in sorted(nodes):
             x, z = self.graph.nodes[node]["xz"]
             x0, z0, x1, z1 = _expand(bounds, REACH * 2)
             if x0 <= x <= x1 and z0 <= z <= z1:
                 patches.extend(self._junction(node)[1])
-        return patches
+        # A shoulder can overlap the adjacent bore's driving lane on a
+        # skew approach. Let the carriageway retain its own grade.
+        return patches + ramp_shoulders
 
     def scatter_clear(self, xz, y, radius, height):
         """Return the placements whose footprint and low profile clear the local streets."""
