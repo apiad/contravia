@@ -607,17 +607,38 @@ class StreetSurface:
             fallback = self.terrain.height(x.reshape(1), z.reshape(1),
                                            near=None if hints is None else hints.reshape(1))
             return np.asarray(fallback).item()
-        result = np.empty(x.shape, dtype=float)
-        misses = np.ones(x.shape, dtype=bool)
-        for i in np.ndindex(x.shape):
-            y = self._contact_height(x[i], z[i], None if hints is None else hints[i])
-            if y is not None:
-                result[i] = y
+        shape = x.shape
+        x, z = x.ravel(), z.ravel()
+        hints = np.full(len(x), np.nan) if hints is None else hints.ravel()
+        result = np.full(len(x), np.nan)
+        tiles = defaultdict(list)
+        for i, (px, pz) in enumerate(zip(x, z)):
+            if isfinite(px) and isfinite(pz):
+                tiles[floor(px / HEIGHT_TILE), floor(pz / HEIGHT_TILE)].append(i)
+        for (a, b), indices in tiles.items():
+            tile = self._height_tile(a, b)
+            for start in range(0, len(indices), 128):
+                batch = indices[start:start + 128]
+                points = np.column_stack((x[batch], z[batch]))
+                result[batch] = tile.closest(points, hints[batch])
+
+        misses = np.isnan(result)
+        seams = (i for i in np.flatnonzero(misses) if x[i] % HEIGHT_TILE == 0 or z[i] % HEIGHT_TILE == 0)
+        for i in seams:
+            sample = self._road_height(x[i], z[i], hints[i])
+            if sample is not None:
+                result[i] = sample
                 misses[i] = False
+        upper = np.isfinite(hints) & (hints - result > 0.5)
+        if np.any(upper):
+            indices = np.flatnonzero(upper)
+            ground = self.terrain.height(x[indices], z[indices])
+            keep = (ground - result[indices] > 1.0) & (hints[indices] >= ground - CLEARANCE)
+            result[indices[keep]] = ground[keep]
         if np.any(misses):
-            hint = None if hints is None else hints[misses]
+            hint = None if near is None else hints[misses]
             result[misses] = self.terrain.height(x[misses], z[misses], near=hint)
-        return result
+        return result.reshape(shape)
 
 
 
@@ -673,6 +694,20 @@ class _HeightTriangles:
         v = _cross(self.edge_u, offset) / self.area
         inside = (u >= -EPS) & (v >= -EPS) & (u + v <= 1 + EPS)
         return self.base[inside] + u[inside] * self.rise_u[inside] + v[inside] * self.rise_v[inside]
+
+    def closest(self, points, hints):
+        """Resolve a small batch against the same immutable contact tile."""
+        if not len(self.base):
+            return np.full(len(points), np.nan)
+        offset = points[:, None] - self.origin
+        u = _cross(offset, self.edge_v) / self.area
+        v = _cross(self.edge_u, offset) / self.area
+        inside = (u >= -EPS) & (v >= -EPS) & (u + v <= 1 + EPS)
+        heights = self.base + u * self.rise_u + v * self.rise_v
+        # Infinite and absent hints both choose the highest surface.
+        rank = np.where(np.isfinite(hints[:, None]), np.abs(heights - hints[:, None]), -heights)
+        best = np.where(inside, rank, np.inf).argmin(axis=1)
+        return np.where(np.any(inside, axis=1), heights[np.arange(len(points)), best], np.nan)
 
 
 def _hits(triangles, point):

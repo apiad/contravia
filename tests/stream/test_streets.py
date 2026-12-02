@@ -756,3 +756,18 @@ def test_compound_stops_at_an_untagged_closed_source_loop():
     assert ("1", 6) in compound["external_mouths"]
     assert "compound_owner" not in graph.nodes["6"]
     assert graph.nodes["6"]["mouths"] == [-6, 7, -7]
+
+
+def test_batched_contact_matches_scalar_at_tile_seams_and_across_decks():
+    graph = Graph([(5, 10), (77, 10), (25, -5), (25, 30)], [
+        (0, 1, [], {"layer": -1}),
+        (2, 3, [], {"layer": 1}),
+    ])
+    surface = StreetSurface(Ground(), graph)
+    x = np.tile([5, 25, 50, 77, 80], (130, 1))
+    z = np.full_like(x, 10)
+    ground = surface.terrain.height(x, z)
+    near = ground + np.resize([-8.5, 5, np.nan, 0, np.inf], x.shape)
+    region = surface.height(x, z, near=near)
+    expected = [surface.height(px, pz, near=hint) for px, pz, hint in zip(x.flat, z.flat, near.flat)]
+    np.testing.assert_allclose(region.ravel(), expected, atol=1e-10)
