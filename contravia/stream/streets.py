@@ -12,7 +12,7 @@ import numpy as np
 import shapely
 from manifoldx.streaming import MeshData
 
-from contravia.stream.street_section import KERB, MEDIAN, PAVEMENT, REACH, Band, section
+from contravia.stream.street_section import KERB, MEDIAN, PAVEMENT, REACH, Band, packed_section, section
 from contravia.stream.structures import Structures, clip_sections
 
 STEP = 4.0
@@ -99,7 +99,9 @@ class StreetSurface:
         self._layer = lru_cache(maxsize=1024)(self._layer)
         self._grade_ramp = lru_cache(maxsize=1024)(self._grade_ramp)
         self._alignment = lru_cache(maxsize=1024)(graph.alignment)
-        self._section = lru_cache(maxsize=1024)(lambda ref: section(graph.profile(ref)))
+        self._packed = bool(getattr(graph, "road_rules", 0))
+        read_section = packed_section if self._packed else section
+        self._section = lru_cache(maxsize=1024)(lambda ref: read_section(graph.profile(ref)))
         self._node_layer = lru_cache(maxsize=1024)(self._make_node_layer)
         self._junction = lru_cache(maxsize=512)(self._make_junction)
         self._height_tile = lru_cache(maxsize=64)(self._build_height_tile)
@@ -147,9 +149,29 @@ class StreetSurface:
         edge = self._edge(abs(ref))
         return self._junction(edge["a" if ref > 0 else "b"])[0].get(ref, 0.0)
 
+    def _packed_junction(self, node_id, junction):
+        if junction is None:
+            return {}, ()
+        layer = self._node_layer(node_id)
+        cuts, rises = {}, {0: 0.0}
+        for ref, cut, station, length, _, _ in junction["mouths"]:
+            cuts[ref] = cut
+            grade = self._grade_ramp(ref, length)
+            rises[ref] = (_layer_height(self._layer(ref)) - _layer_height(layer)
+                          + self._ramp_at(station, length, grade))
+        patches = []
+        for ref, corners in junction["triangles"]:
+            points, mouths = zip(*corners)
+            _, color = self._section(abs(ref))
+            patches.extend(_raised_pieces(np.asarray([points]),
+                                          np.asarray([[rises[mouth] for mouth in mouths]]), color, layer))
+        return cuts, tuple(patches)
+
     def _make_junction(self, node_id):
         """Allocate trim per mouth and join roads that share the same graph node."""
         node = self.graph.nodes[node_id]
+        if self._packed:
+            return self._packed_junction(node_id, node.get("junction"))
         center = np.asarray(node["xz"])
         mouths = []
         for ref in node["mouths"]:

@@ -174,6 +174,29 @@ def read(pbf, bounds=None, *, include_restricted=False):
     return roads, controls, relevant
 
 
+def _via_way_paths(sequence, starts, enter, departures):
+    """Match contiguous directed edges to the ordered member ways."""
+    paths = []
+    stack = [(0, (ref,)) for ref in starts.get(sequence[0], ())]
+    for _ in range(10000):
+        if not stack:
+            return sorted(set(paths))
+        i, path = stack.pop()
+        ref = path[-1]
+        node, way = enter[ref]
+        if i + 1 == len(sequence):
+            paths.append(path)
+            continue
+        for following in departures.get((node, sequence[i + 1]), ()):
+            if following not in path and following != -ref:
+                stack.append((i + 1, (*path, following)))
+        if i:
+            for following in departures.get((node, way), ()):
+                if following not in path and following != -ref:
+                    stack.append((i, (*path, following)))
+    return []
+
+
 def movement_rules(edges, profiles, restrictions):
     """Signed one-based edge references. Preserve unsupported relations for review."""
     incoming, outgoing = defaultdict(list), defaultdict(list)
@@ -190,10 +213,15 @@ def movement_rules(edges, profiles, restrictions):
         if profile["backward"]:
             outgoing[b, last].append(-i)
             incoming[a, first].append(-i)
-    ways = {way for edge in edges for way in edge["osm_ways"]}
+    starts, enter = defaultdict(list), {}
+    for (node, way), refs in incoming.items():
+        for ref in refs:
+            starts[way].append(ref)
+            enter[ref] = node, way
+    ways = set(starts)
     nodes = {edge[end] for edge in edges for end in ("a", "b")}
     rules = []
-    for rel in restrictions:
+    for rel in sorted(restrictions, key=lambda rel: rel["id"]):
         tags, members = rel["tags"], rel["members"]
         rule = {"source": rel, "status": "unresolved"}
         frm = [n for role, ty, n in members if (role, ty) == ("from", "w")]
@@ -207,6 +235,17 @@ def movement_rules(edges, profiles, restrictions):
             rule["reason"] = "unsupported_via_way"
         else:
             rule["reason"] = "unsupported_members_or_tags"
+        via_ways = [n for role, ty, n in members if (role, ty) == ("via", "w")]
+        if (via_ways and not via and len(frm) == len(to) == 1
+                and len(members) == len(via_ways) + 2 and "except" not in tags
+                and not any(k.startswith("restriction:") for k in tags)
+                and tags.get("type") == "restriction" and kind.startswith(("no_", "only_"))):
+            paths = _via_way_paths([*frm, *via_ways, *to], starts, enter, outgoing)
+            if paths:
+                rule.pop("reason")
+                rule.update(status="path", paths=paths, effect="forbid" if kind.startswith("no_") else "only")
+            else:
+                rule["reason"] = "disconnected_or_unresolved_via_way"
         if (
             len(members) == 3
             and len(frm) == len(to) == len(via) == 1

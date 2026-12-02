@@ -306,3 +306,30 @@ def test_player_keeps_the_map_street_cut_until_near_roads_are_ready(junction, mo
         release.set()
         app.close()
         engine.close()
+
+
+def test_via_way_rule_depends_on_actual_route_prefix(island):
+    coords = [(1100, 1300), (1300, 1300), (1500, 1300), (1700, 1300), (1300, 1500)]
+    nodes = "".join(f'<node id="{i}" lat="{lat}" lon="{lon}"/>'
+                    for i, (lat, lon) in enumerate(to_latlon(coords), 1))
+    ways = "".join(f'<way id="{i}"><nd ref="{a}"/><nd ref="{b}"/>'
+                   '<tag k="highway" v="residential"/><tag k="oneway" v="yes"/></way>'
+                   for i, (a, b) in enumerate(((1, 2), (2, 3), (3, 4), (5, 2)), 10))
+    relation = """
+      <relation id="20"><member type="way" ref="10" role="from"/>
+        <member type="way" ref="11" role="via"/><member type="way" ref="12" role="to"/>
+        <tag k="type" v="restriction"/><tag k="restriction" v="no_straight_on"/>
+      </relation>"""
+    osm = island / "street.osm"
+    osm.write_text(f'<osm version="0.6">{nodes}{ways}{relation}</osm>')
+    pack_streets(osm, island)
+    graph = StreetGraph.discover(island)
+    try:
+        assert graph.turn_rules[0]["status"] == "path"
+        route = Router(graph).route
+        assert route((1150, 1300), (1650, 1300)) is None
+        assert route((1150, 1300), (1450, 1300)) is not None
+        assert route((1300, 1450), (1650, 1300)) is not None
+        assert route((1400, 1300), (1650, 1300)) is not None
+    finally:
+        graph.close()

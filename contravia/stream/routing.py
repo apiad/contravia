@@ -42,6 +42,33 @@ class Router:
                 (only if rule["effect"] == "only" else forbid).add(rule["departure"])
         return dict(index)
 
+    @cached_property
+    def path_rules(self):
+        starts = defaultdict(list)
+        for rule in self.graph.turn_rules:
+            if rule["status"] == "path":
+                paths = defaultdict(list)
+                for path in rule["paths"]:
+                    paths[path[0]].append(tuple(path[1:]))
+                for ref, tails in paths.items():
+                    starts[ref].append((rule["effect"], tuple(tails)))
+        return dict(starts)
+
+    def _advance(self, active, ref):
+        next_active = []
+        for effect, tails in active:
+            matches = tuple(tail[1:] for tail in tails if tail[0] == ref)
+            if effect == "forbid":
+                if () in matches:
+                    return None
+            elif not matches:
+                return None
+            elif () in matches:
+                continue
+            if matches:
+                next_active.append((effect, matches))
+        return tuple(sorted(set(next_active + self.path_rules.get(ref, []))))
+
     def _directions(self, ref):
         profile = self.graph.profile(ref)
         if profile["general_access"]:
@@ -128,6 +155,12 @@ class Router:
         node = self.graph.nodes[node_id]
         if not _allows_node(node):
             return
+        junction = node.get("junction")
+        if junction is not None:
+            yield from sorted({move[2] for move in junction["movements"] if move[0] == incoming})
+            return
+        if getattr(self.graph, "road_rules", 0):
+            return
         forbid, only = self.rules.get((node_id, incoming), ((), ()))
         for ref in node["mouths"]:
             if ref not in forbid and (not only or ref in only) and ref in self._directions(abs(ref)):
@@ -150,41 +183,46 @@ class Router:
             station, length = snap[ref]
             return station if (ref > 0) == from_start else length - station
 
-        def push(ref, cost, parent):
-            if cost < costs.get(ref, float("inf")):
-                costs[ref], previous[ref] = cost, parent
+        def push(ref, active, cost, parent):
+            state = (ref, active)
+            if cost < costs.get(state, float("inf")):
+                costs[state], previous[state] = cost, parent
                 node = self.graph.nodes[self._node(ref, True)]
-                heappush(frontier, (cost + dist(node["xz"], destination), next(serial), cost, ref))
+                heappush(frontier, (cost + dist(node["xz"], destination), next(serial), cost, state))
 
         for ref in starts:
             if ref in ends:
                 delta = (ends[ref][0] - starts[ref][0]) * (1 if ref > 0 else -1)
                 if 0 <= delta < best:
                     best, last = delta, ref
-            push(ref, partial(ref, starts, False), None)
+            push(ref, self._advance((), ref), partial(ref, starts, False), None)
 
         visited = 0
         while frontier:
-            estimate, _, cost, ref = heappop(frontier)
+            estimate, _, cost, state = heappop(frontier)
+            ref, active = state
             if estimate >= best or cancelled():
                 break
-            if cost != costs[ref]:
+            if cost != costs[state]:
                 continue
             visited += 1
             if visited > SEARCH_LIMIT:
                 raise SearchLimit
             for outgoing in self._outgoing(ref):
+                continuation = self._advance(active, outgoing)
+                if continuation is None:
+                    continue
                 if outgoing in ends:
                     total = cost + partial(outgoing, ends, True)
                     if total < best:
-                        best, finish, last = total, ref, outgoing
-                push(outgoing, cost + edge_length(abs(outgoing)), ref)
+                        best, finish, last = total, state, outgoing
+                push(outgoing, continuation, cost + edge_length(abs(outgoing)), state)
 
         if last is None or cancelled():
             return None
         refs = [last]
         while finish is not None:
-            refs.append(finish)
+            refs.append(finish[0])
             finish = previous[finish]
         refs.reverse()
         sections = []

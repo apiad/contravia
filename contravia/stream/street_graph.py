@@ -6,6 +6,7 @@ import gzip
 import json
 import math
 import sqlite3
+from dataclasses import astuple
 from collections import defaultdict, deque
 from collections.abc import Iterator
 from itertools import pairwise
@@ -222,6 +223,12 @@ class StreetGraph:
             PROJECTION, ALIGNMENT, STATIONING, INDEX_CELL
         ):
             raise ValueError("unsupported coordinate, station or index contract")
+        self.road_rules = data.get("road_rules", 0)
+        if self.road_rules:
+            from contravia.stream.road_network import RULES_VERSION
+
+            if self.road_rules != RULES_VERSION:
+                raise ValueError(f"unsupported road construction rules {self.road_rules}; expected {RULES_VERSION}")
         self.source_sha256 = data["source_sha256"]
         self.source_bounds = data["bounds_wsen"]
         self.province_shapes = data.get("province_shapes", {})
@@ -407,6 +414,8 @@ def build(pbf: str | Path, path: str | Path) -> dict:
     from tempfile import NamedTemporaryFile
 
     from contravia.stream.probe import province_shapes
+    from contravia.stream.road_network import RULES_VERSION, normalize
+    from contravia.stream.street_section import lane_offsets, section
     from contravia.street_source import pack, read
 
     with open(pbf, "rb") as source:
@@ -418,6 +427,10 @@ def build(pbf: str | Path, path: str | Path) -> dict:
                 stationing=STATIONING, index_cell=INDEX_CELL, source_sha256=digest,
                 province_shapes={name: shape.wkb_hex for name, shape in province_shapes(pbf).items()})
     data["profiles"] = [_profile(profile) for profile in data["profiles"]]
+    for profile in data["profiles"]:
+        profile["lanes"] = lane_offsets(profile)
+        bands, color = section(profile, sidewalks=False)
+        profile.update(bands=[astuple(band) for band in bands], road_color=color)
     nodes, edges = data["nodes"], data["edges"]
     mouths = defaultdict(list)
     for i, edge in enumerate(edges, 1):
@@ -430,6 +443,8 @@ def build(pbf: str | Path, path: str | Path) -> dict:
             mouths[node].append((math.atan2(v - z, u - x), ref))
     for node, outgoing in mouths.items():
         nodes[node]["mouths"] = [ref for _, ref in sorted(outgoing)]
+    statistics = normalize(data)
+    data.update(road_rules=RULES_VERSION, normalization=statistics)
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
     with NamedTemporaryFile(dir=path.parent, delete=False) as temp:
@@ -447,4 +462,5 @@ def build(pbf: str | Path, path: str | Path) -> dict:
         os.replace(temporary, path)
     finally:
         temporary.unlink(missing_ok=True)
-    return {"edges": len(edges), "nodes": len(nodes), "bytes": path.stat().st_size, "source_sha256": digest}
+    return {**statistics, "edges": len(edges), "nodes": len(nodes), "bytes": path.stat().st_size,
+            "source_sha256": digest}

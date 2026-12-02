@@ -430,3 +430,42 @@ def test_granma_drive_scatter():
     finally:
         forest.close()
         ground.close()
+
+
+def test_packed_through_band_keeps_measured_width_and_excludes_sidewalks():
+    from contravia.stream.road_network import normalize
+    from contravia.stream.street_section import PAVEMENT
+
+    graph = Graph([(10, 10), (55, 10), (-45, 11), (20, 50), (4, -30)], [
+        (0, 1, [], {"width": 14.2, "sidewalk": "both"}),
+        (0, 2, [], {"width": 14.2, "sidewalk": "both"}),
+        (0, 3, [], {"width": 4}),
+        (0, 4, [], {"width": 4}),
+    ])
+    graph.road_rules = 1
+    edges = [dict(graph.edge(ref), knots=[], profile=ref - 1) for ref in graph.lines]
+    profiles = [graph.profile(ref) for ref in graph.lines]
+    report = normalize({"edges": edges, "profiles": profiles, "nodes": graph.nodes})
+    junction = graph.nodes["0"]["junction"]
+    assert report["junctions"] == 1
+    assert {movement[0] for movement in junction["movements"]} == {-1, -2, -3, -4}
+    for rings in junction["boundaries"]:
+        polygon = shapely.Polygon(rings[0], rings[1:])
+        assert polygon.is_valid and polygon.exterior.is_ccw
+        assert all(not ring.is_ccw for ring in polygon.interiors)
+    surface = StreetSurface(Ground(), graph)
+    for x in (4, 7, 10, 13, 16):
+        _assert_cross_section(surface, (x, 10 + max(0, 10 - x) / 55), (1, 0), 14.2)
+    mesh = surface.mesh(0, 0, 0, structures=False)
+    assert not np.any(np.all(np.isclose(mesh.colors, PAVEMENT), axis=1))
+
+
+def test_vehicle_envelope_checks_steering_and_body_clearance():
+    from contravia.stream.road_validation import check_movement, stock_car
+
+    car = stock_car()
+    straight = [[0, 0], [3, 0], [6, 0], [9, 0]]
+    assert check_movement(straight, shapely.box(-10, -5, 20, 5), car) is None
+    assert check_movement(straight, shapely.box(-10, -0.5, 20, 5), car) == "swept_footprint"
+    turn = [[0, 0], [0.5, 0], [1, 0.5], [1, 1]]
+    assert check_movement(turn, shapely.box(-10, -5, 20, 5), car) == "steering_radius"

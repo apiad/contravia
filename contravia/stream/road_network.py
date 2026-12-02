@@ -1,0 +1,189 @@
+"""Resolve junction footprints before the streaming reader opens the road pack."""
+
+from collections import Counter, defaultdict
+from math import atan2, cos, pi, tan
+
+import numpy as np
+import shapely
+
+from contravia.street_alignment import Alignment
+from contravia.stream.routing import _allows_node
+from contravia.stream.street_section import REACH, lane_offsets, packed_section
+
+RULES_VERSION = 1
+EPS = 1e-6
+THROUGH_ANGLE = pi / 6
+
+
+def _mouths(node, edges, profiles, nodes):
+    mouths = []
+    for ref in node["mouths"]:
+        edge = edges[abs(ref) - 1]
+        profile = profiles[edge["profile"]]
+        curve = Alignment([nodes[edge["a"]]["xz"], *edge["knots"], nodes[edge["b"]]["xz"]])
+        if curve.length <= EPS:
+            continue
+        _, tangent = curve.sample([0 if ref > 0 else curve.length])
+        outward = tangent[0] if ref > 0 else -tangent[0]
+        angle = atan2(outward[1], outward[0])
+        bands, _ = packed_section(profile)
+        mouths.append((angle, ref, curve, bands, profile))
+    return sorted(mouths, key=lambda mouth: mouth[:2])
+
+
+def resolve_junction(node, edges, profiles, nodes, rules=None):
+    """Return ordered mouths and footprint triangles with mouth-height references."""
+    if len(node["mouths"]) < 2:
+        return None
+    mouths = _mouths(node, edges, profiles, nodes)
+    center = node["xz"]
+    ends, triangles, lane_ends = [], [], {}
+    if len(mouths) < 2:
+        return None
+    for i, (angle, ref, curve, bands, profile) in enumerate(mouths):
+        before = (angle - mouths[i - 1][0]) % (2 * pi)
+        after = (mouths[(i + 1) % len(mouths)][0] - angle) % (2 * pi)
+        width = max(abs(bands[0].left), bands[-1].right)
+        gap = max(0.35, min(pi / 2, before, after))
+        cut = min(curve.length * 0.30, REACH, width / tan(gap / 2))
+        station = cut if ref > 0 else curve.length - cut
+        positions, tangents = curve.sample([station])
+        position, tangent = positions[0], tangents[0]
+        normal = np.array([-tangent[1], tangent[0]])
+        left = (position + normal * bands[0].left).tolist()
+        right = (position + normal * bands[-1].right).tolist()
+        if ref < 0:
+            left, right = right, left
+        ends.append((ref, cut, station, curve.length, left, right))
+        direction_sign = 1 if ref > 0 else -1
+        lanes = profile.get("lanes")
+        if lanes is None:
+            lanes = lane_offsets(profile)
+        lane_ends[ref] = [
+            (direction * direction_sign, i, position + normal * offset, tangent * direction, width)
+            for direction, i, offset, width in lanes
+        ]
+        triangles.append((ref, ((center, 0), (left, ref), (right, ref))))
+
+    opposite = set()
+    for i, previous in enumerate(ends):
+        angle, ref, _, _, profile = mouths[i]
+        if profile["structure"] != "none":
+            continue
+        for j in range(i + 1, len(ends)):
+            other_angle, other_ref, _, _, other = mouths[j]
+            if (other["structure"] != "none" or profile["layer"] != other["layer"]
+                    or cos(angle - other_angle) > -cos(THROUGH_ANGLE)):
+                continue
+            # A through band keeps the full edges of both mouths. The two
+            # triangles model its full trapezoid even at an oblique tee.
+            _, _, _, _, left, right = previous
+            _, _, _, _, far_left, far_right = ends[j]
+            triangles.extend((
+                (ref, ((left, ref), (right, ref), (far_left, other_ref))),
+                (ref, ((left, ref), (far_left, other_ref), (far_right, other_ref))),
+            ))
+            opposite.add((i, j))
+
+    for i, previous in enumerate(ends):
+        j = (i + 1) % len(ends)
+        gap = (mouths[j][0] - mouths[i][0]) % (2 * pi)
+        if tuple(sorted((i, j))) in opposite:
+            continue
+        if EPS < gap and (len(ends) == 2 or gap <= 1.25 * pi):
+            ref, other = previous[0], ends[j][0]
+            triangles.append((ref, ((center, 0), (previous[-1], ref), (ends[j][-2], other))))
+
+    polygons = shapely.polygons([[point for point, _ in corners] for _, corners in triangles])
+    area = shapely.orient_polygons(shapely.union_all(polygons[shapely.area(polygons) > EPS]))
+    boundaries = []
+    for polygon in shapely.get_parts(area):
+        boundaries.append([ring.coords[:] for ring in [polygon.exterior, *polygon.interiors]])
+    movements = _movements(node, mouths, lane_ends, rules or {})
+    return {"mouths": ends, "triangles": triangles, "boundaries": boundaries, "movements": movements}
+
+
+def _inside_first(lanes, ref):
+    return sorted(lanes, key=lambda lane: lane[1], reverse=ref < 0)
+
+
+def _turn_tags(profile, ref, lanes):
+    tags = profile["osm"]
+    values = tags.get("turn:lanes:forward" if ref > 0 else "turn:lanes:backward")
+    if values is None and not (profile["lanes_forward"] and profile["lanes_backward"]):
+        values = tags.get("turn:lanes")
+    if values is None or len(values.split("|")) != len(lanes):
+        return {}
+    # OSM lists lanes from left to right in their direction of travel.
+    lane_tags = sorted(lanes, key=lambda lane: lane[1], reverse=ref < 0)
+    return {lane[1]: set(value.split(";")) for lane, value in zip(lane_tags, values.split("|"))}
+
+
+def _turn(before, after):
+    angle = atan2(before[0] * after[1] - before[1] * after[0], float(before @ after))
+    if abs(angle) < pi / 9:
+        return {"through"}
+    if abs(angle) > 5 * pi / 6:
+        return {"reverse"}
+    side = "right" if angle > 0 else "left"
+    return {side, f"slight_{side}", f"sharp_{side}", f"merge_to_{side}"}
+
+
+def _movements(node, mouths, lane_ends, rules):
+    if not _allows_node(node):
+        return []
+    movements = []
+    for _, incoming, _, _, profile in mouths:
+        if not profile.get("general_access", True):
+            continue
+        arrivals = _inside_first([lane for lane in lane_ends[incoming] if lane[0] < 0], -incoming)
+        turn_tags = _turn_tags(profile, -incoming, arrivals)
+        forbid, only = rules.get(-incoming, ((), ()))
+        for _, outgoing, _, _, other in mouths:
+            if (incoming == outgoing and outgoing not in only) or outgoing in forbid or (only and outgoing not in only):
+                continue
+            if not other.get("general_access", True):
+                continue
+            departures = _inside_first([lane for lane in lane_ends[outgoing] if lane[0] > 0], outgoing)
+            if not arrivals or not departures:
+                continue
+            # Preserve inside-to-outside ordering for parallel movements. Lanes
+            # that converge can share a target when the departure is narrower.
+            turn = _turn(arrivals[0][3], departures[0][3])
+            compatible = [lane for lane in arrivals
+                          if turn_tags.get(lane[1], {""}) & (turn | {"", "none"})]
+            n = max(len(compatible), len(departures))
+            if not compatible:
+                continue
+            for i in range(n):
+                _, a, start, before, start_width = compatible[i * len(compatible) // n]
+                _, b, finish, after, end_width = departures[i * len(departures) // n]
+                handle = float(np.linalg.norm(finish - start)) / 3
+                if handle <= EPS:
+                    continue
+                controls = [start, start + before * handle, finish - after * handle, finish]
+                movements.append((-incoming, a, outgoing, b, [point.tolist() for point in controls],
+                                  min(start_width, end_width)))
+    return movements
+
+
+def normalize(data):
+    """Resolve each junction once in stable OSM identifier order."""
+    nodes, edges, profiles = data["nodes"], data["edges"], data["profiles"]
+    rules = defaultdict(lambda: defaultdict(lambda: (set(), set())))
+    for rule in data.get("turn_rules", ()):
+        if rule["status"] == "resolved":
+            forbid, only = rules[rule["via"]][rule["arrival"]]
+            (only if rule["effect"] == "only" else forbid).add(rule["departure"])
+    count = movements = 0
+    unresolved = Counter(rule["reason"] for rule in data.get("turn_rules", ())
+                         if rule["status"] == "unresolved")
+    for ident in sorted(nodes):
+        node = nodes[ident]
+        junction = resolve_junction(node, edges, profiles, nodes, rules.get(ident))
+        if junction is not None:
+            node["junction"] = junction
+            count += 1
+            movements += len(junction["movements"])
+    return {"junctions": count, "movements": movements,
+            "unresolved_restrictions": dict(sorted(unresolved.items()))}
