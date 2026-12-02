@@ -5,6 +5,7 @@ from __future__ import annotations
 from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass, field
 from functools import lru_cache
+from math import hypot
 
 import numpy as np
 
@@ -251,19 +252,22 @@ class Forest:
     def update(self, drawn, eye) -> None:
         """Retire removed nodes immediately and update nearby nodes within the frame's spawn budget."""
         eye = np.asarray(eye, float)
+        ex, _, ez = (float(value) for value in eye)
         wanted = {}
         for node in drawn:
             x0, z0, side = self.terrain.node_box(*node)
             if side <= SIDE:
-                distance = np.hypot(max(x0 - eye[0], eye[0] - x0 - side, 0),
-                                    max(z0 - eye[2], eye[2] - z0 - side, 0))
+                distance = hypot(max(x0 - ex, ex - x0 - side, 0),
+                                 max(z0 - ez, ez - z0 - side, 0))
                 if distance <= REACH:
                     wanted[node] = distance
         self._retire(self.plots.keys() - wanted.keys())
         self._jobs = {job for job in self._jobs if not job.done()}
         order = sorted(wanted, key=lambda node: (wanted[node], node))
         for node in order:
-            plot = self.plots.setdefault(node, Plot())
+            plot = self.plots.get(node)
+            if plot is None:
+                plot = self.plots[node] = Plot()
             if plot.future is not None and plot.future.done():
                 plot.plants, plan = plot.future.result()
                 plot.batches, plot.lod, plot.near, plot.grass = plan

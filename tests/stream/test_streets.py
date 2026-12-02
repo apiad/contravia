@@ -430,3 +430,344 @@ def test_granma_drive_scatter():
     finally:
         forest.close()
         ground.close()
+
+
+def test_packed_through_band_keeps_measured_width_and_excludes_sidewalks():
+    from contravia.stream.road_network import normalize
+    from contravia.stream.street_section import PAVEMENT
+
+    graph = Graph([(10, 10), (55, 10), (-45, 11), (20, 50), (4, -30)], [
+        (0, 1, [], {"width": 14.2, "sidewalk": "both"}),
+        (0, 2, [], {"width": 14.2, "sidewalk": "both"}),
+        (0, 3, [], {"width": 4}),
+        (0, 4, [], {"width": 4}),
+    ])
+    graph.road_rules = 1
+    edges = [dict(graph.edge(ref), knots=[], profile=ref - 1) for ref in graph.lines]
+    profiles = [graph.profile(ref) for ref in graph.lines]
+    report = normalize({"edges": edges, "profiles": profiles, "nodes": graph.nodes})
+    junction = graph.nodes["0"]["junction"]
+    assert report["junctions"] == 1
+    assert {movement[0] for movement in junction["movements"]} == {-1, -2, -3, -4}
+    for rings in junction["boundaries"]:
+        polygon = shapely.Polygon(rings[0], rings[1:])
+        assert polygon.is_valid and polygon.exterior.is_ccw
+        assert all(not ring.is_ccw for ring in polygon.interiors)
+    surface = StreetSurface(Ground(), graph)
+    for x in (4, 7, 10, 13, 16):
+        _assert_cross_section(surface, (x, 10 + max(0, 10 - x) / 55), (1, 0), 14.2)
+    left, right = surface.corridor_boundaries(1)
+    mouth = next(mouth for mouth in junction["mouths"] if mouth[0] == 1)
+    assert left[0, 0] == right[-1, 0] == mouth[2]
+    np.testing.assert_allclose(left[0, [1, 3]], mouth[4], atol=0.001)
+    np.testing.assert_allclose(right[-1, [1, 3]], mouth[5], atol=0.001)
+    assert (np.diff(left[:, 0]) > 0).all() and (np.diff(right[:, 0]) < 0).all()
+    mesh = surface.mesh(0, 0, 0, structures=False)
+    assert not np.any(np.all(np.isclose(mesh.colors, PAVEMENT), axis=1))
+
+
+def test_vehicle_envelope_checks_steering_and_body_clearance():
+    from contravia.stream.road_validation import check_movement, stock_car
+
+    car = stock_car()
+    straight = [[0, 0], [3, 0], [6, 0], [9, 0]]
+    assert check_movement(straight, shapely.box(-10, -5, 20, 5), car) is None
+    assert check_movement(straight, shapely.box(-10, -0.5, 20, 5), car) == "swept_footprint"
+    turn = [[0, 0], [0.5, 0], [1, 0.5], [1, 1]]
+    assert check_movement(turn, shapely.box(-10, -5, 20, 5), car) == "steering_radius"
+
+
+def test_longer_reservation_only_replaces_geometry_when_it_adds_valid_turns():
+    from contravia.stream.road_network import _resolve_junction, resolve_junction
+    from contravia.stream.road_validation import stock_car
+
+    graph = Graph([(0, 0), (55, 0), (-45, 0), (5, 35), (-4, -40)], [
+        (0, 1, [], {"width": 12, "lanes": "2"}),
+        (0, 2, [], {"width": 12, "lanes": "2"}),
+        (0, 3, [], {"width": 12, "lanes": "2"}),
+        (0, 4, [], {"width": 12, "lanes": "2"}),
+    ])
+    edges = [dict(graph.edge(ref), knots=[], profile=ref - 1) for ref in graph.lines]
+    profiles = [graph.profile(ref) for ref in graph.lines]
+    stock = stock_car()
+    base = _resolve_junction(graph.nodes["0"], edges, profiles, graph.nodes, None, stock)
+    result = resolve_junction(graph.nodes["0"], edges, profiles, graph.nodes, vehicle=stock)
+
+    def valid(junction):
+        return {tuple(move[:4]) for move in junction["movements"] if move[6] is None}
+
+    assert valid(base) < valid(result)
+    assert result["extra_reserve_m"] in (2, 4)
+    for _, cut, _, length, _, _ in result["mouths"]:
+        assert 2 * cut < length
+
+
+
+def test_two_arm_bend_can_reserve_room_for_a_legal_continuation():
+    from contravia.stream.road_network import _resolve_junction, resolve_junction
+    from contravia.stream.road_validation import stock_car
+
+    graph = Graph([(0, 0), (50, 0), (0, 50)], [
+        (0, 1, [], {"width": 7.6, "shoulder": "both"}),
+        (0, 2, [], {"width": 7.6, "shoulder": "both"}),
+    ])
+    edges = [dict(graph.edge(ref), knots=[], profile=ref - 1) for ref in graph.lines]
+    profiles = [graph.profile(ref) for ref in graph.lines]
+    stock = stock_car()
+    node = graph.nodes["0"]
+    original = _resolve_junction(node, edges, profiles, graph.nodes, None, stock)
+    result = resolve_junction(node, edges, profiles, graph.nodes, vehicle=stock)
+
+    assert all(move[6] == "steering_radius" for move in original["movements"])
+    assert {(move[0], move[2]) for move in result["movements"] if move[6] is None} == {
+        (-1, 2), (-2, 1),
+    }
+    assert all(2 * cut < length for _, cut, _, length, _, _ in result["mouths"])
+
+
+def test_compound_junction_keeps_the_short_link_and_service_destination():
+    from contravia.stream.road_network import normalize
+    from contravia.stream.routing import Router
+
+    graph = Graph([(0, 0), (3.4, 0), (-50, 0), (50, 0), (0, 40), (3.4, -40), (3.4, 4)], [
+        (0, 1, [], {"width": 10}),
+        (2, 0, [], {"width": 10}),
+        (1, 3, [], {"width": 10}),
+        (0, 4, [], {"width": 4}),
+        (1, 5, [], {"width": 8}),
+        (1, 6, [], {"width": 4, "highway": "service"}),
+    ])
+    graph.road_rules = 3
+    graph.turn_rules = ()
+    edges = [dict(graph.edge(ref), knots=[], profile=ref - 1) for ref in graph.lines]
+    profiles = [graph.profile(ref) for ref in graph.lines]
+    for profile in profiles:
+        profile.update(general_access=True, forward=True, backward=True)
+    stats = normalize(dict(edges=edges, profiles=profiles, nodes=graph.nodes), validate=True)
+
+    compound = graph.nodes["0"]["compound"]
+    assert stats["compounds"] == {"constructed": 1}
+    assert compound["nodes"] == ["0", "1"]
+    assert compound["external_mouths"] == [("0", -2), ("0", 4), ("1", 3), ("1", 5), ("1", 6)]
+    (ref, start, end, length), = compound["internal_links"]
+    assert ref == 1 and length == pytest.approx(end - start)
+    assert 0 < start < end < graph.alignment(ref).length
+    assert edges[ref - 1]["compound_owner"] == "0"
+    assert graph.nodes["6"]["mouths"] == [-6]
+
+    for rings in compound["boundaries"]:
+        polygon = shapely.Polygon(rings[0], rings[1:])
+        assert polygon.is_valid and polygon.exterior.is_ccw
+        assert all(not ring.is_ccw for ring in polygon.interiors)
+
+    for ref, edge in enumerate(edges, 1):
+        _, alignment, profile = graph.lines[ref]
+        graph.lines[ref] = edge, alignment, profile
+    surface = StreetSurface(Ground(), graph)
+    assert surface.ground_corridor_boundary(1) is None
+    assert surface.ground_junction_boundary("1") is None
+    owner, rings, approaches = surface.ground_junction_boundary("0")
+    assert owner == "0" and rings
+    for polygon in rings:
+        assert shapely.LinearRing(polygon[0][:, [0, 2]]).is_ccw
+    for _, ref, station, mouth, _ in approaches:
+        ident, (left, right) = surface.ground_corridor_boundary(ref)
+        assert ident == abs(ref)
+        ends = np.stack((left[0], right[-1])) if ref > 0 else np.stack((right[0], left[-1]))
+        np.testing.assert_allclose(ends[:, 0], station, atol=0.001)
+        np.testing.assert_allclose(ends[:, 1:], mouth, atol=0.001)
+
+    router = Router(graph)
+    route = router.route((-30, 0), (32, 0))
+    assert route is not None
+    np.testing.assert_allclose(route[[0, -1]], [(-30, 0), (32, 0)])
+    assert router.route((3.4, -30), (3.4, 3.5)) is not None
+
+    # The geometrically reachable corridor must disappear when the far
+    # junction accepts only a different lane on the short internal link.
+    far = graph.nodes["1"]["junction"]
+    far["movements"] = [
+        (*move[:1], move[1] + 10, *move[2:]) if move[0] == 1 else move
+        for move in far["movements"]
+    ]
+    assert router.route((-30, 0), (32, 0)) is None
+
+
+def test_vehicle_envelope_detects_a_corner_obstacle_between_sampled_poses():
+    from contravia.stream.road_validation import Envelope, check_movement
+
+    car = Envelope(front=3.58, rear=0.87, half_width=0.99, minimum_radius=3.829643381344628)
+    controls = [[0, 0], [4, 0], [8, 4], [8, 8]]
+    road = shapely.box(-10, -10, 20, 20)
+    obstacle = shapely.Point(9.04169725, 11.47687752).buffer(0.0003)
+    assert check_movement(controls, road, car) is None
+    assert check_movement(controls, road.difference(obstacle), car) == "swept_footprint"
+
+
+def test_taper_keeps_measured_narrowing_and_brings_a_new_lane_from_zero():
+    from contravia.stream.road_network import normalize
+
+    graph = Graph([(0, 0), (-80, 0), (80, 0)], [
+        (1, 0, [], {"width": 8}),
+        (0, 2, [], {"width": 12}),
+    ])
+    profiles = [graph.profile(ref) for ref in graph.lines]
+    profiles[0].update(width_source="osm", lanes_osm=2)
+    profiles[1].update(width_source="inferred", lanes_osm=3, lanes_forward=2)
+    edges = [dict(graph.edge(ref), knots=[], profile=ref - 1) for ref in graph.lines]
+    normalize(dict(edges=edges, profiles=profiles, nodes=graph.nodes), validate=True)
+
+    junction = graph.nodes["0"]["junction"]
+    taper = junction["transition"]
+    assert taper["anchor_ref"] == -1
+    stations, centers, bounds, lanes = zip(*taper["profiles"])
+    stations, centers, bounds, lanes = map(np.asarray, (stations, centers, bounds, lanes))
+    assert np.all(np.diff(stations) > 0) and np.max(np.diff(stations)) <= 0.51
+    widths = bounds[:, 1] - bounds[:, 0]
+    np.testing.assert_allclose(widths[centers[:, 0] <= 0], 8)
+    np.testing.assert_allclose(sorted(widths[[0, -1]]), [8, 12])
+    assert np.all((widths >= 8) & (widths <= 12))
+    lane_widths = lanes[..., 1] - lanes[..., 0]
+    assert np.all(lane_widths >= 0)
+    assert np.count_nonzero(lane_widths == 0) > 0
+    assert np.all(np.sum(lane_widths == 0, axis=1) <= 1)
+    assert np.allclose(lane_widths.sum(axis=1), widths)
+
+
+def test_packed_double_left_keeps_inside_and_outside_lane_pairs():
+    from contravia.stream.road_network import normalize
+
+    graph = Graph([(-150, 0), (0, 0), (0, -150)], [
+        (0, 1, [], {"width": 14, "turn:lanes": "left|left"}),
+        (1, 2, [], {"width": 14}),
+    ])
+    profiles = [graph.profile(ref) for ref in graph.lines]
+    for profile in profiles:
+        profile.update(forward=True, backward=False, lanes_forward=2, lanes_backward=0, lanes_osm=2)
+    edges = [dict(graph.edge(ref), knots=[], profile=ref - 1) for ref in graph.lines]
+    normalize(dict(edges=edges, profiles=profiles, nodes=graph.nodes), validate=True)
+
+    turns = [move for move in graph.nodes["1"]["junction"]["movements"] if move[6] is None]
+    assert [move[:4] for move in turns] == [(1, 0, 2, 0), (1, 1, 2, 1)]
+    t = np.linspace(0, 1, 100)[:, None]
+    u = 1 - t
+    weights = np.concatenate((u**3, 3 * t * u**2, 3 * t**2 * u, t**3), axis=1)
+    inner, outer = [shapely.LineString(weights @ move[4]) for move in turns]
+    assert inner.length < outer.length
+    assert inner.distance(outer) > 2
+
+
+def test_packed_two_lane_roundabout_retains_two_ordered_complete_laps():
+    from contravia.stream.road_network import normalize
+
+    n = 12
+    ring = [(50 * cos(radians(360 * i / n)), 50 * sin(radians(360 * i / n))) for i in range(n)]
+    graph = Graph(ring, [(i, (i + 1) % n, [], {"junction": "roundabout"}) for i in range(n)])
+    profiles = [graph.profile(ref) for ref in graph.lines]
+    for profile in profiles:
+        profile.update(forward=True, backward=False, lanes_forward=2, lanes_backward=0, lanes_osm=2)
+    edges = [dict(graph.edge(ref), knots=[], profile=ref - 1) for ref in graph.lines]
+    result = normalize(dict(edges=edges, profiles=profiles, nodes=graph.nodes), validate=True)
+
+    assert result["compounds"] == {}
+    for i in range(n):
+        node = graph.nodes[str(i)]
+        valid = {move[:4] for move in node["junction"]["movements"] if move[6] is None}
+        assert valid == {(i or n, lane, i + 1, lane) for lane in (0, 1)}
+
+
+def test_packed_projected_crossing_does_not_invent_a_turn_between_levels():
+    from contravia.stream.road_network import normalize
+    from contravia.stream.routing import Router
+
+    graph = Graph([(-40, 0), (40, 0), (0, -40), (0, 40)], [
+        (0, 1, [], {"width": 8}),
+        (2, 3, [], {"width": 8, "layer": 1}),
+    ])
+    graph.road_rules = 4
+    graph.turn_rules = ()
+    profiles = [graph.profile(ref) for ref in graph.lines]
+    for profile in profiles:
+        profile.update(forward=True, backward=True, general_access=True)
+    edges = [dict(graph.edge(ref), knots=[], profile=ref - 1) for ref in graph.lines]
+    for ref, edge in enumerate(edges, 1):
+        _, alignment, profile = graph.lines[ref]
+        graph.lines[ref] = edge, alignment, profile
+    normalize(dict(edges=edges, profiles=profiles, nodes=graph.nodes), validate=True)
+
+    router = Router(graph)
+    assert router.route((-30, 0), (30, 0)) is not None
+    assert router.route((-30, 0), (0, 30)) is None
+    surface = StreetSurface(Ground(), graph)
+    assert surface.ground_corridor_boundary(1) is not None
+    assert surface.ground_corridor_boundary(2) is None
+
+
+def test_reservation_retries_with_unequal_tangent_arms_on_a_skew_service_crossing():
+    from contravia.stream.road_network import resolve_junction
+    from contravia.stream.road_validation import stock_car
+
+    graph = Graph([(0, 0), (17.83, 23.78), (-9.44, -12.62), (-3.62, 2.55), (37.57, -26.32)], [
+        (1, 0, [], {"highway": "service", "width": 4}),
+        (0, 2, [], {"highway": "service", "width": 4}),
+        (3, 0, [], {"highway": "service", "width": 4}),
+        (0, 4, [], {"highway": "service", "width": 4}),
+    ])
+    profiles = [graph.profile(ref) for ref in graph.lines]
+    for profile in profiles[:2]:
+        profile.update(lanes_forward=1, lanes_backward=0, lanes_osm=1)
+    edges = [dict(graph.edge(ref), knots=[], profile=ref - 1) for ref in graph.lines]
+    junction = resolve_junction(graph.nodes["0"], edges, profiles, graph.nodes, vehicle=stock_car())
+
+    move, = (move for move in junction["movements"] if move[:4] == (-4, 0, 2, 0))
+    assert move[6] is None
+    p, q, r, s = np.asarray(move[4])
+    assert np.linalg.norm(q - p) != pytest.approx(np.linalg.norm(s - r))
+
+
+def test_quinta_west_uses_its_own_ramp_grade_under_an_overlapping_shoulder(varadero):
+    start = [-5339.170795, 662.629514]
+    end = [-5338.890137, 662.392147]
+    points = np.linspace(start, end, 31)
+    heights = varadero.height(*points.T, near=-4.5)
+    assert np.max(np.abs(np.diff(heights))) < 0.01
+    _assert_matches_mesh(varadero, points, heights)
+
+
+def test_compound_stops_at_an_untagged_closed_source_loop():
+    from contravia.stream.road_network import normalize
+
+    graph = Graph([(0, 0), (3.4, 0), (-50, 0), (50, 0), (0, 40), (3.4, -40), (3.4, 4)], [
+        (0, 1, [], {"width": 10}),
+        (2, 0, [], {"width": 10}),
+        (1, 3, [], {"width": 10}),
+        (0, 4, [], {"width": 4}),
+        (1, 5, [], {"width": 8}),
+        (1, 6, [], {"width": 4, "highway": "service"}),
+        (6, 6, [(15, 15), (3.4, 26), (-8, 15)], {"width": 4, "highway": "service"}),
+    ])
+    edges = [dict(graph.edge(ref), knots=graph.alignment(ref).curves[:-1, -1].tolist(),
+                  profile=ref - 1) for ref in graph.lines]
+    profiles = [graph.profile(ref) for ref in graph.lines]
+    normalize(dict(edges=edges, profiles=profiles, nodes=graph.nodes), validate=True)
+
+    compound = graph.nodes["0"]["compound"]
+    assert compound["nodes"] == ["0", "1"]
+    assert ("1", 6) in compound["external_mouths"]
+    assert "compound_owner" not in graph.nodes["6"]
+    assert graph.nodes["6"]["mouths"] == [-6, 7, -7]
+
+
+def test_batched_contact_matches_scalar_at_tile_seams_and_across_decks():
+    graph = Graph([(5, 10), (77, 10), (25, -5), (25, 30)], [
+        (0, 1, [], {"layer": -1}),
+        (2, 3, [], {"layer": 1}),
+    ])
+    surface = StreetSurface(Ground(), graph)
+    x = np.tile([5, 25, 50, 77, 80], (130, 1))
+    z = np.full_like(x, 10)
+    ground = surface.terrain.height(x, z)
+    near = ground + np.resize([-8.5, 5, np.nan, 0, np.inf], x.shape)
+    region = surface.height(x, z, near=near)
+    expected = [surface.height(px, pz, near=hint) for px, pz, hint in zip(x.flat, z.flat, near.flat)]
+    np.testing.assert_allclose(region.ravel(), expected, atol=1e-10)

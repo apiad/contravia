@@ -26,6 +26,13 @@ ROAD_FIELDS = {
     "vehicle",
     "motor_vehicle",
     "motorcar",
+    "bus",
+    "psv",
+    "hgv",
+    "maxwidth",
+    "maxheight",
+    "maxwidth:physical",
+    "maxheight:physical",
     "oneway",
     "lanes",
     "sidewalk",
@@ -65,6 +72,13 @@ NODE_FIELDS = {
     "stop",
     "motor_vehicle",
     "motorcar",
+    "bus",
+    "psv",
+    "hgv",
+    "maxwidth",
+    "maxheight",
+    "maxwidth:physical",
+    "maxheight:physical",
     "access",
     "vehicle",
     "ford",
@@ -174,6 +188,38 @@ def read(pbf, bounds=None, *, include_restricted=False):
     return roads, controls, relevant
 
 
+def _via_way_paths(sequence, starts, enter, departures):
+    """Match contiguous directed edges to the ordered member ways."""
+    paths = []
+    stack = [(0, (ref,)) for ref in starts.get(sequence[0], ())]
+    for _ in range(10000):
+        if not stack:
+            return sorted(set(paths))
+        i, path = stack.pop()
+        ref = path[-1]
+        node, way = enter[ref]
+        if i + 1 == len(sequence):
+            paths.append(path)
+            continue
+        for following in departures.get((node, sequence[i + 1]), ()):
+            if following not in path and following != -ref:
+                stack.append((i + 1, (*path, following)))
+        if i:
+            for following in departures.get((node, way), ()):
+                if following not in path and following != -ref:
+                    stack.append((i, (*path, following)))
+    return []
+
+
+# These edits replaced the via node on both member ways in the same OSM
+# changeset that removed it from the relation. Keep the raw relation in the
+# pack, and use the replacement only while its restriction and members match.
+_VIA_NODE_REPLACEMENTS = {
+    13042070: ("only_right_turn", 132558259, 450135908, 13338706906, 175244276),
+    13119033: ("only_straight_on", 370807310, 44456815, 13596123945, 179000481),
+}
+
+
 def movement_rules(edges, profiles, restrictions):
     """Signed one-based edge references. Preserve unsupported relations for review."""
     incoming, outgoing = defaultdict(list), defaultdict(list)
@@ -190,10 +236,15 @@ def movement_rules(edges, profiles, restrictions):
         if profile["backward"]:
             outgoing[b, last].append(-i)
             incoming[a, first].append(-i)
-    ways = {way for edge in edges for way in edge["osm_ways"]}
+    starts, enter = defaultdict(list), {}
+    for (node, way), refs in incoming.items():
+        for ref in refs:
+            starts[way].append(ref)
+            enter[ref] = node, way
+    ways = set(starts)
     nodes = {edge[end] for edge in edges for end in ("a", "b")}
     rules = []
-    for rel in restrictions:
+    for rel in sorted(restrictions, key=lambda rel: rel["id"]):
         tags, members = rel["tags"], rel["members"]
         rule = {"source": rel, "status": "unresolved"}
         frm = [n for role, ty, n in members if (role, ty) == ("from", "w")]
@@ -201,16 +252,40 @@ def movement_rules(edges, profiles, restrictions):
         via = [str(n) for role, ty, n in members if (role, ty) == ("via", "n")]
         kind = tags.get("restriction", "")
         roles = {role for role, _, _ in members}
+        replacement = _VIA_NODE_REPLACEMENTS.get(rel["id"])
+        if replacement is not None and len(members) == 2:
+            expected_kind, expected_from, expected_to, node, changeset = replacement
+            if (tags == {"type": "restriction", "restriction": expected_kind}
+                    and frm == [expected_from] and to == [expected_to]
+                    and len(incoming[str(node), expected_from]) == 1
+                    and len(outgoing[str(node), expected_to]) == 1):
+                via = [str(node)]
+                rule["via_node_replacement"] = {"node": node, "changeset": changeset}
         if not {"from", "via", "to"} <= roles:
             rule["reason"] = "incomplete_members"
         elif any(role == "via" and ty == "w" for role, ty, _ in members):
             rule["reason"] = "unsupported_via_way"
         else:
             rule["reason"] = "unsupported_members_or_tags"
+        # These signed rules are for private motorcars. Public service
+        # vehicles are exempt, and the source tags retain that distinction.
+        exceptions = {mode.strip() for mode in tags.get("except", "").split(";")} - {""}
+        private_motorcar = exceptions <= {"psv"}
+        via_ways = [n for role, ty, n in members if (role, ty) == ("via", "w")]
+        if (via_ways and not via and len(frm) == len(to) == 1
+                and len(members) == len(via_ways) + 2 and private_motorcar
+                and not any(k.startswith("restriction:") for k in tags)
+                and tags.get("type") == "restriction" and kind.startswith(("no_", "only_"))):
+            paths = _via_way_paths([*frm, *via_ways, *to], starts, enter, outgoing)
+            if paths:
+                rule.pop("reason")
+                rule.update(status="path", paths=paths, effect="forbid" if kind.startswith("no_") else "only")
+            else:
+                rule["reason"] = "disconnected_or_unresolved_via_way"
         if (
-            len(members) == 3
+            (len(members) == 3 or "via_node_replacement" in rule)
             and len(frm) == len(to) == len(via) == 1
-            and "except" not in tags
+            and private_motorcar
             and not any(k.startswith("restriction:") for k in tags)
             and tags.get("type") == "restriction"
             and kind.startswith(("no_", "only_"))
@@ -244,7 +319,20 @@ def movement_rules(edges, profiles, restrictions):
     return rules
 
 
-def pack(roads, controls, restrictions, bounds, *, preserve_ways=False):
+def _continues(n, a, b, positions):
+    """Compare local tangents at a join between source ways."""
+    from math import cos, hypot, radians
+
+    av, bv = (a[1] if a[0] == n else a[0]), (b[1] if b[0] == n else b[0])
+    lat, lon = positions[n]
+    scale = cos(radians(lat))
+    ay, ax = positions[av][0] - lat, (positions[av][1] - lon) * scale
+    by, bx = positions[bv][0] - lat, (positions[bv][1] - lon) * scale
+    lengths = hypot(ax, ay) * hypot(bx, by)
+    return bool(lengths and ax * bx + ay * by <= -cos(radians(20)) * lengths)
+
+
+def pack(roads, controls, restrictions, bounds, *, preserve_ways=False, merge_compatible=False):
     segments, profiles, profile_ids = [], [], {}
     positions, incident = {}, defaultdict(list)
     for way, tags, chain in sorted(roads, key=lambda row: (row[0], row[2][0][0])):
@@ -282,7 +370,10 @@ def pack(roads, controls, restrictions, bounds, *, preserve_ways=False):
         if (
             a[3] != b[3]
             or (a[0] == n) == (b[0] == n)
-            or (a[2] != b[2] and (preserve_ways or restricted.intersection((a[2], b[2]))))
+            or (a[2] != b[2] and (
+                restricted.intersection((a[2], b[2]))
+                or (preserve_ways and not (merge_compatible and _continues(n, a, b, positions)))
+            ))
         ):
             anchors.add(n)
 

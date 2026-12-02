@@ -14,8 +14,8 @@ from threading import Lock
 
 SQLITE_MAGIC = b"SQLite format 3\0"
 APPLICATION_ID = 0x43544700
-VERSION = 3
-INDEXED_VERSIONS = (2, VERSION)
+VERSION = 4
+INDEXED_VERSIONS = (2, 3, VERSION)
 CACHE_KIB = 8192
 KEY_BATCH = 512
 COARSE_WIDTH = 10
@@ -108,7 +108,7 @@ class StreetStore:
             self._db.execute(f"PRAGMA cache_size = -{CACHE_KIB}")
             self.version = self.one("PRAGMA user_version")
             if self.one("PRAGMA application_id") != APPLICATION_ID or self.version not in INDEXED_VERSIONS:
-                raise ValueError("unsupported format or version")
+                raise ValueError(f"unsupported format or version {self.version} for CTG; supported versions: {INDEXED_VERSIONS}")
             self.manifest = json.loads(self.one("SELECT record FROM manifest"))
         except BaseException:
             self.close()

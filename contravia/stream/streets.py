@@ -12,10 +12,12 @@ import numpy as np
 import shapely
 from manifoldx.streaming import MeshData
 
-from contravia.stream.street_section import KERB, MEDIAN, PAVEMENT, REACH, Band, section
+from contravia.stream.street_section import (
+    KERB, MEDIAN, PAVEMENT, REACH, Band, packed_section, section,
+)
+from contravia.stream.street_section import SURFACE_STEP as STEP
 from contravia.stream.structures import Structures, clip_sections
 
-STEP = 4.0
 GRADE_STEP = 20.0
 CLEARANCE = 0.10
 STRUCTURE_HEIGHT = 5.0
@@ -51,18 +53,19 @@ def _raised_pieces(triangles, heights, color, layer):
             for poly, g, h in zip(shapely.polygons(triangles[valid]), gradient, base)]
 
 
-class ContactWarmup:
-    """Prepare nearby exact contact tiles with at most one outstanding build."""
+class NearbyWarmup:
+    """Prepare nearby cached tiles with at most one outstanding build."""
 
-    def __init__(self, surface):
-        self._tile = surface._height_tile
-        self._worker = ThreadPoolExecutor(max_workers=1, thread_name_prefix="street-contact")
+    def __init__(self, tile, size, name):
+        self._tile = tile
+        self._size = size
+        self._worker = ThreadPoolExecutor(max_workers=1, thread_name_prefix=name)
         self._pending = None
         self._center = None
         self._neighbors = set()
 
     def focus(self, x, z):
-        x, z = x / HEIGHT_TILE, z / HEIGHT_TILE
+        x, z = x / self._size, z / self._size
         a, b = center = floor(x), floor(z)
         if center != self._center:
             self._center = center
@@ -87,6 +90,13 @@ class ContactWarmup:
         self._worker.shutdown(wait=True, cancel_futures=True)
 
 
+class ContactWarmup(NearbyWarmup):
+    """Prepare exact contact tiles just ahead of the car."""
+
+    def __init__(self, surface):
+        super().__init__(surface._height_tile, HEIGHT_TILE, "street-contact")
+
+
 class StreetSurface:
     """Supply node-local meshes and heights from one world-space road surface."""
 
@@ -99,7 +109,9 @@ class StreetSurface:
         self._layer = lru_cache(maxsize=1024)(self._layer)
         self._grade_ramp = lru_cache(maxsize=1024)(self._grade_ramp)
         self._alignment = lru_cache(maxsize=1024)(graph.alignment)
-        self._section = lru_cache(maxsize=1024)(lambda ref: section(graph.profile(ref)))
+        self._packed = bool(getattr(graph, "road_rules", 0))
+        read_section = packed_section if self._packed else section
+        self._section = lru_cache(maxsize=1024)(lambda ref: read_section(graph.profile(ref)))
         self._node_layer = lru_cache(maxsize=1024)(self._make_node_layer)
         self._junction = lru_cache(maxsize=512)(self._make_junction)
         self._height_tile = lru_cache(maxsize=64)(self._build_height_tile)
@@ -147,9 +159,29 @@ class StreetSurface:
         edge = self._edge(abs(ref))
         return self._junction(edge["a" if ref > 0 else "b"])[0].get(ref, 0.0)
 
+    def _packed_junction(self, node_id, junction):
+        if junction is None:
+            return {}, ()
+        layer = self._node_layer(node_id)
+        cuts, rises = {}, {0: 0.0}
+        for ref, cut, station, length, _, _ in junction["mouths"]:
+            cuts[ref] = cut
+            grade = self._grade_ramp(ref, length)
+            rises[ref] = (_layer_height(self._layer(ref)) - _layer_height(layer)
+                          + self._ramp_at(station, length, grade))
+        patches = []
+        for ref, corners in junction["triangles"]:
+            points, mouths = zip(*corners)
+            _, color = self._section(abs(ref))
+            patches.extend(_raised_pieces(np.asarray([points]),
+                                          np.asarray([[rises[mouth] for mouth in mouths]]), color, layer))
+        return cuts, tuple(patches)
+
     def _make_junction(self, node_id):
         """Allocate trim per mouth and join roads that share the same graph node."""
         node = self.graph.nodes[node_id]
+        if self._packed:
+            return self._packed_junction(node_id, node.get("junction"))
         center = np.asarray(node["xz"])
         mouths = []
         for ref in node["mouths"]:
@@ -198,7 +230,7 @@ class StreetSurface:
                 patches.extend(_raised_pieces(points, np.array([[0, rise, next_rise]]), color, layer))
         return cuts, tuple(patches)
 
-    def _ribbon(self, ref, bounds, detailed):
+    def _ribbon(self, ref, bounds, detailed, *, ramp_shoulders=None):
         """Sweep full station intervals before clipping, including the outermost bands."""
         curve = self._alignment(ref)
         if curve.length <= EPS:
@@ -222,6 +254,12 @@ class StreetSurface:
         result = []
         profile = self.structures.profile(ref) if layer else None
         grade = self._grade_ramp(ref, curve.length)
+        split_shoulders = ramp_shoulders is not None and (grade[0] or grade[1])
+        half_width = self.graph.profile(ref)["width_m"] / 2 if split_shoulders else 0
+
+        def shoulder(band):
+            return split_shoulders and (band.right <= -half_width + EPS or band.left >= half_width - EPS)
+
         for a, b in steps:
             regular = curve.stations(STEP, a, b)
             anchors = self._ramp_anchors(curve.length, grade) if grade[0] or grade[1] else ()
@@ -234,7 +272,8 @@ class StreetSurface:
             if not detailed:
                 reduced = []
                 for band in bands:
-                    if not any(band.rise) and reduced and not any(reduced[-1].rise):
+                    if (not any(band.rise) and reduced and not any(reduced[-1].rise)
+                            and shoulder(reduced[-1]) == shoulder(band)):
                         reduced[-1] = Band(reduced[-1].left, band.right, road)
                     else:
                         reduced.append(Band(band.left, band.right, road, band.rise))
@@ -244,6 +283,7 @@ class StreetSurface:
             faded = np.clip(np.minimum(stations - start, end - stations) / STEP, 0, 1)
             rows = np.arange(len(points) - 1)[:, None] + [0, 1, 1, 0]
             for band in draw_bands:
+                patches = ramp_shoulders if shoulder(band) else result
                 sides = points[:, None] + normal[:, None] * np.asarray([band.left, band.right])[None, :, None]
                 quads = sides[rows, [0, 0, 1, 1]]
                 if not any(band.rise) and not np.any(deck_rise):
@@ -252,29 +292,32 @@ class StreetSurface:
                         if band.marking and (stations[i] < start + STEP or stations[i + 1] > end - STEP
                                              or floor(stations[i] / STEP) % 2):
                             color = road
-                        result.append((quad, color, layer, None))
+                        patches.append((quad, color, layer, None))
                     continue
                 # A nonplanar sweep has two affine patches. Keep their common
                 # station edge at one height even as the tangent rotates.
                 heights = deck_rise[rows] + faded[rows] * np.asarray(band.rise)[[0, 0, 1, 1]]
                 for corners in ([0, 1, 2], [0, 2, 3]):
-                    result.extend(_raised_pieces(quads[:, corners], heights[:, corners], band.color, layer))
+                    patches.extend(_raised_pieces(quads[:, corners], heights[:, corners], band.color, layer))
         return result
 
     def _pieces(self, bounds, level, *, detailed=True):
         refs = self.graph.query(_expand(bounds, REACH * 2), level)
-        patches = []
+        patches, ramp_shoulders = [], []
         nodes = set()
         for ref in refs:
             edge = self._edge(abs(ref))
             nodes.update((edge["a"], edge["b"]))
-            patches.extend(self._ribbon(ref, bounds, detailed=detailed and level == 0))
+            patches.extend(self._ribbon(ref, bounds, detailed=detailed and level == 0,
+                                        ramp_shoulders=ramp_shoulders))
         for node in sorted(nodes):
             x, z = self.graph.nodes[node]["xz"]
             x0, z0, x1, z1 = _expand(bounds, REACH * 2)
             if x0 <= x <= x1 and z0 <= z <= z1:
                 patches.extend(self._junction(node)[1])
-        return patches
+        # A shoulder can overlap the adjacent bore's driving lane on a
+        # skew approach. Let the carriageway retain its own grade.
+        return patches + ramp_shoulders
 
     def scatter_clear(self, xz, y, radius, height):
         """Return the placements whose footprint and low profile clear the local streets."""
@@ -433,6 +476,92 @@ class StreetSurface:
             y += np.interp(stations, profile.stations, profile.correction)
         return y
 
+    def corridor_boundaries(self, ref):
+        """Return station and XYZ rows for the two oriented edges of a packed road.
+
+        Positive XZ ring orientation puts the road on the left. The two sides
+        share the surface's station lattice and cut exactly at the packed mouths.
+        """
+        if not self._packed:
+            raise ValueError("Corridor boundaries require a normalized street pack")
+        ref = abs(ref)
+        curve = self._alignment(ref)
+        if curve.length <= EPS:
+            return np.empty((0, 4)), np.empty((0, 4))
+        start, end = self._cut(ref), curve.length - self._cut(-ref)
+        grade = self._grade_ramp(ref, curve.length)
+        anchors = self._ramp_anchors(curve.length, grade) if grade[0] or grade[1] else ()
+        stations = np.asarray(sorted(set(curve.stations(STEP, start, end)).union(
+            station for station in anchors if start < station < end)))
+        if not len(stations):
+            return np.empty((0, 4)), np.empty((0, 4))
+        centers, tangents = curve.sample(stations)
+        normals = np.stack((-tangents[:, 1], tangents[:, 0]), axis=1)
+        bands, _ = self._section(ref)
+        edges = []
+        for offset in (bands[0].left, bands[-1].right):
+            points = centers + normals * offset
+            y = self.route_height(ref, stations, points)
+            edges.append(np.column_stack((stations, points[:, 0], y, points[:, 1])))
+        return edges[0], edges[1][::-1]
+
+    def ground_corridor_boundary(self, ref):
+        """Return ground-facing corridor sides, keyed by source edge and global station."""
+        ref = abs(ref)
+        edge = self._edge(ref)
+        if self._layer(ref) or "compound_owner" in edge:
+            return None
+        return ref, self.corridor_boundaries(ref)
+
+    def ground_junction_boundary(self, node_id):
+        """Return the packed ground rings and the mouth edges shared with corridors.
+
+        Rings are ordered with the road to the left on exterior and hole
+        boundaries. Mouths describe where the ring meets another packed piece.
+        A compound boundary is emitted only by its owner.
+        """
+        if not self._packed:
+            raise ValueError("Junction boundaries require a normalized street pack")
+        node = self.graph.nodes[node_id]
+        owner = node.get("compound_owner")
+        if owner is not None and owner != node_id:
+            return None
+        junction = node.get("junction")
+        if not junction:
+            return None
+        compound = node.get("compound")
+        if compound:
+            exterior = [(ident, row) for ident, ref in compound["external_mouths"]
+                        for row in self.graph.nodes[ident]["junction"]["mouths"] if row[0] == ref]
+            packed_rings = compound["boundaries"]
+        else:
+            exterior = [(node_id, mouth) for mouth in junction["mouths"]]
+            packed_rings = junction["boundaries"]
+        if any(self._layer(row[0]) for _, row in exterior):
+            return None
+
+        refs = {row[0] for _, row in exterior}
+        if compound:
+            refs.update(link[0] for link in compound["internal_links"])
+        ramps = any(any(self._grade_ramp(ref, self._alignment(ref).length)[:2]) for ref in refs)
+
+        def xyz(points, mouth=None):
+            points = np.asarray(points, dtype=float)
+            x, z = points.T
+            grade = self.grade_at(points)
+            if mouth is not None:
+                ref, station = mouth
+                grade = self.route_height(ref, np.full(len(points), station), points)
+            elif ramps:
+                grade = self.height(x, z, near=grade)
+            return np.column_stack((x, grade, z))
+
+        rings = tuple(tuple(xyz(ring) for ring in polygon) for polygon in packed_rings)
+        mouths = tuple((ident, ref, station, xyz([left, right], (ref, station)),
+                        self.graph.nodes[ident].get("osm", {}))
+                       for ident, (ref, _, station, _, left, right) in exterior)
+        return node_id, rings, mouths
+
     def _build_height_tile(self, a, b):
         x, z = a * HEIGHT_TILE, b * HEIGHT_TILE
         triangles, _ = self._triangles((x, z, x + HEIGHT_TILE, z + HEIGHT_TILE), 0, contact=True)
@@ -467,9 +596,11 @@ class StreetSurface:
         if y is None or hint is None or not isfinite(hint) or hint - y <= 0.5:
             return y
         # A wheel on the bank can extend over a cut several metres below it.
-        # Keep the upper contact until the wheel actually descends the ramp.
+        # Keep an upper wheel on the bank only while its hint is at bank
+        # height. A body corner inside the opening can be nearer the upper
+        # terrain even while it is completely below it.
         ground = np.asarray(self.terrain.height(np.array([x]), np.array([z]))).item()
-        if ground - y > 1.0 and abs(ground - hint) < abs(y - hint):
+        if ground - y > 1.0 and hint >= ground - CLEARANCE:
             return ground
         return y
 
@@ -484,17 +615,38 @@ class StreetSurface:
             fallback = self.terrain.height(x.reshape(1), z.reshape(1),
                                            near=None if hints is None else hints.reshape(1))
             return np.asarray(fallback).item()
-        result = np.empty(x.shape, dtype=float)
-        misses = np.ones(x.shape, dtype=bool)
-        for i in np.ndindex(x.shape):
-            y = self._contact_height(x[i], z[i], None if hints is None else hints[i])
-            if y is not None:
-                result[i] = y
+        shape = x.shape
+        x, z = x.ravel(), z.ravel()
+        hints = np.full(len(x), np.nan) if hints is None else hints.ravel()
+        result = np.full(len(x), np.nan)
+        tiles = defaultdict(list)
+        for i, (px, pz) in enumerate(zip(x, z)):
+            if isfinite(px) and isfinite(pz):
+                tiles[floor(px / HEIGHT_TILE), floor(pz / HEIGHT_TILE)].append(i)
+        for (a, b), indices in tiles.items():
+            tile = self._height_tile(a, b)
+            for start in range(0, len(indices), 128):
+                batch = indices[start:start + 128]
+                points = np.column_stack((x[batch], z[batch]))
+                result[batch] = tile.closest(points, hints[batch])
+
+        misses = np.isnan(result)
+        seams = (i for i in np.flatnonzero(misses) if x[i] % HEIGHT_TILE == 0 or z[i] % HEIGHT_TILE == 0)
+        for i in seams:
+            sample = self._road_height(x[i], z[i], hints[i])
+            if sample is not None:
+                result[i] = sample
                 misses[i] = False
+        upper = np.isfinite(hints) & (hints - result > 0.5)
+        if np.any(upper):
+            indices = np.flatnonzero(upper)
+            ground = self.terrain.height(x[indices], z[indices])
+            keep = (ground - result[indices] > 1.0) & (hints[indices] >= ground - CLEARANCE)
+            result[indices[keep]] = ground[keep]
         if np.any(misses):
-            hint = None if hints is None else hints[misses]
+            hint = None if near is None else hints[misses]
             result[misses] = self.terrain.height(x[misses], z[misses], near=hint)
-        return result
+        return result.reshape(shape)
 
 
 
@@ -532,11 +684,14 @@ class _HeightTriangles:
     def __init__(self, triangles):
         xz = triangles[..., [0, 2]]
         p, q, r = np.moveaxis(xz, 1, 0)
-        self.origin = p.copy()
-        self.edge_u = q - p
-        self.edge_v = r - p
-        self.area = _cross(self.edge_u, self.edge_v)
-        a, b, c = triangles[:, :, 1].T
+        edge_u, edge_v = q - p, r - p
+        area = _cross(edge_u, edge_v)
+        valid = np.abs(area) > EPS
+        self.origin = p[valid]
+        self.edge_u = edge_u[valid]
+        self.edge_v = edge_v[valid]
+        self.area = area[valid]
+        a, b, c = triangles[valid, :, 1].T
         self.base = a.copy()
         self.rise_u = b - a
         self.rise_v = c - a
@@ -547,6 +702,20 @@ class _HeightTriangles:
         v = _cross(self.edge_u, offset) / self.area
         inside = (u >= -EPS) & (v >= -EPS) & (u + v <= 1 + EPS)
         return self.base[inside] + u[inside] * self.rise_u[inside] + v[inside] * self.rise_v[inside]
+
+    def closest(self, points, hints):
+        """Resolve a small batch against the same immutable contact tile."""
+        if not len(self.base):
+            return np.full(len(points), np.nan)
+        offset = points[:, None] - self.origin
+        u = _cross(offset, self.edge_v) / self.area
+        v = _cross(self.edge_u, offset) / self.area
+        inside = (u >= -EPS) & (v >= -EPS) & (u + v <= 1 + EPS)
+        heights = self.base + u * self.rise_u + v * self.rise_v
+        # Infinite and absent hints both choose the highest surface.
+        rank = np.where(np.isfinite(hints[:, None]), np.abs(heights - hints[:, None]), -heights)
+        best = np.where(inside, rank, np.inf).argmin(axis=1)
+        return np.where(np.any(inside, axis=1), heights[np.arange(len(points)), best], np.nan)
 
 
 def _hits(triangles, point):

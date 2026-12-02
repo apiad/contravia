@@ -306,3 +306,86 @@ def test_player_keeps_the_map_street_cut_until_near_roads_are_ready(junction, mo
         release.set()
         app.close()
         engine.close()
+
+
+def test_via_way_rule_depends_on_actual_route_prefix(island):
+    coords = [(1100, 1300), (1300, 1300), (1500, 1300), (1700, 1300), (1300, 1500)]
+    nodes = "".join(f'<node id="{i}" lat="{lat}" lon="{lon}"/>'
+                    for i, (lat, lon) in enumerate(to_latlon(coords), 1))
+    ways = "".join(f'<way id="{i}"><nd ref="{a}"/><nd ref="{b}"/>'
+                   '<tag k="highway" v="residential"/><tag k="oneway" v="yes"/></way>'
+                   for i, (a, b) in enumerate(((1, 2), (2, 3), (3, 4), (5, 2)), 10))
+    relation = """
+      <relation id="20"><member type="way" ref="10" role="from"/>
+        <member type="way" ref="11" role="via"/><member type="way" ref="12" role="to"/>
+        <tag k="type" v="restriction"/><tag k="restriction" v="no_straight_on"/>
+      </relation>"""
+    osm = island / "street.osm"
+    osm.write_text(f'<osm version="0.6">{nodes}{ways}{relation}</osm>')
+    pack_streets(osm, island)
+    graph = StreetGraph.discover(island)
+    try:
+        assert graph.turn_rules[0]["status"] == "path"
+        route = Router(graph).route
+        assert route((1150, 1300), (1650, 1300)) is None
+        assert route((1150, 1300), (1450, 1300)) is not None
+        turning = route((1300, 1450), (1650, 1300))
+        assert turning is not None
+        movement, = [move for move in graph.nodes["2"]["junction"]["movements"] if move[0] == 4]
+        controls = np.asarray(movement[4])
+        midpoint = np.array([1, 3, 3, 1]) @ controls / 8
+        assert np.min(np.linalg.norm(turning - midpoint, axis=1)) < 0.6
+        assert np.min(np.linalg.norm(turning - [1300, 1300], axis=1)) > 1
+        assert route((1400, 1300), (1650, 1300)) is not None
+    finally:
+        graph.close()
+
+
+def test_public_service_exception_still_restricts_the_private_car(junction):
+    osm = junction / "streets.osm"
+    source = osm.read_text()
+    restriction = '<tag k="restriction" v="no_right_turn"/>'
+    start, turn = (1150, 1300), (1300, 1450)
+    osm.write_text(re.sub(r'<relation id="20">.*?</relation>', '', source, flags=re.DOTALL))
+    pack_streets(osm, junction)
+    graph = StreetGraph.discover(junction)
+    try:
+        assert Router(graph).route(start, turn) is not None
+    finally:
+        graph.close()
+
+    osm.write_text(source.replace(restriction, restriction + '<tag k="except" v="psv"/>'))
+    pack_streets(osm, junction)
+    graph = StreetGraph.discover(junction)
+    try:
+        rule = next(rule for rule in graph.turn_rules if rule["source"]["id"] == 20)
+        assert rule["status"] == "resolved"
+        assert rule["source"]["tags"]["except"] == "psv"
+        assert Router(graph).route(start, turn) is None
+    finally:
+        graph.close()
+
+
+def test_packed_public_bus_route_checks_posted_height(junction):
+    osm = junction / "streets.osm"
+    start, end = (1150, 1300), (1450, 1300)
+    graph = StreetGraph.discover(junction)
+    try:
+        assert graph.vehicle_classes == ("motorcar", "bus", "hgv")
+        assert Router(graph, "bus").route(start, end) is not None
+    finally:
+        graph.close()
+
+    osm.write_text(re.sub(r'(<way id="11"><nd ref="2"/><nd ref="3"/>)',
+                          r'\g<1><tag k="maxheight" v="2.5"/>', osm.read_text()))
+    pack_streets(osm, junction)
+    graph = StreetGraph.discover(junction)
+    try:
+        assert Router(graph).route(start, end) is not None
+        assert Router(graph, "bus").route(start, end) is None
+        (outgoing,) = (ref for ref in graph.nodes["2"]["mouths"] if 11 in graph.edge(ref)["osm_ways"])
+        assert graph.profile(outgoing)["osm"]["maxheight"] == "2.5"
+        moves = graph.nodes["2"]["junction"].get("vehicle_movements", {}).get("bus", [])
+        assert all(row[2] != outgoing for row in moves)
+    finally:
+        graph.close()

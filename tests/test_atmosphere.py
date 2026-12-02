@@ -1,6 +1,6 @@
 """The look of the sky from the sun, the moon and the weather; and the shadow box's snapping."""
 
-from datetime import datetime
+from datetime import UTC, datetime
 
 import numpy as np
 import pytest
@@ -65,7 +65,7 @@ def test_snapping_keeps_the_grid():
 
 
 def test_real_evening_in_november():
-    t = datetime(2026, 11, 15, 17, 40)
+    t = datetime(2026, 11, 15, 22, 40, tzinfo=UTC)
     lk = look(sky.sun(t), sky.moon(t), CLEAR, SkyConfig())
     assert lk.env in ("golden", "twilight") and not lk.shadows
 

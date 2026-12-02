@@ -8,6 +8,7 @@ import math
 import sqlite3
 from collections import defaultdict, deque
 from collections.abc import Iterator
+from dataclasses import astuple
 from itertools import pairwise
 from pathlib import Path
 
@@ -97,7 +98,7 @@ def _country_refs(edges, profiles, nodes):
 
 
 def _short_connectors(terminals, keep, edges, profiles, nodes):
-    """Find public short spans of one lower-class OSM way between corridor nodes."""
+    """Find public short connectors between corridor nodes using source-way continuity."""
     found = set()
     for start in terminals:
         for first in nodes[start]["mouths"]:
@@ -108,7 +109,6 @@ def _short_connectors(terminals, keep, edges, profiles, nodes):
             profile = profiles[edge["profile"]]
             if profile["osm"]["highway"] not in CONNECTOR_CLASSES or not profile["general_access"]:
                 continue
-            way, = edge["osm_ways"]
             length = 0.0
             path = set()
             mouth = first
@@ -125,8 +125,9 @@ def _short_connectors(terminals, keep, edges, profiles, nodes):
                     if end != start:
                         found.update(path)
                     break
+                way = edge["osm_ways"][-1 if mouth > 0 else 0]
                 onward = [n for n in nodes[end]["mouths"] if n != -mouth
-                          and edges[abs(n) - 1]["osm_ways"] == [way]]
+                          and edges[abs(n) - 1]["osm_ways"][0 if n > 0 else -1] == way]
                 if len(onward) != 1:
                     break
                 mouth = onward[0]
@@ -222,6 +223,13 @@ class StreetGraph:
             PROJECTION, ALIGNMENT, STATIONING, INDEX_CELL
         ):
             raise ValueError("unsupported coordinate, station or index contract")
+        self.road_rules = data.get("road_rules", 0)
+        self.vehicle_classes = tuple(data.get("vehicle_classes", ()))
+        if self.road_rules:
+            from contravia.stream.road_network import READABLE_RULES
+
+            if self.road_rules not in READABLE_RULES:
+                raise ValueError(f"unsupported road construction rules {self.road_rules}; supported versions: {READABLE_RULES}")
         self.source_sha256 = data["source_sha256"]
         self.source_bounds = data["bounds_wsen"]
         self.province_shapes = data.get("province_shapes", {})
@@ -334,7 +342,7 @@ class StreetGraph:
             raise ValueError("Street LOD must be nonnegative")
         country = level >= COUNTRY_LEVEL
         width = 0 if country else LOD_WIDTHS[min(level, len(LOD_WIDTHS) - 1)]
-        if self._store is not None and self._store.version == VERSION and (country or width >= COARSE_WIDTH):
+        if self._store is not None and self._store.version >= 3 and (country or width >= COARSE_WIDTH):
             yield from self._store.map_lines(bounds, width, country)
         elif self._store is not None:
             for row in self._store.map_records(bounds, width, lambda p: not country or _country_candidate(p)):
@@ -407,17 +415,23 @@ def build(pbf: str | Path, path: str | Path) -> dict:
     from tempfile import NamedTemporaryFile
 
     from contravia.stream.probe import province_shapes
+    from contravia.stream.road_network import RULES_VERSION, normalize
+    from contravia.stream.street_section import lane_offsets, section
     from contravia.street_source import pack, read
 
     with open(pbf, "rb") as source:
         digest = hashlib.file_digest(source, "sha256").hexdigest()
     roads, controls, restrictions = read(pbf, include_restricted=True)
-    data = pack(roads, controls, restrictions, None, preserve_ways=True)
+    data = pack(roads, controls, restrictions, None, preserve_ways=True, merge_compatible=True)
     del roads, controls, restrictions
     data.update(format="CTG", version=VERSION, projection=PROJECTION, alignment=ALIGNMENT,
                 stationing=STATIONING, index_cell=INDEX_CELL, source_sha256=digest,
                 province_shapes={name: shape.wkb_hex for name, shape in province_shapes(pbf).items()})
     data["profiles"] = [_profile(profile) for profile in data["profiles"]]
+    for profile in data["profiles"]:
+        profile["lanes"] = lane_offsets(profile)
+        bands, color = section(profile, sidewalks=False)
+        profile.update(bands=[astuple(band) for band in bands], road_color=color)
     nodes, edges = data["nodes"], data["edges"]
     mouths = defaultdict(list)
     for i, edge in enumerate(edges, 1):
@@ -430,12 +444,14 @@ def build(pbf: str | Path, path: str | Path) -> dict:
             mouths[node].append((math.atan2(v - z, u - x), ref))
     for node, outgoing in mouths.items():
         nodes[node]["mouths"] = [ref for _, ref in sorted(outgoing)]
+    country = _country_refs(edges, data["profiles"], nodes)
+    statistics = normalize(data, validate=True, include_fleet=True)
+    data.update(road_rules=RULES_VERSION, normalization=statistics)
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
     with NamedTemporaryFile(dir=path.parent, delete=False) as temp:
         temporary = Path(temp.name)
     try:
-        country = _country_refs(edges, data["profiles"], nodes)
         def map_rows():
             for ref, edge in enumerate(edges, 1):
                 profile = data["profiles"][edge["profile"]]
@@ -447,4 +463,5 @@ def build(pbf: str | Path, path: str | Path) -> dict:
         os.replace(temporary, path)
     finally:
         temporary.unlink(missing_ok=True)
-    return {"edges": len(edges), "nodes": len(nodes), "bytes": path.stat().st_size, "source_sha256": digest}
+    return {**statistics, "edges": len(edges), "nodes": len(nodes), "bytes": path.stat().st_size,
+            "source_sha256": digest}

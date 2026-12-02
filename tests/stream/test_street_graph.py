@@ -273,8 +273,17 @@ def test_v2_map_batch_reads_match_v3_width_bands(tmp_path, roads):
     bounds = (-2e6, -2e6, 2e6, 2e6)
     rows = {level: sorted(g.map_edges(bounds, level)) for level in range(2, 9)}
     assert all(tuple(row[0] for row in rows[level]) == g.query(bounds, level) for level in rows)
+    country = list(g.map_edges(bounds, 9))
     # Strip the v3-only tables to exercise the v2 schema with the same records.
     g.close()
+    with closing(sqlite3.connect(tmp_path / NAME)) as db:
+        manifest = json.loads(db.execute("SELECT record FROM manifest").fetchone()[0])
+        manifest.update(version=3, road_rules=0)
+        db.execute("PRAGMA user_version=3")
+        db.execute("UPDATE manifest SET record = ?", (json.dumps(manifest),))
+        db.commit()
+    with closing(StreetGraph(tmp_path / NAME)) as old:
+        assert list(old.map_edges(bounds, 9)) == country
     with closing(sqlite3.connect(tmp_path / NAME)) as db:
         db.executescript("DROP TABLE country_boxes; DROP TABLE map_lines; PRAGMA user_version = 2;")
         manifest = json.loads(db.execute("SELECT record FROM manifest").fetchone()[0])
@@ -310,3 +319,44 @@ def test_curve_along_cell_boundary_is_available_to_both_cells():
     positions, _ = alignment.sample(left[0])
     np.testing.assert_array_equal(positions[:, 0], [x, x])
     np.testing.assert_allclose(positions[:, 1], [-100, 100], atol=0.001, rtol=0)
+
+
+def test_compatible_ways_form_one_corridor_and_keep_the_access_anchor():
+    from contravia.street_source import pack
+
+    nodes = [(str(i), -82.8 + i / 1000, 21.88) for i in range(5)]
+    tags = {"highway": "residential", "width": "6"}
+    roads = [(i, tags, nodes[j:j + 2]) for j, i in enumerate((10, 11, 12, 13))]
+    controls = {"2": {"barrier": "gate"}}
+    graph = pack(roads[::-1], controls, [], None, preserve_ways=True, merge_compatible=True)
+    assert graph == pack(roads, controls, [], None, preserve_ways=True, merge_compatible=True)
+    assert [edge["osm_ways"] for edge in graph["edges"]] == [[10, 11], [12, 13]]
+    assert [edge["osm_nodes"] for edge in graph["edges"]] == [["0", "1", "2"], ["2", "3", "4"]]
+    assert graph["nodes"]["2"]["osm"] == controls["2"]
+
+
+def test_country_connector_uses_source_way_at_the_departure_end():
+    from contravia.stream.street_graph import _short_connectors
+
+    nodes = {
+        "a": {"xz": (0, 0), "mouths": [1]},
+        "b": {"xz": (50, 0), "mouths": [-1, -2]},
+        "c": {"xz": (100, 0), "mouths": [2]},
+    }
+    edges = [
+        {"a": "a", "b": "b", "profile": 0, "knots": [(25, 0)], "osm_ways": [10, 11]},
+        {"a": "c", "b": "b", "profile": 0, "knots": [(75, 0)], "osm_ways": [12, 11]},
+    ]
+    profiles = [{"osm": {"highway": "tertiary"}, "general_access": True}]
+    assert _short_connectors({"a", "c"}, set(), edges, profiles, nodes) == {1, 2}
+    edges[1]["osm_ways"].reverse()
+    assert _short_connectors({"a", "c"}, set(), edges, profiles, nodes) == set()
+
+
+def test_clipped_alignment_uses_the_canonical_last_station():
+    from contravia.street_alignment import Alignment
+
+    curve = Alignment([(0, 7), (10, 5), (20, -3), (30, -9)])
+    interval, = curve.spans((-100, -100, 100, 100))
+    assert interval == (0, curve.length)
+    assert curve.stations(0.25, *interval)[-1] == curve.length
