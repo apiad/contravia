@@ -324,3 +324,21 @@ def test_compatible_ways_form_one_corridor_and_keep_the_access_anchor():
     assert [edge["osm_ways"] for edge in graph["edges"]] == [[10, 11], [12, 13]]
     assert [edge["osm_nodes"] for edge in graph["edges"]] == [["0", "1", "2"], ["2", "3", "4"]]
     assert graph["nodes"]["2"]["osm"] == controls["2"]
+
+
+def test_country_connector_uses_source_way_at_the_departure_end():
+    from contravia.stream.street_graph import _short_connectors
+
+    nodes = {
+        "a": {"xz": (0, 0), "mouths": [1]},
+        "b": {"xz": (50, 0), "mouths": [-1, -2]},
+        "c": {"xz": (100, 0), "mouths": [2]},
+    }
+    edges = [
+        {"a": "a", "b": "b", "profile": 0, "knots": [(25, 0)], "osm_ways": [10, 11]},
+        {"a": "c", "b": "b", "profile": 0, "knots": [(75, 0)], "osm_ways": [12, 11]},
+    ]
+    profiles = [{"osm": {"highway": "tertiary"}, "general_access": True}]
+    assert _short_connectors({"a", "c"}, set(), edges, profiles, nodes) == {1, 2}
+    edges[1]["osm_ways"].reverse()
+    assert _short_connectors({"a", "c"}, set(), edges, profiles, nodes) == set()

@@ -98,7 +98,7 @@ def _country_refs(edges, profiles, nodes):
 
 
 def _short_connectors(terminals, keep, edges, profiles, nodes):
-    """Find public short spans of one lower-class OSM way between corridor nodes."""
+    """Find public short connectors between corridor nodes using source-way continuity."""
     found = set()
     for start in terminals:
         for first in nodes[start]["mouths"]:
@@ -109,7 +109,6 @@ def _short_connectors(terminals, keep, edges, profiles, nodes):
             profile = profiles[edge["profile"]]
             if profile["osm"]["highway"] not in CONNECTOR_CLASSES or not profile["general_access"]:
                 continue
-            way, = edge["osm_ways"]
             length = 0.0
             path = set()
             mouth = first
@@ -126,8 +125,9 @@ def _short_connectors(terminals, keep, edges, profiles, nodes):
                     if end != start:
                         found.update(path)
                     break
+                way = edge["osm_ways"][-1 if mouth > 0 else 0]
                 onward = [n for n in nodes[end]["mouths"] if n != -mouth
-                          and edges[abs(n) - 1]["osm_ways"] == [way]]
+                          and edges[abs(n) - 1]["osm_ways"][0 if n > 0 else -1] == way]
                 if len(onward) != 1:
                     break
                 mouth = onward[0]
@@ -443,6 +443,7 @@ def build(pbf: str | Path, path: str | Path) -> dict:
             mouths[node].append((math.atan2(v - z, u - x), ref))
     for node, outgoing in mouths.items():
         nodes[node]["mouths"] = [ref for _, ref in sorted(outgoing)]
+    country = _country_refs(edges, data["profiles"], nodes)
     statistics = normalize(data, validate=True)
     data.update(road_rules=RULES_VERSION, normalization=statistics)
     path = Path(path)
@@ -450,7 +451,6 @@ def build(pbf: str | Path, path: str | Path) -> dict:
     with NamedTemporaryFile(dir=path.parent, delete=False) as temp:
         temporary = Path(temp.name)
     try:
-        country = _country_refs(edges, data["profiles"], nodes)
         def map_rows():
             for ref, edge in enumerate(edges, 1):
                 profile = data["profiles"][edge["profile"]]
