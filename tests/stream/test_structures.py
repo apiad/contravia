@@ -55,16 +55,18 @@ def test_wheel_above_tunnel_keeps_the_nearer_ground_contact():
     np.testing.assert_allclose(surface.height([25, 25], 10, near=[20.1, 12.1]), [20.0, 11.6])
 
 
-def test_parallel_tunnel_walls_stay_out_of_both_driving_envelopes():
-    graph = Graph([(5, 6), (77, 6), (77, 10), (5, 10)],
+@pytest.mark.parametrize("separation", [4, 9])
+def test_parallel_tunnel_walls_stay_out_of_both_driving_envelopes(separation):
+    other = 6 + separation
+    graph = Graph([(5, 6), (77, 6), (77, other), (5, other)],
                   [(0, 1, [], {"layer": -1}), (2, 3, [], {"layer": -1})])
     surface = StreetSurface(Flat(), graph)
     mesh = surface.mesh(0, 1, 0)
     wall = mesh.positions[np.abs(mesh.normals[:, 2]) > 0.99]
     assert len(wall)
-    assert not np.any((wall[:, 2] > 4) & (wall[:, 2] < 12))
+    assert not np.any((wall[:, 2] > 4) & (wall[:, 2] < other + 2))
     assert surface.roof(25, 6, 12.6) == pytest.approx(17.1)
-    assert surface.roof(25, 10, 12.6) == pytest.approx(17.1)
+    assert surface.roof(25, other, 12.6) == pytest.approx(17.1)
 
 
 def test_piers_clear_the_width_of_every_crossing_road():

@@ -84,7 +84,7 @@ class Structures:
         return (ref for ref in self.surface.graph.query(_expand(bounds, REACH), level)
                 if self.surface._layer(ref))
 
-    def _clear_side(self, ref, side, bottom, top):
+    def _clear_side(self, ref, side, bottom, top, *, open_cut=False):
         """Keep wall spans out of nearby traffic at its actual driving height."""
         from contravia.stream.street_section import REACH
         from contravia.stream.streets import _expand, _layer_height
@@ -93,21 +93,42 @@ class Structures:
         bounds = (*side.min(axis=0), *side.max(axis=0))
         segments = shapely.linestrings(np.stack((side[:-1], side[1:]), axis=1))
         keep = np.ones(len(segments), dtype=bool)
+        edge = surface._edge(ref)
+        seen_nodes = {edge["a"], edge["b"]}
+        window = shapely.box(*_expand(bounds, rules.WALL + 1.5))
         for other in surface.graph.query(_expand(bounds, REACH), 0):
             if other == ref:
                 continue
-            for geom, _, layer, rise in surface._ribbon(other, _expand(bounds, rules.WALL), False):
+            road = surface._ribbon(other, window.bounds, False)
+            edge = surface._edge(other)
+            for node in (edge["a"], edge["b"]):
+                if node not in seen_nodes:
+                    seen_nodes.add(node)
+                    road.extend(surface._junction(node)[1])
+            for geom, _, layer, rise in road:
                 geom = shapely.make_valid(geom)
-                if geom.is_empty:
+                if not shapely.intersects(geom, window):
                     continue
-                for i in np.flatnonzero(keep & shapely.intersects(segments, geom)):
-                    overlap = shapely.intersection(segments[i], geom)
-                    xz = np.asarray(shapely.point_on_surface(overlap).coords[0])
+                overlap = shapely.intersects(segments, geom)
+                near = shapely.dwithin(segments, geom, rules.WALL + 1.5) if open_cut else overlap
+                for i in np.flatnonzero(keep & near):
+                    if overlap[i]:
+                        point = shapely.point_on_surface(shapely.intersection(segments[i], geom))
+                    else:
+                        point = shapely.get_point(shapely.shortest_line(segments[i], geom), 1)
+                    xz = np.asarray(point.coords[0])
                     y = surface.grade_at(xz[None])[0] + _layer_height(layer)
                     if rise is not None:
                         y += xz @ rise[0] + rise[1]
-                    if y + 2.5 > min(bottom[i:i+2]) and y < max(top[i:i+2]):
+                    floor = min(bottom[i:i+2])
+                    crosses = overlap[i] and y + 2.5 > floor and y < max(top[i:i+2])
+                    shares_cut = open_cut and abs(y - floor) < 1.8
+                    if crosses or shares_cut:
                         keep[i] = False
+        if open_cut and len(keep) > 2:
+            # A momentary separation between converging lanes leaves no pier
+            # of earth for an isolated retaining panel to hold back.
+            keep[1:-1] &= keep[:-2] | keep[2:]
         return keep
 
     def parts(self, ref):
@@ -160,11 +181,13 @@ class Structures:
         roof = _sweep(roof_l, roof_r)
         parts.append((roof, rules.UNDERSIDE_COLOR))
         parts.append((_sweep(top_l, top_r), rules.CONCRETE_COLOR))
+        sides_retained = []
         for side, bottom, ceiling, outer, top in ((left, bottom_l, roof_l, outer_l, top_l),
                                                   (right, bottom_r, roof_r, outer_r, top_r)):
             outer_bottom = _xyz(outer, bottom[:, 1])
-            keep = (self._clear_side(ref, side, bottom[:, 1], ceiling[:, 1])
-                    & self._clear_side(ref, outer, bottom[:, 1], top[:, 1]))
+            keep = (self._clear_side(ref, side, bottom[:, 1], ceiling[:, 1], open_cut=True)
+                    & self._clear_side(ref, outer, bottom[:, 1], top[:, 1], open_cut=True))
+            sides_retained.append(keep)
             for a, b in ((bottom, ceiling), (top, outer_bottom)):
                 parts.append((_sweep(a, b).reshape(-1, 2, 3, 3)[keep].reshape(-1, 3, 3), rules.CONCRETE_COLOR))
         gl, gr = surface.grade_at(outer_l), surface.grade_at(outer_r)
@@ -181,10 +204,12 @@ class Structures:
             l, r = top_l[i].copy(), top_r[i].copy()
             l[1] = max(l[1], gl[i] + rules.COPING)
             r[1] = max(r[1], gr[i] + rules.COPING)
-            parts.extend((_quad(a, b, c, d), rules.CONCRETE_COLOR) for a, b, c, d in (
-                (roof_l[i], roof_r[i], r, l),
-                (bottom_l[i], roof_l[i], l, _xyz(outer_l, ly - rules.DECK)[i]),
-                (bottom_r[i], roof_r[i], r, _xyz(outer_r, ry - rules.DECK)[i])))
+            parts.append((_quad(roof_l[i], roof_r[i], r, l), rules.CONCRETE_COLOR))
+            for keep, bottom, ceiling, rim, outer in zip(
+                    sides_retained, (bottom_l, bottom_r), (roof_l, roof_r), (l, r), (outer_l, outer_r)):
+                if keep[i]:
+                    foot = _xyz(outer, bottom[:, 1])[i]
+                    parts.append((_quad(bottom[i], ceiling[i], rim, foot), rules.CONCRETE_COLOR))
         # Avoid slicing away the cover above a buried bore. Where it stands clear
         # of the terrain, the complete footprint removes any intersecting ground.
         exposed = roof_y + rules.WALL > np.minimum(gl, gr)
@@ -246,7 +271,7 @@ class Structures:
         for side in (left, right):
             y = surface.grade_at(side)
             bottom, top = _xyz(side, y + np.minimum(offset, 0)), _xyz(side, y + rules.COPING)
-            retain = opened & self._clear_side(ref, side, bottom[:, 1], top[:, 1])
+            retain = opened & self._clear_side(ref, side, bottom[:, 1], top[:, 1], open_cut=True)
             faces = _sweep(bottom, top).reshape(-1, 2, 3, 3)[retain].reshape(-1, 3, 3)
             parts.append((faces, rules.CONCRETE_COLOR))
         from contravia.rules.ground import WATER_Y
