@@ -577,3 +577,14 @@ def test_compound_junction_keeps_the_short_link_and_service_destination():
         for move in far["movements"]
     ]
     assert router.route((-30, 0), (32, 0)) is None
+
+
+def test_vehicle_envelope_detects_a_corner_obstacle_between_sampled_poses():
+    from contravia.stream.road_validation import Envelope, check_movement
+
+    car = Envelope(front=3.58, rear=0.87, half_width=0.99, minimum_radius=3.829643381344628)
+    controls = [[0, 0], [4, 0], [8, 4], [8, 8]]
+    road = shapely.box(-10, -10, 20, 20)
+    obstacle = shapely.Point(9.04169725, 11.47687752).buffer(0.0003)
+    assert check_movement(controls, road, car) is None
+    assert check_movement(controls, road.difference(obstacle), car) == "swept_footprint"

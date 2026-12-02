@@ -41,11 +41,11 @@ def resolve_junction(node, edges, profiles, nodes, rules=None, vehicle=None, *, 
     if result is None or vehicle is None:
         return result
     two_arms = len(result["mouths"]) == 2
-    reasons = {"steering_radius"}
+    reasons = {"steering_radius", "unproven_steering_radius"}
     if two_arms:
         # An anchored bend or section change may need more room than
         # the corner cut alone reserves.
-        reasons.add("swept_footprint")
+        reasons.update(("swept_footprint", "unproven_swept_footprint"))
     if not any(move[6] in reasons for move in result["movements"]):
         return result
     if any(profiles[edges[abs(ref) - 1]["profile"]]["structure"] != "none" for ref in node["mouths"]):
@@ -194,6 +194,9 @@ def _movements(node, mouths, lane_ends, rules, clearance, vehicle):
     if not _allows_node(node):
         return []
     movements = []
+    boundary = shapely.boundary(clearance) if vehicle is not None else None
+    if boundary is not None:
+        shapely.prepare(boundary)
     for _, incoming, _, _, profile in mouths:
         if not profile.get("general_access", True):
             continue
@@ -228,7 +231,7 @@ def _movements(node, mouths, lane_ends, rules, clearance, vehicle):
                     controls = [start, start + before * arm, finish - after * arm, finish]
                     if vehicle is None:
                         break
-                    reason = check_movement(controls, clearance, vehicle)
+                    reason = check_movement(controls, clearance, vehicle, boundary=boundary)
                     if reason is None:
                         break
                 movements.append((-incoming, a, outgoing, b, [point.tolist() for point in controls],
