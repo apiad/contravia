@@ -157,7 +157,8 @@ class Router:
             return
         junction = node.get("junction")
         if junction is not None:
-            yield from sorted({move[2] for move in junction["movements"] if move[0] == incoming})
+            yield from sorted({move[2] for move in junction["movements"]
+                               if move[0] == incoming and (len(move) < 7 or move[6] is None)})
             return
         if getattr(self.graph, "road_rules", 0):
             return

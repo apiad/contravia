@@ -7,6 +7,7 @@ import numpy as np
 import shapely
 
 from contravia.street_alignment import Alignment
+from contravia.stream.road_validation import check_movement, stock_car
 from contravia.stream.routing import _allows_node
 from contravia.stream.street_section import REACH, lane_offsets, packed_section
 
@@ -31,13 +32,13 @@ def _mouths(node, edges, profiles, nodes):
     return sorted(mouths, key=lambda mouth: mouth[:2])
 
 
-def resolve_junction(node, edges, profiles, nodes, rules=None):
+def resolve_junction(node, edges, profiles, nodes, rules=None, vehicle=None):
     """Return ordered mouths and footprint triangles with mouth-height references."""
     if len(node["mouths"]) < 2:
         return None
     mouths = _mouths(node, edges, profiles, nodes)
     center = node["xz"]
-    ends, triangles, lane_ends = [], [], {}
+    ends, triangles, lane_ends, extensions = [], [], {}, []
     if len(mouths) < 2:
         return None
     for i, (angle, ref, curve, bands, profile) in enumerate(mouths):
@@ -45,7 +46,10 @@ def resolve_junction(node, edges, profiles, nodes, rules=None):
         after = (mouths[(i + 1) % len(mouths)][0] - angle) % (2 * pi)
         width = max(abs(bands[0].left), bands[-1].right)
         gap = max(0.35, min(pi / 2, before, after))
-        cut = min(curve.length * 0.30, REACH, width / tan(gap / 2))
+        reserve = width / tan(gap / 2)
+        if vehicle is not None and len(mouths) > 2 and profile["structure"] == "none":
+            reserve = max(reserve, vehicle.minimum_radius + vehicle.front)
+        cut = min(curve.length * 0.30, REACH, reserve)
         station = cut if ref > 0 else curve.length - cut
         positions, tangents = curve.sample([station])
         position, tangent = positions[0], tangents[0]
@@ -55,6 +59,10 @@ def resolve_junction(node, edges, profiles, nodes, rules=None):
         if ref < 0:
             left, right = right, left
         ends.append((ref, cut, station, curve.length, left, right))
+        if vehicle is not None:
+            span = min(vehicle.front, curve.length - cut)
+            delta = tangent * span * (1 if ref > 0 else -1)
+            extensions.append([left, right, right + delta, left + delta])
         direction_sign = 1 if ref > 0 else -1
         lanes = profile.get("lanes")
         if lanes is None:
@@ -99,7 +107,11 @@ def resolve_junction(node, edges, profiles, nodes, rules=None):
     boundaries = []
     for polygon in shapely.get_parts(area):
         boundaries.append([ring.coords[:] for ring in [polygon.exterior, *polygon.interiors]])
-    movements = _movements(node, mouths, lane_ends, rules or {})
+    clearance = area
+    if extensions:
+        clearance = shapely.union_all([area, *shapely.polygons(extensions)]).buffer(0.001)
+        shapely.prepare(clearance)
+    movements = _movements(node, mouths, lane_ends, rules or {}, clearance, vehicle)
     return {"mouths": ends, "triangles": triangles, "boundaries": boundaries, "movements": movements}
 
 
@@ -129,7 +141,7 @@ def _turn(before, after):
     return {side, f"slight_{side}", f"sharp_{side}", f"merge_to_{side}"}
 
 
-def _movements(node, mouths, lane_ends, rules):
+def _movements(node, mouths, lane_ends, rules, clearance, vehicle):
     if not _allows_node(node):
         return []
     movements = []
@@ -161,13 +173,21 @@ def _movements(node, mouths, lane_ends, rules):
                 handle = float(np.linalg.norm(finish - start)) / 3
                 if handle <= EPS:
                     continue
-                controls = [start, start + before * handle, finish - after * handle, finish]
+                reason = None
+                for factor in (1, 1.35, 0.75):
+                    arm = factor * handle
+                    controls = [start, start + before * arm, finish - after * arm, finish]
+                    if vehicle is None:
+                        break
+                    reason = check_movement(controls, clearance, vehicle)
+                    if reason is None:
+                        break
                 movements.append((-incoming, a, outgoing, b, [point.tolist() for point in controls],
-                                  min(start_width, end_width)))
+                                  min(start_width, end_width), reason))
     return movements
 
 
-def normalize(data):
+def normalize(data, *, validate=False):
     """Resolve each junction once in stable OSM identifier order."""
     nodes, edges, profiles = data["nodes"], data["edges"], data["profiles"]
     rules = defaultdict(lambda: defaultdict(lambda: (set(), set())))
@@ -175,15 +195,19 @@ def normalize(data):
         if rule["status"] == "resolved":
             forbid, only = rules[rule["via"]][rule["arrival"]]
             (only if rule["effect"] == "only" else forbid).add(rule["departure"])
+    vehicle = stock_car() if validate else None
+    failures = Counter()
     count = movements = 0
     unresolved = Counter(rule["reason"] for rule in data.get("turn_rules", ())
                          if rule["status"] == "unresolved")
     for ident in sorted(nodes):
         node = nodes[ident]
-        junction = resolve_junction(node, edges, profiles, nodes, rules.get(ident))
+        junction = resolve_junction(node, edges, profiles, nodes, rules.get(ident), vehicle)
         if junction is not None:
             node["junction"] = junction
             count += 1
             movements += len(junction["movements"])
+            failures.update(move[6] for move in junction["movements"] if move[6] is not None)
     return {"junctions": count, "movements": movements,
-            "unresolved_restrictions": dict(sorted(unresolved.items()))}
+            "unresolved_restrictions": dict(sorted(unresolved.items())),
+            "movement_failures": dict(sorted(failures.items()))}

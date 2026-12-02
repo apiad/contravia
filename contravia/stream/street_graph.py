@@ -443,7 +443,7 @@ def build(pbf: str | Path, path: str | Path) -> dict:
             mouths[node].append((math.atan2(v - z, u - x), ref))
     for node, outgoing in mouths.items():
         nodes[node]["mouths"] = [ref for _, ref in sorted(outgoing)]
-    statistics = normalize(data)
+    statistics = normalize(data, validate=True)
     data.update(road_rules=RULES_VERSION, normalization=statistics)
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
