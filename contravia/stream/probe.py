@@ -44,7 +44,7 @@ def wheel_steps(surface, ref, spacing=STEP):
     stations = np.linspace(0, curve.length, max(2, int(np.ceil(curve.length / spacing)) + 1))
     points, _ = curve.sample(stations)
     expected = surface.route_height(ref, stations, points)
-    heights = np.array([surface._road_height(x, z, y) for (x, z), y in zip(points, expected)], dtype=float)
+    heights = np.array([surface._contact_height(x, z, y) for (x, z), y in zip(points, expected)], dtype=float)
     if np.any(~np.isfinite(heights)):
         return float("inf")
     # Detect a continuous run on the wrong deck as well as a lost contact.

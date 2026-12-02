@@ -462,12 +462,23 @@ class StreetSurface:
         """Keep the driving camera in the bore at grade-separated crossings."""
         return self.structures.roof(x, z, above)
 
+    def _contact_height(self, x, z, hint):
+        y = self._road_height(x, z, hint)
+        if y is None or hint is None or not isfinite(hint) or hint - y <= 0.5:
+            return y
+        # A wheel on the bank can extend over a cut several metres below it.
+        # Keep the upper contact until the wheel actually descends the ramp.
+        ground = np.asarray(self.terrain.height(np.array([x]), np.array([z]))).item()
+        if ground - y > 1.0 and abs(ground - hint) < abs(y - hint):
+            return ground
+        return y
+
     def height(self, x, z, near=None):
         """Sample the rendered top, preferring the closest deck to a vertical hint."""
         x, z = np.broadcast_arrays(np.asarray(x, dtype=float), np.asarray(z, dtype=float))
         hints = None if near is None else np.broadcast_to(near, x.shape)
         if not x.ndim:
-            y = self._road_height(x.item(), z.item(), None if hints is None else hints.item())
+            y = self._contact_height(x.item(), z.item(), None if hints is None else hints.item())
             if y is not None:
                 return float(y)
             fallback = self.terrain.height(x.reshape(1), z.reshape(1),
@@ -476,7 +487,7 @@ class StreetSurface:
         result = np.empty(x.shape, dtype=float)
         misses = np.ones(x.shape, dtype=bool)
         for i in np.ndindex(x.shape):
-            y = self._road_height(x[i], z[i], None if hints is None else hints[i])
+            y = self._contact_height(x[i], z[i], None if hints is None else hints[i])
             if y is not None:
                 result[i] = y
                 misses[i] = False

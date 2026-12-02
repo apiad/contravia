@@ -47,6 +47,14 @@ def test_two_tunnel_mouths_join_the_approaches_and_open_the_ground():
         assert not opening.covers(shapely.Point(x, 16))
 
 
+def test_wheel_above_tunnel_keeps_the_nearer_ground_contact():
+    graph = Graph([(5, 10), (77, 10)], [(0, 1, [], {"layer": -1})])
+    surface = StreetSurface(Flat(), graph)
+    assert surface.height(25, 10, near=20.1) == 20.0
+    assert surface.height(25, 10, near=12.1) == pytest.approx(11.6)
+    np.testing.assert_allclose(surface.height([25, 25], 10, near=[20.1, 12.1]), [20.0, 11.6])
+
+
 def test_parallel_tunnel_walls_stay_out_of_both_driving_envelopes():
     graph = Graph([(5, 6), (77, 6), (77, 10), (5, 10)],
                   [(0, 1, [], {"layer": -1}), (2, 3, [], {"layer": -1})])
