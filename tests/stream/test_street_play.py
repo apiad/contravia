@@ -339,3 +339,28 @@ def test_via_way_rule_depends_on_actual_route_prefix(island):
         assert route((1400, 1300), (1650, 1300)) is not None
     finally:
         graph.close()
+
+
+def test_public_service_exception_still_restricts_the_private_car(junction):
+    osm = junction / "streets.osm"
+    source = osm.read_text()
+    restriction = '<tag k="restriction" v="no_right_turn"/>'
+    start, turn = (1150, 1300), (1300, 1450)
+    osm.write_text(re.sub(r'<relation id="20">.*?</relation>', '', source, flags=re.DOTALL))
+    pack_streets(osm, junction)
+    graph = StreetGraph.discover(junction)
+    try:
+        assert Router(graph).route(start, turn) is not None
+    finally:
+        graph.close()
+
+    osm.write_text(source.replace(restriction, restriction + '<tag k="except" v="psv"/>'))
+    pack_streets(osm, junction)
+    graph = StreetGraph.discover(junction)
+    try:
+        rule = next(rule for rule in graph.turn_rules if rule["source"]["id"] == 20)
+        assert rule["status"] == "resolved"
+        assert rule["source"]["tags"]["except"] == "psv"
+        assert Router(graph).route(start, turn) is None
+    finally:
+        graph.close()

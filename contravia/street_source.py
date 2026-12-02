@@ -235,9 +235,13 @@ def movement_rules(edges, profiles, restrictions):
             rule["reason"] = "unsupported_via_way"
         else:
             rule["reason"] = "unsupported_members_or_tags"
+        # These signed rules are for private motorcars. Public service
+        # vehicles are exempt, and the source tags retain that distinction.
+        exceptions = {mode.strip() for mode in tags.get("except", "").split(";")} - {""}
+        private_motorcar = exceptions <= {"psv"}
         via_ways = [n for role, ty, n in members if (role, ty) == ("via", "w")]
         if (via_ways and not via and len(frm) == len(to) == 1
-                and len(members) == len(via_ways) + 2 and "except" not in tags
+                and len(members) == len(via_ways) + 2 and private_motorcar
                 and not any(k.startswith("restriction:") for k in tags)
                 and tags.get("type") == "restriction" and kind.startswith(("no_", "only_"))):
             paths = _via_way_paths([*frm, *via_ways, *to], starts, enter, outgoing)
@@ -249,7 +253,7 @@ def movement_rules(edges, profiles, restrictions):
         if (
             len(members) == 3
             and len(frm) == len(to) == len(via) == 1
-            and "except" not in tags
+            and private_motorcar
             and not any(k.startswith("restriction:") for k in tags)
             and tags.get("type") == "restriction"
             and kind.startswith(("no_", "only_"))
