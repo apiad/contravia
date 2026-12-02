@@ -632,3 +632,72 @@ def test_taper_keeps_measured_narrowing_and_brings_a_new_lane_from_zero():
     assert np.count_nonzero(lane_widths == 0) > 0
     assert np.all(np.sum(lane_widths == 0, axis=1) <= 1)
     assert np.allclose(lane_widths.sum(axis=1), widths)
+
+
+def test_packed_double_left_keeps_inside_and_outside_lane_pairs():
+    from contravia.stream.road_network import normalize
+
+    graph = Graph([(-150, 0), (0, 0), (0, -150)], [
+        (0, 1, [], {"width": 14, "turn:lanes": "left|left"}),
+        (1, 2, [], {"width": 14}),
+    ])
+    profiles = [graph.profile(ref) for ref in graph.lines]
+    for profile in profiles:
+        profile.update(forward=True, backward=False, lanes_forward=2, lanes_backward=0, lanes_osm=2)
+    edges = [dict(graph.edge(ref), knots=[], profile=ref - 1) for ref in graph.lines]
+    normalize(dict(edges=edges, profiles=profiles, nodes=graph.nodes), validate=True)
+
+    turns = [move for move in graph.nodes["1"]["junction"]["movements"] if move[6] is None]
+    assert [move[:4] for move in turns] == [(1, 0, 2, 0), (1, 1, 2, 1)]
+    t = np.linspace(0, 1, 100)[:, None]
+    u = 1 - t
+    weights = np.concatenate((u**3, 3 * t * u**2, 3 * t**2 * u, t**3), axis=1)
+    inner, outer = [shapely.LineString(weights @ move[4]) for move in turns]
+    assert inner.length < outer.length
+    assert inner.distance(outer) > 2
+
+
+def test_packed_two_lane_roundabout_retains_two_ordered_complete_laps():
+    from contravia.stream.road_network import normalize
+
+    n = 12
+    ring = [(50 * cos(radians(360 * i / n)), 50 * sin(radians(360 * i / n))) for i in range(n)]
+    graph = Graph(ring, [(i, (i + 1) % n, [], {"junction": "roundabout"}) for i in range(n)])
+    profiles = [graph.profile(ref) for ref in graph.lines]
+    for profile in profiles:
+        profile.update(forward=True, backward=False, lanes_forward=2, lanes_backward=0, lanes_osm=2)
+    edges = [dict(graph.edge(ref), knots=[], profile=ref - 1) for ref in graph.lines]
+    result = normalize(dict(edges=edges, profiles=profiles, nodes=graph.nodes), validate=True)
+
+    assert result["compounds"] == {}
+    for i in range(n):
+        node = graph.nodes[str(i)]
+        valid = {move[:4] for move in node["junction"]["movements"] if move[6] is None}
+        assert valid == {(i or n, lane, i + 1, lane) for lane in (0, 1)}
+
+
+def test_packed_projected_crossing_does_not_invent_a_turn_between_levels():
+    from contravia.stream.road_network import normalize
+    from contravia.stream.routing import Router
+
+    graph = Graph([(-40, 0), (40, 0), (0, -40), (0, 40)], [
+        (0, 1, [], {"width": 8}),
+        (2, 3, [], {"width": 8, "layer": 1}),
+    ])
+    graph.road_rules = 4
+    graph.turn_rules = ()
+    profiles = [graph.profile(ref) for ref in graph.lines]
+    for profile in profiles:
+        profile.update(forward=True, backward=True, general_access=True)
+    edges = [dict(graph.edge(ref), knots=[], profile=ref - 1) for ref in graph.lines]
+    for ref, edge in enumerate(edges, 1):
+        _, alignment, profile = graph.lines[ref]
+        graph.lines[ref] = edge, alignment, profile
+    normalize(dict(edges=edges, profiles=profiles, nodes=graph.nodes), validate=True)
+
+    router = Router(graph)
+    assert router.route((-30, 0), (30, 0)) is not None
+    assert router.route((-30, 0), (0, 30)) is None
+    surface = StreetSurface(Ground(), graph)
+    assert surface.ground_corridor_boundary(1) is not None
+    assert surface.ground_corridor_boundary(2) is None
