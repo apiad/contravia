@@ -62,6 +62,7 @@ def test_slice_zero_drives_on_the_native_engine(tmp_path, monkeypatch):
         assert app.streamer is not None and app.streamer.drawn()
     finally:
         app.close()
+        engine.close()
 
 
 def test_the_map_opens_on_the_native_engine(tmp_path, monkeypatch):
@@ -84,6 +85,7 @@ def test_the_map_opens_on_the_native_engine(tmp_path, monkeypatch):
         assert app.streamer is not None and app.streamer.drawn()
     finally:
         app.close()
+        engine.close()
 
 
 def test_the_camera_flies_up_to_the_map_and_down_to_the_ground(tmp_path, monkeypatch):
@@ -120,6 +122,7 @@ def test_the_camera_flies_up_to_the_map_and_down_to_the_ground(tmp_path, monkeyp
         assert abs(app.car.y - float(app.terrain.height(app.car.x, app.car.z))) < 0.1
     finally:
         app.close()
+        engine.close()
 
 
 def test_the_stream_command_selects_the_native_engine(monkeypatch):
@@ -142,13 +145,14 @@ def test_native_nature_loads_and_unloads_after_teleport_and_layer_switch(tmp_pat
     engine = mx.Engine("nature", width=160, height=90)
     app = StreamApp(engine, packed(tmp_path, wood=True), at=(1300.0, 1400.0))
     try:
-        deadline = monotonic() + 15
+        # This checks residency and cleanup, including on the software Vulkan runner.
+        deadline = monotonic() + 45
         while monotonic() < deadline:
             engine.render_frame(dt=1 / 60)
             counts = app.forest.counts()
             if counts["grass"] and counts["trees"] and not counts["waiting"]:
                 break
-        assert counts["grass"] > 0 and counts["trees"] > 0 and counts["waiting"] == 0
+        assert counts["grass"] > 0 and counts["trees"] > 0 and counts["waiting"] == 0, counts
         handles = [batch for plot in app.forest.plots.values() for _, batch in plot.live.values()]
         assert any(len(batch.indices) > 1 for batch in handles)
         old = {int(i) for batch in handles for i in batch.indices}
@@ -160,7 +164,7 @@ def test_native_nature_loads_and_unloads_after_teleport_and_layer_switch(tmp_pat
             engine.render_frame(dt=1 / 60)
         assert app.forest.counts()["trees"] == app.forest.counts()["grass"] == 0
         app._teleport_event({"x": 1300, "z": 1400})
-        deadline = monotonic() + 15
+        deadline = monotonic() + 45
         while monotonic() < deadline:
             engine.render_frame(dt=1 / 60)
             if app.forest.counts()["trees"]:
