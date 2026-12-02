@@ -421,7 +421,7 @@ def build(pbf: str | Path, path: str | Path) -> dict:
     with open(pbf, "rb") as source:
         digest = hashlib.file_digest(source, "sha256").hexdigest()
     roads, controls, restrictions = read(pbf, include_restricted=True)
-    data = pack(roads, controls, restrictions, None, preserve_ways=True)
+    data = pack(roads, controls, restrictions, None, preserve_ways=True, merge_compatible=True)
     del roads, controls, restrictions
     data.update(format="CTG", version=VERSION, projection=PROJECTION, alignment=ALIGNMENT,
                 stationing=STATIONING, index_cell=INDEX_CELL, source_sha256=digest,

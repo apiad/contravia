@@ -310,3 +310,17 @@ def test_curve_along_cell_boundary_is_available_to_both_cells():
     positions, _ = alignment.sample(left[0])
     np.testing.assert_array_equal(positions[:, 0], [x, x])
     np.testing.assert_allclose(positions[:, 1], [-100, 100], atol=0.001, rtol=0)
+
+
+def test_compatible_ways_form_one_corridor_and_keep_the_access_anchor():
+    from contravia.street_source import pack
+
+    nodes = [(str(i), -82.8 + i / 1000, 21.88) for i in range(5)]
+    tags = {"highway": "residential", "width": "6"}
+    roads = [(i, tags, nodes[j:j + 2]) for j, i in enumerate((10, 11, 12, 13))]
+    controls = {"2": {"barrier": "gate"}}
+    graph = pack(roads[::-1], controls, [], None, preserve_ways=True, merge_compatible=True)
+    assert graph == pack(roads, controls, [], None, preserve_ways=True, merge_compatible=True)
+    assert [edge["osm_ways"] for edge in graph["edges"]] == [[10, 11], [12, 13]]
+    assert [edge["osm_nodes"] for edge in graph["edges"]] == [["0", "1", "2"], ["2", "3", "4"]]
+    assert graph["nodes"]["2"]["osm"] == controls["2"]

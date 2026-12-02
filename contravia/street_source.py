@@ -283,7 +283,20 @@ def movement_rules(edges, profiles, restrictions):
     return rules
 
 
-def pack(roads, controls, restrictions, bounds, *, preserve_ways=False):
+def _continues(n, a, b, positions):
+    """Compare local tangents at a join between source ways."""
+    from math import cos, hypot, radians
+
+    av, bv = (a[1] if a[0] == n else a[0]), (b[1] if b[0] == n else b[0])
+    lat, lon = positions[n]
+    scale = cos(radians(lat))
+    ay, ax = positions[av][0] - lat, (positions[av][1] - lon) * scale
+    by, bx = positions[bv][0] - lat, (positions[bv][1] - lon) * scale
+    lengths = hypot(ax, ay) * hypot(bx, by)
+    return bool(lengths and ax * bx + ay * by <= -cos(radians(20)) * lengths)
+
+
+def pack(roads, controls, restrictions, bounds, *, preserve_ways=False, merge_compatible=False):
     segments, profiles, profile_ids = [], [], {}
     positions, incident = {}, defaultdict(list)
     for way, tags, chain in sorted(roads, key=lambda row: (row[0], row[2][0][0])):
@@ -321,7 +334,10 @@ def pack(roads, controls, restrictions, bounds, *, preserve_ways=False):
         if (
             a[3] != b[3]
             or (a[0] == n) == (b[0] == n)
-            or (a[2] != b[2] and (preserve_ways or restricted.intersection((a[2], b[2]))))
+            or (a[2] != b[2] and (
+                restricted.intersection((a[2], b[2]))
+                or (preserve_ways and not (merge_compatible and _continues(n, a, b, positions)))
+            ))
         ):
             anchors.add(n)
 
