@@ -268,12 +268,21 @@ class Structures:
         offset = surface.grade_offset(ref, stations, curve.length)
         opened = (offset[:-1] < -0.02) | (offset[1:] < -0.02)
         parts = []
-        for side in (left, right):
+        floors = []
+        for side, outward in ((left, -normal), (right, normal)):
             y = surface.grade_at(side)
             bottom, top = _xyz(side, y + np.minimum(offset, 0)), _xyz(side, y + rules.COPING)
-            retain = opened & self._clear_side(ref, side, bottom[:, 1], top[:, 1], open_cut=True)
-            faces = _sweep(bottom, top).reshape(-1, 2, 3, 3)[retain].reshape(-1, 3, 3)
+            retain = self._clear_side(ref, side, bottom[:, 1], top[:, 1], open_cut=True)
+            faces = _sweep(bottom, top).reshape(-1, 2, 3, 3)[opened & retain].reshape(-1, 3, 3)
             parts.append((faces, rules.CONCRETE_COLOR))
+            # Where adjacent ramps share a cut, continue the foundation under
+            # the gap between their road bands so the excavation stays closed.
+            shared = ~retain
+            widen = np.r_[False, shared] | np.r_[shared, False]
+            floor_edge = side + outward * (widen[:, None] * (rules.WALL + 1.5))
+            floors.append(_xyz(floor_edge, bottom[:, 1] - rules.WALL))
+        slab = _sweep(*floors).reshape(-1, 2, 3, 3)[opened].reshape(-1, 3, 3)
+        parts.append((slab, rules.UNDERSIDE_COLOR))
         from contravia.rules.ground import WATER_Y
 
         floor = surface.grade_at(points) + offset

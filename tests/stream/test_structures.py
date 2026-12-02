@@ -69,6 +69,17 @@ def test_parallel_tunnel_walls_stay_out_of_both_driving_envelopes(separation):
     assert surface.roof(25, other, 12.6) == pytest.approx(17.1)
 
 
+def test_shared_ramp_foundation_covers_the_gap_between_road_bands():
+    graph = Graph([(5, 6), (77, 6), (147, 6), (5, 15), (77, 15), (147, 15)],
+                  [(0, 1, [], {}), (1, 2, [], {"layer": -1}),
+                   (3, 4, [], {}), (4, 5, [], {"layer": -1})])
+    surface = StreetSurface(Flat(), graph)
+    floors = [surface.structures.approach(ref)[0][-1][0] for ref in (1, 3)]
+    y = _hits(np.concatenate(floors), (60, 10.5))
+    assert len(y)
+    assert y.max() < surface.height(60, 6, near=12)
+
+
 def test_piers_clear_the_width_of_every_crossing_road():
     graph = Graph([(0, 10), (60, 10), (12, -30), (12, 30)],
                   [(0, 1, [], {"layer": 1}), (2, 3, [], {})])
