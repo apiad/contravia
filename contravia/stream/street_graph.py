@@ -224,6 +224,7 @@ class StreetGraph:
         ):
             raise ValueError("unsupported coordinate, station or index contract")
         self.road_rules = data.get("road_rules", 0)
+        self.vehicle_classes = tuple(data.get("vehicle_classes", ()))
         if self.road_rules:
             from contravia.stream.road_network import READABLE_RULES
 
@@ -444,7 +445,7 @@ def build(pbf: str | Path, path: str | Path) -> dict:
     for node, outgoing in mouths.items():
         nodes[node]["mouths"] = [ref for _, ref in sorted(outgoing)]
     country = _country_refs(edges, data["profiles"], nodes)
-    statistics = normalize(data, validate=True)
+    statistics = normalize(data, validate=True, include_fleet=True)
     data.update(road_rules=RULES_VERSION, normalization=statistics)
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)

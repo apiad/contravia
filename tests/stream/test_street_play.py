@@ -364,3 +364,28 @@ def test_public_service_exception_still_restricts_the_private_car(junction):
         assert Router(graph).route(start, turn) is None
     finally:
         graph.close()
+
+
+def test_packed_public_bus_route_checks_posted_height(junction):
+    osm = junction / "streets.osm"
+    start, end = (1150, 1300), (1450, 1300)
+    graph = StreetGraph.discover(junction)
+    try:
+        assert graph.vehicle_classes == ("motorcar", "bus", "hgv")
+        assert Router(graph, "bus").route(start, end) is not None
+    finally:
+        graph.close()
+
+    osm.write_text(re.sub(r'(<way id="11"><nd ref="2"/><nd ref="3"/>)',
+                          r'\g<1><tag k="maxheight" v="2.5"/>', osm.read_text()))
+    pack_streets(osm, junction)
+    graph = StreetGraph.discover(junction)
+    try:
+        assert Router(graph).route(start, end) is not None
+        assert Router(graph, "bus").route(start, end) is None
+        (outgoing,) = (ref for ref in graph.nodes["2"]["mouths"] if 11 in graph.edge(ref)["osm_ways"])
+        assert graph.profile(outgoing)["osm"]["maxheight"] == "2.5"
+        moves = graph.nodes["2"]["junction"].get("vehicle_movements", {}).get("bus", [])
+        assert all(row[2] != outgoing for row in moves)
+    finally:
+        graph.close()

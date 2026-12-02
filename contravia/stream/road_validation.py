@@ -15,18 +15,47 @@ class Envelope:
     rear: float
     half_width: float
     minimum_radius: float
+    height: float = 0
+
+
+def _envelope(params, family, margin):
+    from contravia.rules.handling import HANDLING
+
+    front = params.wheelbase + params.front_overhang
+    return Envelope(front + margin, params.length - front + margin, params.width / 2 + margin,
+                    params.wheelbase / tan(HANDLING[family].max_steer), params.height)
 
 
 def stock_car(margin=0.10):
     """Use the same stock model and steering limit as stream play."""
     from manifoldx.modeling.assets.car import CarParams
 
-    from contravia.rules.handling import HANDLING
+    return _envelope(CarParams(), "moderno", margin)
 
-    car = CarParams()
-    front = car.wheelbase + car.front_overhang
-    return Envelope(front + margin, car.length - front + margin, car.width / 2 + margin,
-                    car.wheelbase / tan(HANDLING["moderno"].max_steer))
+
+def fleet_envelopes(margin=0.10):
+    """Use the fleet's stock public bus and rigid truck."""
+    from contravia.rules.fleet import camion_80, metroguagua
+
+    return {"bus": _envelope(metroguagua(), "guagua", margin),
+            "hgv": _envelope(camion_80(), "camion", margin)}
+
+
+def fits_posted_limits(tags, vehicle):
+    if vehicle is None:
+        return True
+    for keys, dimension in ((("maxwidth:physical", "maxwidth"), 2 * vehicle.half_width),
+                            (("maxheight:physical", "maxheight"), vehicle.height)):
+        for key in keys:
+            value = tags.get(key)
+            if value is not None:
+                try:
+                    limit = float(value.removesuffix(" m").strip())
+                except ValueError:
+                    continue
+                if 0 < limit < dimension:
+                    return False
+    return True
 
 
 def _cross(a, b):

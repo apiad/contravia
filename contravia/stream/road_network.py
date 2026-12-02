@@ -7,13 +7,13 @@ import numpy as np
 import shapely
 
 from contravia.stream.road_transition import build_taper, taper_plan
-from contravia.stream.road_validation import check_movement, stock_car
-from contravia.stream.routing import _allows_node
+from contravia.stream.road_validation import check_movement, fits_posted_limits, fleet_envelopes, stock_car
+from contravia.stream.routing import _allows_node, _allows_profile, _excepted
 from contravia.stream.street_section import REACH, SURFACE_STEP, lane_offsets, packed_section
 from contravia.street_alignment import Alignment
 
-RULES_VERSION = 3
-READABLE_RULES = (1, 2, RULES_VERSION)
+RULES_VERSION = 4
+READABLE_RULES = (1, 2, 3, RULES_VERSION)
 EPS = 1e-6
 THROUGH_ANGLE = pi / 6
 MAX_COMPOUND_NODES = 8
@@ -114,14 +114,7 @@ def _resolve_junction(node, edges, profiles, nodes, rules, vehicle, *, extra=0.0
             span = min(vehicle.front, curve.length - cut)
             delta = tangent * span * (1 if ref > 0 else -1)
             extensions.append([left, right, right + delta, left + delta])
-        direction_sign = 1 if ref > 0 else -1
-        lanes = profile.get("lanes")
-        if lanes is None:
-            lanes = lane_offsets(profile)
-        lane_ends[ref] = [
-            (direction * direction_sign, i, position + normal * offset, tangent * direction, width)
-            for direction, i, offset, width in lanes
-        ]
+        lane_ends[ref] = _lane_ends(ref, profile, position, tangent, normal)
         triangles.append((ref, ((center, 0), (left, ref), (right, ref))))
 
     opposite = set()
@@ -174,6 +167,15 @@ def _resolve_junction(node, edges, profiles, nodes, rules, vehicle, *, extra=0.0
     return result
 
 
+def _lane_ends(ref, profile, position, tangent, normal):
+    direction_sign = 1 if ref > 0 else -1
+    lanes = profile.get("lanes")
+    if lanes is None:
+        lanes = lane_offsets(profile)
+    return [(direction * direction_sign, i, position + normal * offset, tangent * direction, width)
+            for direction, i, offset, width in lanes]
+
+
 def _rings(area):
     return [[ring.coords[:] for ring in [polygon.exterior, *polygon.interiors]]
             for polygon in shapely.get_parts(area) if polygon.geom_type == "Polygon"]
@@ -205,15 +207,15 @@ def _turn(before, after):
     return {side, f"slight_{side}", f"sharp_{side}", f"merge_to_{side}"}
 
 
-def _movements(node, mouths, lane_ends, rules, clearance, vehicle):
-    if not _allows_node(node):
+def _movements(node, mouths, lane_ends, rules, clearance, vehicle, vehicle_class="motorcar"):
+    if not _allows_node(node, vehicle_class) or not fits_posted_limits(node.get("osm", {}), vehicle):
         return []
     movements = []
     boundary = shapely.boundary(clearance) if vehicle is not None else None
     if boundary is not None:
         shapely.prepare(boundary)
     for _, incoming, _, _, profile in mouths:
-        if not profile.get("general_access", True):
+        if not _allows_profile(profile, vehicle_class) or not fits_posted_limits(profile["osm"], vehicle):
             continue
         arrivals = _inside_first([lane for lane in lane_ends[incoming] if lane[0] < 0], -incoming)
         turn_tags = _turn_tags(profile, -incoming, arrivals)
@@ -221,7 +223,7 @@ def _movements(node, mouths, lane_ends, rules, clearance, vehicle):
         for _, outgoing, _, _, other in mouths:
             if (incoming == outgoing and outgoing not in only) or outgoing in forbid or (only and outgoing not in only):
                 continue
-            if not other.get("general_access", True):
+            if not _allows_profile(other, vehicle_class) or not fits_posted_limits(other["osm"], vehicle):
                 continue
             departures = _inside_first([lane for lane in lane_ends[outgoing] if lane[0] > 0], outgoing)
             if not arrivals or not departures:
@@ -264,9 +266,19 @@ def _footprint_sections(ref, start, end, edges, profiles, nodes):
     points, tangents = curve.sample(stations)
     normals = np.stack((-tangents[:, 1], tangents[:, 0]), axis=1)
     bands, _ = packed_section(profiles[edge["profile"]])
-    sides = points[:, None] + normals[:, None] * np.array([bands[0].left, bands[-1].right])[None, :, None]
+    flat = []
+    for band in bands:
+        if not any(band.rise):
+            if flat and flat[-1][1] == band.left:
+                flat[-1] = (flat[-1][0], band.right)
+            else:
+                flat.append((band.left, band.right))
     rows = np.arange(len(points) - 1)[:, None] + [0, 1, 1, 0]
-    return shapely.polygons(sides[rows, [0, 0, 1, 1]])
+    strips = []
+    for bounds in flat:
+        sides = points[:, None] + normals[:, None] * np.asarray(bounds)[None, :, None]
+        strips.extend(shapely.polygons(sides[rows, [0, 0, 1, 1]]))
+    return strips
 
 
 def _flat_junction(node, edges, profiles):
@@ -391,14 +403,70 @@ def _resolve_compounds(nodes, edges, profiles, rules, vehicle, reservations):
     return dict(sorted(stats.items()))
 
 
-def normalize(data, *, validate=False):
-    """Resolve each junction once in stable OSM identifier order."""
-    nodes, edges, profiles = data["nodes"], data["edges"], data["profiles"]
+def _node_rules(turn_rules, vehicle_class):
     rules = defaultdict(lambda: defaultdict(lambda: (set(), set())))
-    for rule in data.get("turn_rules", ()):
-        if rule["status"] == "resolved":
+    for rule in turn_rules:
+        if rule["status"] == "resolved" and not _excepted(rule, vehicle_class):
             forbid, only = rules[rule["via"]][rule["arrival"]]
             (only if rule["effect"] == "only" else forbid).add(rule["departure"])
+    return rules
+
+
+def _pack_vehicle_classes(data, class_envelopes):
+    nodes, edges, profiles = data["nodes"], data["edges"], data["profiles"]
+    limits = max(class_envelopes.values(), key=lambda vehicle: max(vehicle.front, vehicle.rear))
+    rules = {name: _node_rules(data.get("turn_rules", ()), name) for name in class_envelopes}
+    statistics = {name: Counter() for name in class_envelopes}
+    for ident in sorted(nodes):
+        node = nodes[ident]
+        junction = node.get("junction")
+        if not junction:
+            continue
+        owner = node.get("compound_owner")
+        if owner is not None and owner != ident:
+            continue
+        if owner is not None:
+            compound = node["compound"]
+            group = compound["nodes"]
+            internal = {link[0] for link in compound["internal_links"]}
+        else:
+            group, internal = [ident], set()
+        result = _compound_surface(group, internal, edges, profiles, nodes, limits)
+        if result is None:
+            for stats in statistics.values():
+                stats["uncertified_surface"] += len(group)
+            continue
+        clearance, _ = result
+        for member in group:
+            current = nodes[member]
+            junction = current["junction"]
+            mouths = _mouths(current, edges, profiles, nodes)
+            stations = {ref: station for ref, _, station, *_ in junction["mouths"]}
+            lane_ends = {}
+            for _, ref, curve, _, profile in mouths:
+                positions, tangents = curve.sample([stations[ref]])
+                position, tangent = positions[0], tangents[0]
+                normal = np.array([-tangent[1], tangent[0]])
+                lane_ends[ref] = _lane_ends(ref, profile, position, tangent, normal)
+            eligible = {}
+            for name, envelope in class_envelopes.items():
+                moves = _movements(current, mouths, lane_ends, rules[name].get(member, {}),
+                                   clearance, envelope, name)
+                allowed = [move for move in moves if move[6] is None]
+                statistics[name]["eligible"] += len(allowed)
+                statistics[name].update(move[6] for move in moves if move[6] is not None)
+                if allowed:
+                    eligible[name] = allowed
+            if eligible:
+                junction["vehicle_movements"] = eligible
+    data["vehicle_classes"] = ["motorcar", *class_envelopes]
+    return {name: dict(sorted(stats.items())) for name, stats in statistics.items()}
+
+
+def normalize(data, *, validate=False, include_fleet=False):
+    """Resolve each junction once in stable OSM identifier order."""
+    nodes, edges, profiles = data["nodes"], data["edges"], data["profiles"]
+    rules = _node_rules(data.get("turn_rules", ()), "motorcar")
     vehicle = stock_car() if validate else None
     failures = Counter()
     reservations = {}
@@ -422,6 +490,8 @@ def normalize(data, *, validate=False):
         if junction := node.get("junction"):
             movements += len(junction["movements"])
             failures.update(move[6] for move in junction["movements"] if move[6] is not None)
-    return {"junctions": count, "expanded_junctions": expanded, "compounds": compounds, "movements": movements,
+    fleet = _pack_vehicle_classes(data, fleet_envelopes()) if validate and include_fleet else {}
+    return {"junctions": count, "expanded_junctions": expanded, "compounds": compounds,
+            "vehicle_classes": fleet, "movements": movements,
             "unresolved_restrictions": dict(sorted(unresolved.items())),
             "movement_failures": dict(sorted(failures.items()))}

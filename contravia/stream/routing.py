@@ -8,6 +8,8 @@ from math import dist
 
 import numpy as np
 
+from contravia.stream.road_validation import fits_posted_limits, fleet_envelopes, stock_car
+
 DENIED = {"no", "private", "destination", "customers", "delivery", "permit", "agricultural", "forestry"}
 BARRIERS = {"block", "bollard", "bus_trap", "cycle_barrier", "jersey_barrier", "wall"}
 SEARCH_LIMIT = 150_000
@@ -18,26 +20,50 @@ class SearchLimit(Exception):
     """The route search exhausted its budget."""
 
 
-def _allows_node(node):
+def _access(tags, vehicle_class):
+    modes = ("bus", "psv") if vehicle_class == "bus" else (vehicle_class,)
+    return next((tags[key] for key in (*modes, "motor_vehicle", "vehicle", "access") if key in tags), None)
+
+
+def _allows_node(node, vehicle_class="motorcar"):
     tags = node.get("osm", {})
-    access = next((tags[k] for k in ("motorcar", "motor_vehicle", "vehicle", "access") if k in tags), None)
+    access = _access(tags, vehicle_class)
     if access is not None:
         return access not in DENIED
     return tags.get("barrier") not in BARRIERS
 
 
+def _allows_profile(profile, vehicle_class):
+    if vehicle_class == "motorcar":
+        return profile.get("general_access", True)
+    return _access(profile["osm"], vehicle_class) not in DENIED
+
+
+def _excepted(rule, vehicle_class):
+    tags = rule["source"]["tags"]
+    exceptions = {mode.strip() for mode in tags.get("except", "").split(";")}
+    return vehicle_class == "bus" and bool(exceptions & {"psv", "bus"})
+
+
 class Router:
     """Search locally from two snapped positions, preserving the incoming signed edge at each junction."""
 
-    def __init__(self, graph):
+    def __init__(self, graph, vehicle_class="motorcar"):
         self.graph = graph
+        self.vehicle_class = vehicle_class
+        if vehicle_class != "motorcar":
+            if vehicle_class not in getattr(graph, "vehicle_classes", ()):
+                raise ValueError(f"{vehicle_class!r} eligibility is absent from the street pack")
+            self.envelope = fleet_envelopes()[vehicle_class]
+        else:
+            self.envelope = stock_car()
 
     @cached_property
     def rules(self):
         """Index rule references lazily and retain the original unresolved diagnostics in the graph."""
         index = defaultdict(lambda: (set(), set()))
         for rule in self.graph.turn_rules:
-            if rule["status"] == "resolved":
+            if rule["status"] == "resolved" and not _excepted(rule, self.vehicle_class):
                 forbid, only = index[rule["via"], rule["arrival"]]
                 (only if rule["effect"] == "only" else forbid).add(rule["departure"])
         return dict(index)
@@ -46,7 +72,7 @@ class Router:
     def path_rules(self):
         starts = defaultdict(list)
         for rule in self.graph.turn_rules:
-            if rule["status"] == "path":
+            if rule["status"] == "path" and not _excepted(rule, self.vehicle_class):
                 paths = defaultdict(list)
                 for path in rule["paths"]:
                     paths[path[0]].append(tuple(path[1:]))
@@ -71,7 +97,7 @@ class Router:
 
     def _directions(self, ref):
         profile = self.graph.profile(ref)
-        if profile["general_access"]:
+        if _allows_profile(profile, self.vehicle_class) and fits_posted_limits(profile["osm"], self.envelope):
             if profile["forward"]:
                 yield ref
             if profile["backward"]:
@@ -86,7 +112,7 @@ class Router:
         points = [nodes[edge["a"]]["xz"], *edge["knots"], nodes[edge["b"]]["xz"]]
         return sum(dist(a, b) for a, b in pairwise(points))
 
-    def _nearest(self, point, *, through_only=False):
+    def _nearest(self, point, *, through_only=False, preserve_anchor=False):
         x, z = point
         for radius in (25, 100, 400, 1600):
             best = (float(radius),)
@@ -97,7 +123,7 @@ class Router:
                     if profile["osm"]["highway"] == "service" or profile["structure"] != "none":
                         continue
                 directions = tuple(self._directions(ref))
-                if not directions:
+                if not directions and not preserve_anchor:
                     continue
                 alignment = self.graph.alignment(ref)
                 for lo, hi in alignment.spans(bounds):
@@ -113,7 +139,7 @@ class Router:
                     i = int(ds.argmin())
                     if ds[i] < best[0]:
                         station = ss[i] + u[i] * (ss[i + 1] - ss[i])
-                        best = (ds[i], directions, station, alignment.length)
+                        best = (ds[i], ref, directions, station, alignment.length)
             if len(best) > 1:
                 return best[1:]
         return None
@@ -123,21 +149,20 @@ class Router:
         snap = self._nearest(point, through_only=True)
         if snap is None:
             return None
-        directions, station, _ = snap
+        _, directions, station, _ = snap
         ref = directions[0]
         points, tangents = self.graph.alignment(ref).sample([station])
         return points[0], tangents[0] * (1 if ref > 0 else -1)
 
     def _snap(self, point, arrival):
-        snap = self._nearest(point)
+        snap = self._nearest(point, preserve_anchor=True)
         if snap is None:
             return {}
-        directions, station, length = snap
+        ref, directions, station, length = snap
         if min(station, length - station) <= NODE_SNAP:
-            ref = abs(directions[0])
             node_id = self._node(ref, station > length / 2)
             node = self.graph.nodes[node_id]
-            if _allows_node(node):
+            if _allows_node(node, self.vehicle_class) and fits_posted_limits(node.get("osm", {}), self.envelope):
                 return self._snap_node(node, arrival)
         return {ref: (station, length) for ref in directions}
 
@@ -157,12 +182,13 @@ class Router:
     def _steps(self, incoming, lane=None):
         node_id = self._node(incoming, True)
         node = self.graph.nodes[node_id]
-        if not _allows_node(node):
+        if (not _allows_node(node, self.vehicle_class)
+                or not fits_posted_limits(node.get("osm", {}), self.envelope)):
             return
         junction = node.get("junction")
         if junction is not None:
             choices = set()
-            for move in junction["movements"]:
+            for move in self._junction_movements(junction):
                 if move[0] != incoming or (len(move) >= 7 and move[6] is not None):
                     continue
                 if lane is not None and move[1] != lane:
@@ -243,6 +269,11 @@ class Router:
         lanes.reverse()
         return self._sample_route(refs, starts[refs[0]][0], ends[refs[-1]][0], height, cancelled, lanes)
 
+    def _junction_movements(self, junction):
+        if self.vehicle_class == "motorcar":
+            return junction["movements"]
+        return junction.get("vehicle_movements", {}).get(self.vehicle_class, ())
+
     def _joins(self, refs, start, end, lanes):
         """Read the selected physical movement and the cut station on each leg."""
         joins = []
@@ -254,7 +285,7 @@ class Router:
                 joins.append(None)
                 lane = None
                 continue
-            candidates = [move for move in junction.get("movements", ())
+            candidates = [move for move in self._junction_movements(junction)
                           if move[0] == arrival and move[2] == departure
                           and (len(move) < 7 or move[6] is None)
                           and (lanes[i] is None or move[1] == lanes[i])
