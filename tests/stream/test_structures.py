@@ -52,6 +52,7 @@ def test_wheel_above_tunnel_keeps_the_nearer_ground_contact():
     surface = StreetSurface(Flat(), graph)
     assert surface.height(25, 10, near=20.1) == 20.0
     assert surface.height(25, 10, near=12.1) == pytest.approx(11.6)
+    assert surface.height(25, 10, near=16.8) == pytest.approx(11.6)
     np.testing.assert_allclose(surface.height([25, 25], 10, near=[20.1, 12.1]), [20.0, 11.6])
 
 

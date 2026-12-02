@@ -577,9 +577,11 @@ class StreetSurface:
         if y is None or hint is None or not isfinite(hint) or hint - y <= 0.5:
             return y
         # A wheel on the bank can extend over a cut several metres below it.
-        # Keep the upper contact until the wheel actually descends the ramp.
+        # Keep an upper wheel on the bank only while its hint is at bank
+        # height. A body corner inside the opening can be nearer the upper
+        # terrain even while it is completely below it.
         ground = np.asarray(self.terrain.height(np.array([x]), np.array([z]))).item()
-        if ground - y > 1.0 and abs(ground - hint) < abs(y - hint):
+        if ground - y > 1.0 and hint >= ground - CLEARANCE:
             return ground
         return y
 
