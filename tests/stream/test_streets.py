@@ -475,3 +475,28 @@ def test_vehicle_envelope_checks_steering_and_body_clearance():
     assert check_movement(straight, shapely.box(-10, -0.5, 20, 5), car) == "swept_footprint"
     turn = [[0, 0], [0.5, 0], [1, 0.5], [1, 1]]
     assert check_movement(turn, shapely.box(-10, -5, 20, 5), car) == "steering_radius"
+
+
+def test_longer_reservation_only_replaces_geometry_when_it_adds_valid_turns():
+    from contravia.stream.road_network import _resolve_junction, resolve_junction
+    from contravia.stream.road_validation import stock_car
+
+    graph = Graph([(0, 0), (55, 0), (-45, 0), (5, 35), (-4, -40)], [
+        (0, 1, [], {"width": 12, "lanes": "2"}),
+        (0, 2, [], {"width": 12, "lanes": "2"}),
+        (0, 3, [], {"width": 12, "lanes": "2"}),
+        (0, 4, [], {"width": 12, "lanes": "2"}),
+    ])
+    edges = [dict(graph.edge(ref), knots=[], profile=ref - 1) for ref in graph.lines]
+    profiles = [graph.profile(ref) for ref in graph.lines]
+    stock = stock_car()
+    base = _resolve_junction(graph.nodes["0"], edges, profiles, graph.nodes, None, stock)
+    result = resolve_junction(graph.nodes["0"], edges, profiles, graph.nodes, vehicle=stock)
+
+    def valid(junction):
+        return {tuple(move[:4]) for move in junction["movements"] if move[6] is None}
+
+    assert valid(base) < valid(result)
+    assert result["extra_reserve_m"] in (2, 4)
+    for _, cut, _, length, _, _ in result["mouths"]:
+        assert 2 * cut < length

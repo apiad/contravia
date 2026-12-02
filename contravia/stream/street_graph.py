@@ -225,10 +225,10 @@ class StreetGraph:
             raise ValueError("unsupported coordinate, station or index contract")
         self.road_rules = data.get("road_rules", 0)
         if self.road_rules:
-            from contravia.stream.road_network import RULES_VERSION
+            from contravia.stream.road_network import READABLE_RULES
 
-            if self.road_rules != RULES_VERSION:
-                raise ValueError(f"unsupported road construction rules {self.road_rules}; expected {RULES_VERSION}")
+            if self.road_rules not in READABLE_RULES:
+                raise ValueError(f"unsupported road construction rules {self.road_rules}; supported versions: {READABLE_RULES}")
         self.source_sha256 = data["source_sha256"]
         self.source_bounds = data["bounds_wsen"]
         self.province_shapes = data.get("province_shapes", {})

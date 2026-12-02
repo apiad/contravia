@@ -11,7 +11,8 @@ from contravia.stream.routing import _allows_node
 from contravia.stream.street_section import REACH, lane_offsets, packed_section
 from contravia.street_alignment import Alignment
 
-RULES_VERSION = 1
+RULES_VERSION = 2
+READABLE_RULES = (1, RULES_VERSION)
 EPS = 1e-6
 THROUGH_ANGLE = pi / 6
 
@@ -33,6 +34,28 @@ def _mouths(node, edges, profiles, nodes):
 
 
 def resolve_junction(node, edges, profiles, nodes, rules=None, vehicle=None):
+    """Resolve geometry and retry tight turns without losing a valid movement."""
+    result = _resolve_junction(node, edges, profiles, nodes, rules, vehicle)
+    if (result is None or vehicle is None or len(result["mouths"]) < 3
+            or not any(move[6] == "steering_radius" for move in result["movements"])):
+        return result
+    if any(profiles[edges[abs(ref) - 1]["profile"]]["structure"] != "none" for ref in node["mouths"]):
+        return result
+
+    def allowed(junction):
+        return {tuple(move[:4]) for move in junction["movements"] if move[6] is None}
+
+    original = allowed(result)
+    for extra in (2.0, 4.0):
+        trial = _resolve_junction(node, edges, profiles, nodes, rules, vehicle, extra=extra)
+        recovered = allowed(trial)
+        if original < recovered:
+            trial["extra_reserve_m"] = extra
+            return trial
+    return result
+
+
+def _resolve_junction(node, edges, profiles, nodes, rules, vehicle, *, extra=0.0):
     """Return ordered mouths and footprint triangles with mouth-height references."""
     if len(node["mouths"]) < 2:
         return None
@@ -48,8 +71,13 @@ def resolve_junction(node, edges, profiles, nodes, rules=None, vehicle=None):
         gap = max(0.35, min(pi / 2, before, after))
         reserve = width / tan(gap / 2)
         if vehicle is not None and len(mouths) > 2 and profile["structure"] == "none":
-            reserve = max(reserve, vehicle.minimum_radius + vehicle.front)
-        cut = min(curve.length * 0.30, REACH, reserve)
+            reserve = max(reserve, vehicle.minimum_radius + vehicle.front + extra)
+        cap = curve.length * 0.30
+        if extra:
+            # Keep a real road section between the mouths, even when both
+            # junctions take their longest permitted reservation.
+            cap = max(cap, (curve.length - 2) * 0.40)
+        cut = min(cap, REACH, reserve)
         station = cut if ref > 0 else curve.length - cut
         positions, tangents = curve.sample([station])
         position, tangent = positions[0], tangents[0]
@@ -197,7 +225,7 @@ def normalize(data, *, validate=False):
             (only if rule["effect"] == "only" else forbid).add(rule["departure"])
     vehicle = stock_car() if validate else None
     failures = Counter()
-    count = movements = 0
+    count = movements = expanded = 0
     unresolved = Counter(rule["reason"] for rule in data.get("turn_rules", ())
                          if rule["status"] == "unresolved")
     for ident in sorted(nodes):
@@ -206,8 +234,9 @@ def normalize(data, *, validate=False):
         if junction is not None:
             node["junction"] = junction
             count += 1
+            expanded += "extra_reserve_m" in junction
             movements += len(junction["movements"])
             failures.update(move[6] for move in junction["movements"] if move[6] is not None)
-    return {"junctions": count, "movements": movements,
+    return {"junctions": count, "expanded_junctions": expanded, "movements": movements,
             "unresolved_restrictions": dict(sorted(unresolved.items())),
             "movement_failures": dict(sorted(failures.items()))}
