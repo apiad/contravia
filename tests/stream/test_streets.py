@@ -456,6 +456,12 @@ def test_packed_through_band_keeps_measured_width_and_excludes_sidewalks():
     surface = StreetSurface(Ground(), graph)
     for x in (4, 7, 10, 13, 16):
         _assert_cross_section(surface, (x, 10 + max(0, 10 - x) / 55), (1, 0), 14.2)
+    left, right = surface.corridor_boundaries(1)
+    mouth = next(mouth for mouth in junction["mouths"] if mouth[0] == 1)
+    assert left[0, 0] == right[-1, 0] == mouth[2]
+    np.testing.assert_allclose(left[0, [1, 3]], mouth[4], atol=0.001)
+    np.testing.assert_allclose(right[-1, [1, 3]], mouth[5], atol=0.001)
+    assert (np.diff(left[:, 0]) > 0).all() and (np.diff(right[:, 0]) < 0).all()
     mesh = surface.mesh(0, 0, 0, structures=False)
     assert not np.any(np.all(np.isclose(mesh.colors, PAVEMENT), axis=1))
 

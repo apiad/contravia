@@ -455,6 +455,35 @@ class StreetSurface:
             y += np.interp(stations, profile.stations, profile.correction)
         return y
 
+    def corridor_boundaries(self, ref):
+        """Return station and XYZ rows for the two oriented edges of a packed road.
+
+        Positive XZ ring orientation puts the road on the left. The two sides
+        share the surface's station lattice and cut exactly at the packed mouths.
+        """
+        if not self._packed:
+            raise ValueError("Corridor boundaries require a normalized street pack")
+        ref = abs(ref)
+        curve = self._alignment(ref)
+        if curve.length <= EPS:
+            return np.empty((0, 4)), np.empty((0, 4))
+        start, end = self._cut(ref), curve.length - self._cut(-ref)
+        grade = self._grade_ramp(ref, curve.length)
+        anchors = self._ramp_anchors(curve.length, grade) if grade[0] or grade[1] else ()
+        stations = np.asarray(sorted(set(curve.stations(STEP, start, end)).union(
+            station for station in anchors if start < station < end)))
+        if not len(stations):
+            return np.empty((0, 4)), np.empty((0, 4))
+        centers, tangents = curve.sample(stations)
+        normals = np.stack((-tangents[:, 1], tangents[:, 0]), axis=1)
+        bands, _ = self._section(ref)
+        edges = []
+        for offset in (bands[0].left, bands[-1].right):
+            points = centers + normals * offset
+            y = self.route_height(ref, stations, points)
+            edges.append(np.column_stack((stations, points[:, 0], y, points[:, 1])))
+        return edges[0], edges[1][::-1]
+
     def _build_height_tile(self, a, b):
         x, z = a * HEIGHT_TILE, b * HEIGHT_TILE
         triangles, _ = self._triangles((x, z, x + HEIGHT_TILE, z + HEIGHT_TILE), 0, contact=True)

@@ -341,7 +341,7 @@ class StreetGraph:
             raise ValueError("Street LOD must be nonnegative")
         country = level >= COUNTRY_LEVEL
         width = 0 if country else LOD_WIDTHS[min(level, len(LOD_WIDTHS) - 1)]
-        if self._store is not None and self._store.version == VERSION and (country or width >= COARSE_WIDTH):
+        if self._store is not None and self._store.version >= 3 and (country or width >= COARSE_WIDTH):
             yield from self._store.map_lines(bounds, width, country)
         elif self._store is not None:
             for row in self._store.map_records(bounds, width, lambda p: not country or _country_candidate(p)):

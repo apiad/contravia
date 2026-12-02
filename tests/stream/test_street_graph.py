@@ -273,8 +273,17 @@ def test_v2_map_batch_reads_match_v3_width_bands(tmp_path, roads):
     bounds = (-2e6, -2e6, 2e6, 2e6)
     rows = {level: sorted(g.map_edges(bounds, level)) for level in range(2, 9)}
     assert all(tuple(row[0] for row in rows[level]) == g.query(bounds, level) for level in rows)
+    country = list(g.map_edges(bounds, 9))
     # Strip the v3-only tables to exercise the v2 schema with the same records.
     g.close()
+    with closing(sqlite3.connect(tmp_path / NAME)) as db:
+        manifest = json.loads(db.execute("SELECT record FROM manifest").fetchone()[0])
+        manifest.update(version=3, road_rules=0)
+        db.execute("PRAGMA user_version=3")
+        db.execute("UPDATE manifest SET record = ?", (json.dumps(manifest),))
+        db.commit()
+    with closing(StreetGraph(tmp_path / NAME)) as old:
+        assert list(old.map_edges(bounds, 9)) == country
     with closing(sqlite3.connect(tmp_path / NAME)) as db:
         db.executescript("DROP TABLE country_boxes; DROP TABLE map_lines; PRAGMA user_version = 2;")
         manifest = json.loads(db.execute("SELECT record FROM manifest").fetchone()[0])
