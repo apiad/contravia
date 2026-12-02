@@ -6,6 +6,7 @@ from math import atan2, ceil, cos, dist, floor, pi, tan
 import numpy as np
 import shapely
 
+from contravia.stream.road_transition import build_taper, taper_plan
 from contravia.stream.road_validation import check_movement, stock_car
 from contravia.stream.routing import _allows_node
 from contravia.stream.street_section import REACH, SURFACE_STEP, lane_offsets, packed_section
@@ -75,9 +76,10 @@ def _resolve_junction(node, edges, profiles, nodes, rules, vehicle, *, extra=0.0
         return None
     mouths = _mouths(node, edges, profiles, nodes)
     center = node["xz"]
-    ends, triangles, lane_ends, extensions = [], [], {}, []
+    ends, triangles, lane_ends, extensions, axes = [], [], {}, [], []
     if len(mouths) < 2:
         return None
+    plan = taper_plan(node, mouths)
     for i, (angle, ref, curve, bands, profile) in enumerate(mouths):
         before = (angle - mouths[i - 1][0]) % (2 * pi)
         after = (mouths[(i + 1) % len(mouths)][0] - angle) % (2 * pi)
@@ -86,6 +88,8 @@ def _resolve_junction(node, edges, profiles, nodes, rules, vehicle, *, extra=0.0
         reserve = width / tan(gap / 2)
         if vehicle is not None and (len(mouths) > 2 or extra) and profile["structure"] == "none":
             reserve = max(reserve, vehicle.minimum_radius + vehicle.front + extra)
+        if plan is not None:
+            reserve = max(reserve, plan[0][i])
         cap = curve.length * 0.30
         if extra:
             # Keep a real road section between the mouths, even when both
@@ -96,6 +100,9 @@ def _resolve_junction(node, edges, profiles, nodes, rules, vehicle, *, extra=0.0
         positions, tangents = curve.sample([station])
         position, tangent = positions[0], tangents[0]
         normal = np.array([-tangent[1], tangent[0]])
+        if plan is not None:
+            travel = (-1 if i == 0 else 1) * (1 if ref > 0 else -1)
+            axes.append((position, tangent * travel))
         left = (position + normal * bands[0].left).tolist()
         right = (position + normal * bands[-1].right).tolist()
         if ref < 0:
@@ -146,6 +153,11 @@ def _resolve_junction(node, edges, profiles, nodes, rules, vehicle, *, extra=0.0
             ref, other = previous[0], ends[j][0]
             triangles.append((ref, ((center, 0), (previous[-1], ref), (ends[j][-2], other))))
 
+    transition = None
+    if plan is not None:
+        taper = build_taper(plan, mouths, ends, axes)
+        if taper is not None:
+            triangles, transition = taper
     polygons = shapely.polygons([[point for point, _ in corners] for _, corners in triangles])
     area = shapely.orient_polygons(shapely.union_all(polygons[shapely.area(polygons) > EPS]))
     boundaries = _rings(area)
@@ -156,7 +168,10 @@ def _resolve_junction(node, edges, profiles, nodes, rules, vehicle, *, extra=0.0
         clearance = shapely.union_all([area, *shapely.polygons(extensions)]).buffer(0.001)
         shapely.prepare(clearance)
     movements = _movements(node, mouths, lane_ends, rules or {}, clearance, vehicle)
-    return {"mouths": ends, "triangles": triangles, "boundaries": boundaries, "movements": movements}
+    result = {"mouths": ends, "triangles": triangles, "boundaries": boundaries, "movements": movements}
+    if transition is not None:
+        result["transition"] = transition
+    return result
 
 
 def _rings(area):

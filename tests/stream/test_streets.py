@@ -588,3 +588,33 @@ def test_vehicle_envelope_detects_a_corner_obstacle_between_sampled_poses():
     obstacle = shapely.Point(9.04169725, 11.47687752).buffer(0.0003)
     assert check_movement(controls, road, car) is None
     assert check_movement(controls, road.difference(obstacle), car) == "swept_footprint"
+
+
+def test_taper_keeps_measured_narrowing_and_brings_a_new_lane_from_zero():
+    from contravia.stream.road_network import normalize
+
+    graph = Graph([(0, 0), (-80, 0), (80, 0)], [
+        (1, 0, [], {"width": 8}),
+        (0, 2, [], {"width": 12}),
+    ])
+    profiles = [graph.profile(ref) for ref in graph.lines]
+    profiles[0].update(width_source="osm", lanes_osm=2)
+    profiles[1].update(width_source="inferred", lanes_osm=3, lanes_forward=2)
+    edges = [dict(graph.edge(ref), knots=[], profile=ref - 1) for ref in graph.lines]
+    normalize(dict(edges=edges, profiles=profiles, nodes=graph.nodes), validate=True)
+
+    junction = graph.nodes["0"]["junction"]
+    taper = junction["transition"]
+    assert taper["anchor_ref"] == -1
+    stations, centers, bounds, lanes = zip(*taper["profiles"])
+    stations, centers, bounds, lanes = map(np.asarray, (stations, centers, bounds, lanes))
+    assert np.all(np.diff(stations) > 0) and np.max(np.diff(stations)) <= 0.51
+    widths = bounds[:, 1] - bounds[:, 0]
+    np.testing.assert_allclose(widths[centers[:, 0] <= 0], 8)
+    np.testing.assert_allclose(sorted(widths[[0, -1]]), [8, 12])
+    assert np.all((widths >= 8) & (widths <= 12))
+    lane_widths = lanes[..., 1] - lanes[..., 0]
+    assert np.all(lane_widths >= 0)
+    assert np.count_nonzero(lane_widths == 0) > 0
+    assert np.all(np.sum(lane_widths == 0, axis=1) <= 1)
+    assert np.allclose(lane_widths.sum(axis=1), widths)
