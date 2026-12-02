@@ -16,6 +16,16 @@ class TerrainStreamer(QuadStreamer):
     _street_progress = None
     _street_blocked = False
 
+    def _ancestor_set(self, nodes):
+        """Find the ancestors of a cut, walking each shared branch only once."""
+        ancestors = set()
+        for node in nodes:
+            for parent in self._ancestors(node):
+                if parent in ancestors:
+                    break
+                ancestors.add(parent)
+        return ancestors
+
     def focus(self, x, z, height=0.0, *, streets=None):
         now = perf_counter()
         progress = None if streets is None else streets.progress
@@ -46,12 +56,12 @@ class TerrainStreamer(QuadStreamer):
             return show, wanted, parked
 
         current = set(self._drawn)
-        inside = {a for node in current for a in self._ancestors(node)}
         target = self._selected
-        target_inside = {a for node in target for a in self._ancestors(node)}
-        stock_inside = {a for node in show for a in self._ancestors(node)}
+        target_inside = self._ancestor_set(target)
+        inside = target_inside if current == target else self._ancestor_set(current)
+        stock_inside = target_inside if show == target else self._ancestor_set(show)
         fading = set(self._fading)
-        fading_inside = {a for node in fading for a in self._ancestors(node)} | fading
+        fading_inside = self._ancestor_set(fading) | fading
         staged = set()
         street_staged = set()
         result = set()
@@ -69,7 +79,7 @@ class TerrainStreamer(QuadStreamer):
             return all(ready(node) for node in nodes)
 
         def fading_here(node):
-            return node in fading_inside or any(a in fading for a in self._ancestors(node))
+            return bool(fading) and (node in fading_inside or any(a in fading for a in self._ancestors(node)))
 
         def fresh(node):
             # A coarse fallback is safe inside a region with no visible cut.
