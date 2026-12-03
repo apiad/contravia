@@ -88,10 +88,9 @@ def section(profile, *, sidewalks=True):
     bands.append(Band(left, half, road))
 
     urban = highway in {"residential", "living_street"}
-    rural = highway in {"motorway", "trunk", "primary", "secondary", "tertiary", "unclassified"}
     for side, sign in (("left", -1), ("right", 1)):
         sidewalk = tags.get("sidewalk:" + side, tags.get("sidewalk", "both" if urban else "no"))
-        shoulder = tags.get("shoulder:" + side, tags.get("shoulder", "both" if rural else "no"))
+        shoulder = tags.get("shoulder:" + side, tags.get("shoulder"))
 
         def add(offset, end, color, rise=(0.0, 0.0), *, sign=sign):
             a, b = sorted((sign * offset, sign * end))
@@ -100,9 +99,9 @@ def section(profile, *, sidewalks=True):
         if sidewalks and sidewalk in {"both", "yes", side}:
             add(half, half + 0.16, KERB, (0.0, 0.12))
             add(half + 0.16, half + 1.8, PAVEMENT, (0.12, 0.12))
-        elif shoulder in {"both", "yes", side, "paved", "unpaved"}:
+        elif shoulder == "paved":
             size = 1.5 if highway in {"motorway", "trunk"} else 0.8
-            add(half, half + size, ASPHALT if shoulder == "paved" else GRAVEL)
+            add(half, half + size, ASPHALT)
     return tuple(sorted(bands, key=lambda band: band.left)), road
 
 
@@ -112,5 +111,14 @@ def packed_section(profile):
     bands = profile.get("bands")
     if bands is None:
         return section(profile, sidewalks=False)
-    return tuple(Band(a, b, tuple(color), tuple(rise), marking)
-                 for a, b, color, rise, marking in bands), tuple(profile["road_color"])
+    road = tuple(profile["road_color"])
+    half = profile["width_m"] / 2
+    result = []
+    for a, b, color, rise, marking in bands:
+        color = tuple(color)
+        # Older packs baked their shoulder width into the junction mouths.
+        # Keep that footprint continuous and use the adjoining road material.
+        if (b <= -half or a >= half) and color == GRAVEL:
+            color = road
+        result.append(Band(a, b, color, tuple(rise), marking))
+    return tuple(result), road
