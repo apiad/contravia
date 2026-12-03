@@ -434,11 +434,21 @@ def replay(args):
         drive_start = min(args.warmup, 8) if args.scenario == "backlog" else args.warmup
         if (crossing or args.scenario in ("urban", "contact", "bridge", "backlog")) and index == drive_start:
             app.autopilot = (route, 0)
-            if args.scenario == "almendares":
-                if app.driven is None or getattr(app, "contact_status", "ready") != "ready":
-                    raise RuntimeError("contact was unavailable at the bridge launch")
-                app.driven.launch(6.0)
-                app.car = app.driven.state
+            if crossing:
+                x, z = route[0]
+                dx, dz = route[1] - route[0]
+                yaw = math.atan2(dz, dx)
+                if getattr(app, "_contact", None) is not None:
+                    surface = app._resident(x, z, yaw)
+                    if surface is None:
+                        raise RuntimeError("contact was unavailable at the crossing launch")
+                    app._finish_place(x, z, yaw, None, surface)
+                else:
+                    app._place_car(x, z, yaw, reset=False)
+                app.driven.fleet._acc = 0.0
+                if args.scenario == "almendares":
+                    app.driven.launch(6.0)
+                    app.car = app.driven.state
         if args.scenario in ("teleport", "cold-miss") and index == args.warmup:
             engine.emit("teleport", {"lat": 20.02, "lon": -75.83})
         if is_map and index >= args.warmup:
