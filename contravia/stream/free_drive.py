@@ -69,8 +69,8 @@ class StreamMap(Screen):
             panel = Panel([text], anchor="top-left", offset=(-2000, -2000),
                           style_overrides={"padding": "1 5", "bg": ui.alpha(ui.INK, 0.88)})
             self.labels.append((panel, text))
-        self.marker = Panel([Image(ui.arrow(22), style_overrides={"width": 22})],
-                            anchor="top-left", offset=(-2000, -2000), style_overrides=CLEAR)
+        self.arrow = Image(ui.arrow(22), style_overrides={"width": 22})
+        self.marker = Panel([self.arrow], anchor="top-left", offset=(-2000, -2000), style_overrides=CLEAR)
         cross = Panel([], anchor="center", style_overrides={**CLEAR, "width": 22, "height": 22,
                                                              "border": 3, "border_color": ui.YELLOW})
         self.notice = _text("", ui.BOLD, 17, ui.PAPER)
@@ -103,8 +103,17 @@ class StreamMap(Screen):
             self.notice.text = status
             ui.refit(self.status)
         car_pixel = map_pixel(cam, game.car.x, game.car.z, self.width) if game.in_drive else None
-        self.marker.offset = (-2000, -2000) if car_pixel is None else (round(car_pixel[0] - 11),
-                                                                       round(car_pixel[1] - 11))
+        if car_pixel is None:
+            self.marker.offset = (-2000, -2000)
+        else:
+            x, y = car_pixel
+            self.marker.offset = (round(x - 11), round(y - 11))
+            tip = map_pixel(cam, game.car.x + math.cos(game.car.yaw), game.car.z + math.sin(game.car.yaw), self.width)
+            if tip is not None:
+                angle = round(math.degrees(math.atan2(tip[0] - x, y - tip[1])) / 5) * 5
+                arrow = ui.arrow(22, angle)
+                if self.arrow.svg != arrow:
+                    self.arrow.svg = arrow
         labels = game.map_labels(self.width)
         for i, (panel, text) in enumerate(self.labels):
             if i < len(labels):

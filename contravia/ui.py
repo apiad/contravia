@@ -105,11 +105,12 @@ def north(size: int = 26) -> str:
     return badge(n, size)
 
 
-def arrow(size: int = 22) -> str:
-    """The car on the minimap: a red arrow pointing up with an ink edge."""
+def arrow(size: int = 22, angle: int = 0) -> str:
+    """The car marker, rotated clockwise from up by angle degrees."""
     s = size
+    rotate = f' transform="rotate({angle} {s / 2} {s / 2})"' if angle else ""
     return (f'<svg xmlns="http://www.w3.org/2000/svg" width="{s}" height="{s}">'
-            f'<polygon points="{s / 2},1 {s - 2},{s - 2} {s / 2},{s * 0.72} 2,{s - 2}" fill="{RED}" '
+            f'<polygon{rotate} points="{s / 2},1 {s - 2},{s - 2} {s / 2},{s * 0.72} 2,{s - 2}" fill="{RED}" '
             f'stroke="{INK}" stroke-width="1.5" stroke-linejoin="round"/></svg>')
 
 
