@@ -908,3 +908,17 @@ def test_profiles_distinguish_open_medians_from_wide_blocks(span, expected):
         (2, 6, [], local), (6, 7, [], local), (7, 3, [], local),
     ])
     assert tuple(graph.sidewalk_profiles()[:2]) == expected
+
+
+def test_sidewalk_turn_fills_the_join_but_keeps_open_ends_flat():
+    from contravia.stream.sidewalks import bands
+
+    road = shapely.box(-6, -6, 0, 0)
+    side = shapely.LineString([(0, -5), (0, 0)])
+    corner = shapely.LineString([(0, 0), (-4, 0)])
+    strips, _ = bands([road], [side], [corner], (-8, -8, 8, 8))
+    pavement = shapely.union_all([shape for shape, _ in strips])
+    assert pavement.covers(shapely.box(0.1, 0.1, 1.8, 1.8))
+    assert not pavement.covers(shapely.Point(1, -5.5))
+    assert not pavement.covers(shapely.Point(-4.5, 1))
+    assert pavement.intersection(road).area == 0

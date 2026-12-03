@@ -40,10 +40,12 @@ def bands(footprints, edges, junctions, bounds):
     """Return clipped curb and pavement polygons and the road used for curb grade."""
     if not edges:
         return (), None
-    mask = shapely.union_all([
-        *shapely.buffer(edges, WIDTH + 0.001, cap_style="flat", join_style="mitre"),
-        *shapely.buffer(junctions, WIDTH + 0.001, cap_style="flat", join_style="mitre"),
-    ])
+    # Station samples and packed mouths describe the same endpoints with
+    # slightly different floating-point coordinates. Join each frontage
+    # before buffering so flat caps occur only at actual sidewalk ends.
+    frontages = shapely.multilinestrings([*edges, *junctions])
+    joined = shapely.line_merge(shapely.set_precision(frontages, 1e-6))
+    mask = shapely.buffer(joined, WIDTH + 0.001, cap_style="flat", join_style="mitre")
     road = shapely.union_all(shapely.make_valid(footprints), grid_size=1e-8)
     clip = shapely.box(*bounds)
     land = []
