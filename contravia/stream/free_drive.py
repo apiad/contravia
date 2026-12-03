@@ -1,0 +1,398 @@
+"""Connect the player menus to the packed island and its single driving session."""
+
+import math
+from random import Random
+from time import perf_counter
+from typing import ClassVar
+
+import numpy as np
+
+from contravia import album, collect, curtain, mapview, ui
+from contravia.car import CarState, Driven
+from contravia.clock import Clock, parse_at
+from contravia.hud import MARGIN, MINIMAP_LOW, MINIMAP_SHOWN, Hud
+from contravia.input import Driver
+from contravia.menu import (
+    CLEAR,
+    FreeScreen,
+    MainScreen,
+    Menu,
+    OptionsScreen,
+    PauseScreen,
+    Screen,
+    _hints,
+    _text,
+)
+from contravia.rules import handling
+from contravia.settings import FreeDrive, Options
+from contravia.stream.entry import CAPITOLIO, FAR_DRIVE, MAP_TOP, StreamApp
+from contravia.stream.street_display import EMPTY_MAP, StreetDisplay, map_pixel, visible_labels
+
+
+class StreamMain(MainScreen):
+    def items(self):
+        return [item for item in super().items() if item[0] != "Álbum"]
+
+
+class StreamPause(PauseScreen):
+    def location(self):
+        return self.menu.game.area or "Modo libre", ""
+
+    def items(self):
+        m = self.menu
+        route = [("Quitar ruta", "", lambda: (m.game.gps_clear(), m.resume()))] if m.game.destination else []
+        return [("Seguir", "", m.resume), ("Mapa", "", lambda: m.show("map")), *route,
+                ("Cambiar vehículo", "", lambda: m.show("garage")),
+                ("Opciones", "", lambda: m.show("options")), ("Menú principal", "", m.to_menu)]
+
+
+class StreamSetup(FreeScreen):
+    def rows(self):
+        return [r for r in super().rows() if r.key not in ("traffic", "weather")]
+
+
+class StreamOptions(OptionsScreen):
+    def rows(self):
+        return [r for r in super().rows() if r.key in ("units", "minimap", "credits")]
+
+
+class StreamMap(Screen):
+    def build(self, width):
+        from manifoldx.gui import Image, Panel
+
+        self.width = width
+        if self.menu.current_before != "map":
+            self.back_to_pause = self.menu.current_before == "pause"
+        self.labels = []
+        for _ in range(10):
+            text = _text("", ui.BOLD, 15, ui.PAPER)
+            panel = Panel([text], anchor="top-left", offset=(-2000, -2000),
+                          style_overrides={"padding": "1 5", "bg": ui.alpha(ui.INK, 0.88)})
+            self.labels.append((panel, text))
+        self.marker = Panel([Image(ui.arrow(22), style_overrides={"width": 22})],
+                            anchor="top-left", offset=(-2000, -2000), style_overrides=CLEAR)
+        cross = Panel([], anchor="center", style_overrides={**CLEAR, "width": 22, "height": 22,
+                                                             "border": 3, "border_color": ui.YELLOW})
+        self.notice = _text("", ui.BOLD, 17, ui.PAPER)
+        self.status = Panel([self.notice], anchor="top-left", offset=(24, 24),
+                       style_overrides={"padding": "4 8", "bg": ui.alpha(ui.INK, .88)})
+        hints = _hints(width, [("RUEDA", "Zoom"), ("ARRASTRAR", "Mover"), ("Q E", "Girar"),
+                               ("ENTER", "Trazar ruta"), ("ESC", "Volver")])
+        self.panels = [*(p for p, _ in self.labels), self.marker, cross, self.status, hints]
+        self.menu.game.open_map()
+
+    def key(self, key):
+        if key == "back":
+            if self.back_to_pause:
+                self.menu.game.map = None
+                self.menu.game._still_view()
+                self.menu.show("pause")
+            elif self.menu.game.in_drive:
+                self.menu.resume()
+            else:
+                self.menu.to_menu()
+        elif key == "enter":
+            g = self.menu.game
+            g.gps_to(g.map.x, g.map.z)
+
+    def tick(self, dt):
+        game = self.menu.game
+        cam = game.map
+        status = game.route_status or ("Elige un destino" if game.navigation and game.in_drive else "Mapa de Cuba")
+        if self.notice.text != status:
+            self.notice.text = status
+            ui.refit(self.status)
+        car_pixel = map_pixel(cam, game.car.x, game.car.z, self.width) if game.in_drive else None
+        self.marker.offset = (-2000, -2000) if car_pixel is None else (round(car_pixel[0] - 11),
+                                                                       round(car_pixel[1] - 11))
+        labels = game.map_labels(self.width)
+        for i, (panel, text) in enumerate(self.labels):
+            if i < len(labels):
+                name, x, y = labels[i]
+                if text.text != name:
+                    text.text = name
+                    ui.refit(panel)
+                panel.offset = (round(x), round(y))
+            else:
+                panel.offset = (-2000, -2000)
+
+
+class StreamMenu(Menu):
+    screen_types: ClassVar = {**Menu.screen_types, "main": StreamMain, "pause": StreamPause,
+                    "options": StreamOptions, "free": StreamSetup, "map": StreamMap}
+
+    def open_place(self):
+        # The packed world has no legacy province to open.
+        pass
+
+    def start_free(self):
+        self.chosen = self.free["vehicle"].value
+        self.show(None)
+        self.game.start(self.free.start(), self.chosen)
+
+    def open_map(self):
+        self.show("map")
+
+    def press(self, key):
+        if self.current is None and key in ("m", "Escape") and self.game.mode == "drive":
+            if key == "m":
+                self.show("map")
+            else:
+                self.pause()
+        elif self.current is not None or self.game.curtain is not None:
+            super().press(key)
+
+    def update(self, query, dt):
+        if self.current is None and self.game.curtain is None and self.engine.input.just_pressed("m"):
+            self.press("m")
+            return
+        super().update(query, dt)
+
+
+class FreeDriveApp(StreamApp):
+    """Player-facing controls and UI around the same car, world and router used by direct drive."""
+
+    def __init__(self, engine, data, at=None, layers="all"):
+        super().__init__(engine, data, at=CAPITOLIO if at is None else at, layers=layers)
+        self.clock = Clock(at=parse_at("10:00"))
+        self.clock.pause()
+        self.curtain = self._curtain_panel = self.pending = None
+        self.family, self.photo, self.area, self.km = "moderno", None, "", 0.0
+        self.in_drive = False
+        self.display = StreetDisplay(self.graph)
+        self._display_result = None
+        self._labels_key, self._labels = None, []
+        self._session = 0
+        self._rng = Random()
+        self.overlay_on = False
+        self.hud = Hud(engine, minimap_image=EMPTY_MAP)
+        self.places = collect.Places.load()
+        self.hud.set_places(self.places, album.Album.load({p.id: p.province for p in self.places}).has)
+        engine.on("startup")(self._place_minimap_caption)
+        free = FreeDrive.from_flags(at=(0.0, 0.0) if at is None else self._position(at))
+        self.menu = StreamMenu(engine, self, free, Options.load(), register_update=False)
+
+    def _started(self, _=None):
+        from contravia.stream.materials import upload_ground_tiles
+
+        upload_ground_tiles(self.engine, self.material.baked)
+        self.engine.gui.design_height = ui.DESIGN_H
+        self._curtain_panel = curtain.Panel(self.engine)
+
+    def _place_minimap_caption(self, _=None):
+        from manifoldx.gui import Panel
+
+        self._minimap_name = _text("", ui.BOLD, 15, ui.PAPER)
+        self._minimap_caption = Panel([self._minimap_name], anchor="top-right",
+                                      offset=(MARGIN, MARGIN + MINIMAP_SHOWN + 7),
+                                      style_overrides={"padding": "1 5", "bg": ui.alpha(ui.INK, 0.88)})
+        self.hud.minimap.append(self._minimap_caption)
+
+    def apply_options(self, options, quality=False):
+        self.hud.configure(options["units"].value, options["minimap"].value)
+        _, q = options.quality()
+        self.hud.configure_quality(q)
+
+    @property
+    def destination(self):
+        return self.navigation.destination if self.navigation else None
+
+    @property
+    def route_status(self):
+        if self.navigation is None:
+            return ""
+        return {"searching": "Buscando ruta…", "ready": "Ruta trazada", "unreachable": "No hay ruta",
+                "search limit": "No se pudo trazar la ruta"}.get(self.navigation.status, "")
+
+    def gps_to(self, x, z):
+        if self.navigation is None or not self.in_drive:
+            return False
+        self.navigation.request((self.car.x, self.car.z), (x, z))
+        return True
+
+    def gps_clear(self):
+        if self.navigation is not None:
+            self.navigation.clear()
+
+    def _map_actions(self, inp):
+        if inp.just_pressed("m"):
+            self.menu.screens["map"].key("back")
+            return True
+        if inp.just_pressed("p"):
+            self.menu.screens["map"].key("enter")
+        if inp.just_pressed("Delete"):
+            self.gps_clear()
+        return False
+
+    def open_map(self):
+        self.clock.pause()
+        if self.map is None:
+            self.map = mapview.MapCam(self.car.x, self.car.z, MAP_TOP, 0.0)
+
+    def open_garage(self):
+        self.mode = "garage"
+        self.clock.pause()
+
+    def pause(self):
+        self.mode = "paused"
+        self.clock.pause()
+
+    def resume(self):
+        self.mode, self.map, self.photo = "drive", None, None
+        self.clock.resume()
+        self.rig = None
+        self.driver = Driver()
+
+    def to_menu(self):
+        self.mode, self.map, self.photo, self.in_drive = "menu", None, None, False
+        self.clock.pause()
+        self.gps_clear()
+        self.drop_curtain()
+
+    def drop_curtain(self):
+        if self.pending is not None:
+            self.pending[2].cancel()
+        self.curtain, self.pending = None, None
+        if self._curtain_panel is not None:
+            self._curtain_panel.show(0.0)
+
+    def start(self, setup, design):
+        self._session += 1
+        self.curtain = curtain.Curtain(perf_counter())
+        self._curtain_panel.show(1.0)
+        self.pending = setup, design, self.display.worker.submit(self._spawn, setup["at"])
+
+    def _spawn(self, at):
+        if at is None and self.graph is not None:
+            for ref in self._rng.sample(range(1, len(self.graph.edges) + 1), min(20, len(self.graph.edges))):
+                curve = self.graph.alignment(ref)
+                point, _ = curve.sample([curve.length / 2])
+                spawn = self.navigation.router.spawn_near(point[0])
+                if spawn is not None:
+                    return spawn
+        x, z = self._position(None) if at is None else at
+        spawn = self.navigation.router.spawn_near((x, z)) if self.navigation is not None else None
+        return spawn if spawn is not None else ((x, z), (1.0, 0.0))
+
+    def set_vehicle(self, vehicle, palette=None, family=None):
+        from manifoldx.modeling.assets.car import spawn_car
+
+        for handles in self.handles.values():
+            for h in handles:
+                h.destroy()
+        self.model, self.family = vehicle, family or self.family
+        self.handles = spawn_car(self.engine, vehicle, palette=palette)
+        car = self.car
+        self.driven = Driven(handling.spec_for(vehicle.params, self.family),
+                             CarState(car.x, car.z, car.yaw, 0.0, car.y), self.surface)
+        self._place_car(car.x, car.z, car.yaw, car.y, reset=False)
+
+    def _finish_start(self):
+        setup, design, spawn = self.pending
+        if not spawn.done() or (design is not None and self.menu.builder.want(design) is None):
+            return
+        self.menu._put(design)
+        (x, z), (dx, dz) = spawn.result()
+        self._place_car(float(x), float(z), math.atan2(dz, dx))
+        self.km, self.area = 0.0, ""
+        self.clock.set(parse_at(setup["when"]), setup["warp"])
+        self.mode, self.in_drive, self.pending = "drive", True, None
+        self.rig = None
+        self.driver = Driver()
+        self.hud.height = None
+        self.hud.set_address("", "", "")
+        self._minimap_name.text = ""
+        self.hud.disc_image.svg = EMPTY_MAP
+
+    def _step_view(self, dt):
+        previous = self.mode
+        self.menu.update(None, dt)
+        self.hud.show(self.mode == "drive" and self.curtain is None)
+        if self.mode != previous and self.mode != "drive":
+            return
+        if self.pending is not None:
+            self._finish_start()
+        if self.mode == "drive":
+            if self.curtain is None and previous == "drive":
+                x, z = self.car.x, self.car.z
+                self._drive_frame(dt)
+                self.km += math.hypot(self.car.x - x, self.car.z - z) / 1000
+            else:
+                self._still_view()
+            self._update_hud(dt)
+        elif self.mode == "map" and previous == "map":
+            self._map_frame(dt)
+        elif self.mode == "garage":
+            self._garage_view()
+        if self.curtain is not None:
+            if self.pending is None:
+                self._curtain_panel.show(self.curtain.step(perf_counter(), curtain.Waiting(nodes=int(self.waiting()))))
+                if not self.curtain.up:
+                    self.drop_curtain()
+                    self.clock.resume()
+            else:
+                self._curtain_panel.show(1.0)
+
+    def _still_view(self):
+        from contravia.camera import chase
+
+        self.rig, eye, target = chase(None, self.car, 0.0, self.surface)
+        self._place_camera(eye, target, FAR_DRIVE)
+        self.engine.camera.vertical_scale = 1.0
+        self._focus(self.car.x, self.car.z, self.car.y)
+
+    def _garage_view(self):
+        yaw, pitch, radius = self.photo or (self.car.yaw + 2.4, .22, 9.0)
+        aim = np.array([self.car.x, self.car.y + 1, self.car.z])
+        eye = aim + radius * np.array([math.cos(yaw) * math.cos(pitch), math.sin(pitch),
+                                       math.sin(yaw) * math.cos(pitch)])
+        self._place_camera(eye, aim, FAR_DRIVE)
+        self.engine.camera.vertical_scale = 1.0
+        self._focus(self.car.x, self.car.z, self.car.y)
+
+    def _update_hud(self, dt):
+        self.hud.set_time(self.clock.now(), getattr(self, "weather_state", None))
+        engine = self.driven.spec.engine
+        self.hud.update(self.car, self.o, (engine.idle_rpm, engine.peak_power_rpm * 1.15), dt=dt)
+        car = self.car
+        height = self.hud.height or MINIMAP_LOW
+        nav = self.navigation
+        route = nav.points if nav is not None else None
+        key = ("drive", self._session, round(car.x / 2), round(car.z / 2), round(car.yaw / .035),
+               round(height / 8), id(route), self.destination)
+        result = self.display.request(key, self.display.driving, car.x, car.z, car.yaw, height,
+                                      None if route is None else route[:, (0, 2)], self.destination)
+        if result is None or result[0][:2] != key[:2]:
+            return
+        _, (name, image) = result
+        self.area = name
+        self.hud.set_address(name, "", "")
+        if self._minimap_name.text != name:
+            self._minimap_name.text = name
+            ui.refit(self._minimap_caption)
+        if self.hud.disc_image.svg != image:
+            self.hud.disc_image.svg = image
+
+    def map_labels(self, width):
+        cam = self.map
+        if cam.h > 950:
+            return []
+        side = 256 if cam.h < 450 else 512
+        tile = math.floor(cam.x / side), math.floor(cam.z / side), side
+        result = self.display.request(("map", *tile), self.display.anchors, *tile)
+        if result is not None and result[0][0] == "map":
+            self._display_result = result
+        if self._display_result is None:
+            return []
+        shown, anchors = self._display_result
+        key = (shown, round(cam.x / 2), round(cam.z / 2), round(cam.h / 2), round(cam.yaw / .01), width)
+        if key != self._labels_key:
+            self._labels_key = key
+            self._labels = visible_labels(cam, width, *anchors)
+        return self._labels
+
+    def close(self, _=None):
+        if getattr(self, "_closed", False):
+            return
+        self.display.close()
+        super().close()

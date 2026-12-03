@@ -176,3 +176,57 @@ def test_native_nature_loads_and_unloads_after_teleport_and_layer_switch(tmp_pat
     finally:
         app.close()
         engine.close()
+
+
+def test_player_menu_starts_pauses_and_restarts_the_same_stream(tmp_path, monkeypatch):
+    from contravia.stream.free_drive import FreeDriveApp
+
+    mx = native(monkeypatch)
+    engine = mx.Engine("stream-menu", width=320, height=180)
+    app = FreeDriveApp(engine, packed(tmp_path), at=(1300.0, 1400.0))
+
+    def frame():
+        engine.render_frame(supersample=1)
+
+    def press(key):
+        engine.input._record_key_down(key, ())
+        frame()
+        engine.input._record_key_up(key, ())
+
+    def start():
+        press("Enter")
+        assert app.menu.current == "free"
+        press("Enter")
+        assert app.curtain is not None
+        deadline = monotonic() + 10
+        while app.pending is not None and monotonic() < deadline:
+            frame()
+        assert app.mode == "drive"
+        app.drop_curtain()
+        frame()
+
+    try:
+        frame()
+        assert app.menu.current == "main"
+        start()
+        press("Escape")
+        assert app.menu.current == "pause"
+        pose = (app.car.x, app.car.z, app.car.yaw)
+        press("w")
+        assert (app.car.x, app.car.z, app.car.yaw) == pose
+        press("Escape")
+        assert app.menu.current is None and app.mode == "drive"
+        press("m")
+        assert app.menu.current == "map"
+        pose = (app.car.x, app.car.z, app.car.yaw)
+        press("Escape")
+        assert (app.car.x, app.car.z, app.car.yaw) == pose
+        press("Escape")
+        press("ArrowUp")
+        press("Enter")
+        assert app.menu.current == "main"
+        start()
+        assert app._session == 2 and app.destination is None
+    finally:
+        app.close()
+        engine.close()

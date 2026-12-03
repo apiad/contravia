@@ -306,6 +306,23 @@ class StreamApp:
             self.fps += (1.0 / max(dt, 1e-6) - self.fps) * FPS_SMOOTH
         else:
             self.fps = 1.0 / max(dt, 1e-6)
+        self._step_view(dt)
+        if self.navigation is not None:
+            self._update_navigation()
+        if self.camera_override is not None:
+            self._place_camera(*self.camera_override)
+        if self.streamer is not None and self.layers.enabled(NATURE):
+            started = perf_counter()
+            self.forest.update(self.streamer.drawn(), self.eye)
+            self.layers.cost[NATURE] = (perf_counter() - started) * 1000
+        else:
+            self.layers.cost[NATURE] = 0.0
+        if self._frame % 10 == 0:
+            self._publish()
+            self._update_overlay()
+
+    def _step_view(self, dt: float) -> None:
+        """Advance the view and handle direct-drive input."""
         inp = self.engine.input
         if inp.just_pressed("F1"):
             self._toggle_overlay()
@@ -320,19 +337,6 @@ class StreamApp:
             self._map_frame(dt)
         else:
             self._drive_frame(dt)
-        if self.navigation is not None:
-            self._update_navigation()
-        if self.camera_override is not None:
-            self._place_camera(*self.camera_override)
-        if self.streamer is not None and self.layers.enabled(NATURE):
-            started = perf_counter()
-            self.forest.update(self.streamer.drawn(), self.eye)
-            self.layers.cost[NATURE] = (perf_counter() - started) * 1000
-        else:
-            self.layers.cost[NATURE] = 0.0
-        if self._frame % 10 == 0:
-            self._publish()
-            self._update_overlay()
 
     def _drive_frame(self, dt: float) -> None:
         from manifoldx.modeling.assets.car import place_car
@@ -393,6 +397,16 @@ class StreamApp:
             move /= np.linalg.norm(move)
             self.map = mapview.MapCam(self.map.x + move[0] * step, self.map.z + move[1] * step,
                                       self.map.h, self.map.yaw)
+        if self._map_actions(inp):
+            return
+        eye, target = mapview.pose(self.map)
+        far, _ = mapview.far_and_fog(self.map)
+        self._place_camera(eye, target, max(50_000.0, far))
+        self.engine.camera.vertical_scale = mapview.exaggeration(self.map.h)
+        self._focus(self.map.x, self.map.z, self.map.h, map_scale=mapview.metres_per_pixel(self.map, self.engine.h))
+
+    def _map_actions(self, inp) -> bool:
+        """Handle direct-map routing and landing keys."""
         if self.navigation is not None:
             if inp.just_pressed("p"):
                 self.navigation.request((self.car.x, self.car.z), (self.map.x, self.map.z))
@@ -400,12 +414,8 @@ class StreamApp:
                 self.navigation.clear()
         if inp.just_pressed("g") or inp.just_pressed("Enter"):
             self._fly_down()
-            return
-        eye, target = mapview.pose(self.map)
-        far, _ = mapview.far_and_fog(self.map)
-        self._place_camera(eye, target, max(50_000.0, far))
-        self.engine.camera.vertical_scale = mapview.exaggeration(self.map.h)
-        self._focus(self.map.x, self.map.z, self.map.h, map_scale=mapview.metres_per_pixel(self.map, self.engine.h))
+            return True
+        return False
 
     # ------------------------------------------------------------ the camera's flights
 
@@ -647,7 +657,12 @@ def main(data: str = "data/stream", at: tuple[float, float] | None = None, layer
 
     engine = mx.Engine("contravia", width=size[0], height=size[1])
     engine.background_color = (0.42, 0.62, 0.82)
-    app = StreamApp(engine, data, at=at, layers=layers, screen=screen, height=height, yaw=yaw)
+    if screen == "main":
+        from contravia.stream.free_drive import FreeDriveApp
+
+        app = FreeDriveApp(engine, data, at=at, layers=layers)
+    else:
+        app = StreamApp(engine, data, at=at, layers=layers, screen=screen, height=height, yaw=yaw)
     try:
         if shot:
             import time
@@ -656,7 +671,7 @@ def main(data: str = "data/stream", at: tuple[float, float] | None = None, layer
 
             started = time.monotonic()
             n = 0
-            while n < frames or (app.waiting() and time.monotonic() - started < 120):
+            while n < frames or (screen != "main" and app.waiting() and time.monotonic() - started < 120):
                 image = engine.render_frame(supersample=1)
                 n += 1
             for _ in range(20):  # a moment for the crossfade and the uploads to land
