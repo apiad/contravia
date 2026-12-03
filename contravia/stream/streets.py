@@ -3,10 +3,10 @@
 from __future__ import annotations
 
 from collections import defaultdict
-from concurrent.futures import ThreadPoolExecutor
 from functools import lru_cache
 from itertools import pairwise
 from math import atan2, ceil, floor, isfinite, pi, tan
+from threading import Event, Thread
 
 import numpy as np
 import shapely
@@ -59,45 +59,124 @@ class NearbyWarmup:
     def __init__(self, tile, size, name):
         self._tile = tile
         self._size = size
-        self._worker = ThreadPoolExecutor(max_workers=1, thread_name_prefix=name)
-        self._pending = None
-        self._center = None
-        self._neighbors = set()
+        self._requested = None
+        self._ready = None
+        self._stop = Event()
+        self._worker = Thread(target=self._run, name=name, daemon=True)
+        self._worker.start()
+
+    def _run(self):
+        previous = None
+        while not self._stop.is_set():
+            key = self._requested
+            if key is None or key == previous:
+                self._stop.wait(0.005)
+                continue
+            try:
+                result = self._tile(*key)
+            except Exception as exc:
+                result = exc
+            self._ready = key, result
+            previous = key
 
     def focus(self, x, z):
-        x, z = x / self._size, z / self._size
-        a, b = center = floor(x), floor(z)
-        if center != self._center:
-            self._center = center
-            # The prior tile used by the car is still cached. Retain the list
-            # only for this neighborhood so a teleport replaces it immediately.
-            self._neighbors = {(a + u, b + v) for u in (-1, 0, 1) for v in (-1, 0, 1)} - {center}
-        if self._pending is not None:
-            if not self._pending.done():
-                return
-            self._pending.result()
-            self._pending = None
-        if self._neighbors:
-            u, v = min(self._neighbors, key=lambda tile: (
-                max(tile[0] - x, x - tile[0] - 1, 0) ** 2 + max(tile[1] - z, z - tile[1] - 1, 0) ** 2,
-                tile,
-            ))
-            self._neighbors.remove((u, v))
-            self._pending = self._worker.submit(self._tile, u, v)
+        key = floor(x / self._size), floor(z / self._size)
+        self._requested = key
+        ready = self._ready
+        if ready is not None and ready[0] == key:
+            if isinstance(ready[1], Exception):
+                raise ready[1]
+            return ready[1]
+        return None
 
     def close(self):
         """Join any active build before the terrain and graph are unmapped."""
-        self._worker.shutdown(wait=True, cancel_futures=True)
+        self._stop.set()
+        self._worker.join()
 
 
-class ContactWarmup(NearbyWarmup):
-    """Prepare exact contact tiles just ahead of the car."""
+class StreetContact:
+    """Resolve contact using the supplied triangle and terrain lookups."""
 
-    def __init__(self, surface):
-        super().__init__(surface._height_tile, HEIGHT_TILE, "street-contact")
+    def _road_height(self, x, z, hint):
+        if not (isfinite(x) and isfinite(z)):
+            return None
+        a, b = floor(x / HEIGHT_TILE), floor(z / HEIGHT_TILE)
+        point = (x, z)
+        heights = self._height_tile(a, b).hits(point)
+        # A road boundary at a tile edge can belong only to the preceding tile.
+        on_x = x == a * HEIGHT_TILE
+        on_z = z == b * HEIGHT_TILE
+        if not len(heights) and (on_x or on_z):
+            xs = (a, a - 1) if on_x else (a,)
+            zs = (b, b - 1) if on_z else (b,)
+            heights = np.concatenate([self._height_tile(u, v).hits(point)
+                                      for u in xs for v in zs if (u, v) != (a, b)])
+        if not len(heights):
+            return None
+        if hint is not None and isfinite(hint):
+            return heights[np.argmin(np.abs(heights - hint))]
+        return heights.max()
+
+    def _contact_height(self, x, z, hint):
+        y = self._road_height(x, z, hint)
+        if y is None or hint is None or not isfinite(hint) or hint - y <= 0.5:
+            return y
+        # A wheel on the bank can extend over a cut several metres below it.
+        # Keep an upper wheel on the bank only while its hint is at bank
+        # height. A body corner inside the opening can be nearer the upper
+        # terrain even while it is completely below it.
+        ground = np.asarray(self.terrain.height(np.array([x]), np.array([z]))).item()
+        if ground - y > 1.0 and hint >= ground - CLEARANCE:
+            return ground
+        return y
+
+    def height(self, x, z, near=None):
+        """Sample the rendered top, preferring the closest deck to a vertical hint."""
+        x, z = np.broadcast_arrays(np.asarray(x, dtype=float), np.asarray(z, dtype=float))
+        hints = None if near is None else np.broadcast_to(near, x.shape)
+        if not x.ndim:
+            y = self._contact_height(x.item(), z.item(), None if hints is None else hints.item())
+            if y is not None:
+                return float(y)
+            fallback = self.terrain.height(x.reshape(1), z.reshape(1),
+                                           near=None if hints is None else hints.reshape(1))
+            return np.asarray(fallback).item()
+        shape = x.shape
+        x, z = x.ravel(), z.ravel()
+        hints = np.full(len(x), np.nan) if hints is None else hints.ravel()
+        result = np.full(len(x), np.nan)
+        tiles = defaultdict(list)
+        for i, (px, pz) in enumerate(zip(x, z)):
+            if isfinite(px) and isfinite(pz):
+                tiles[floor(px / HEIGHT_TILE), floor(pz / HEIGHT_TILE)].append(i)
+        for (a, b), indices in tiles.items():
+            tile = self._height_tile(a, b)
+            for start in range(0, len(indices), 128):
+                batch = indices[start:start + 128]
+                points = np.column_stack((x[batch], z[batch]))
+                result[batch] = tile.closest(points, hints[batch])
+
+        misses = np.isnan(result)
+        seams = (i for i in np.flatnonzero(misses) if x[i] % HEIGHT_TILE == 0 or z[i] % HEIGHT_TILE == 0)
+        for i in seams:
+            sample = self._road_height(x[i], z[i], hints[i])
+            if sample is not None:
+                result[i] = sample
+                misses[i] = False
+        upper = np.isfinite(hints) & (hints - result > 0.5)
+        if np.any(upper):
+            indices = np.flatnonzero(upper)
+            ground = self.terrain.height(x[indices], z[indices])
+            keep = (ground - result[indices] > 1.0) & (hints[indices] >= ground - CLEARANCE)
+            result[indices[keep]] = ground[keep]
+        if np.any(misses):
+            hint = None if near is None else hints[misses]
+            result[misses] = self.terrain.height(x[misses], z[misses], near=hint)
+        return result.reshape(shape)
 
 
-class StreetSurface:
+class StreetSurface(StreetContact):
     """Supply node-local meshes and heights from one world-space road surface."""
 
     def __init__(self, terrain, graph):
@@ -567,86 +646,9 @@ class StreetSurface:
         triangles, _ = self._triangles((x, z, x + HEIGHT_TILE, z + HEIGHT_TILE), 0, contact=True)
         return _HeightTriangles(triangles)
 
-    def _road_height(self, x, z, hint):
-        if not (isfinite(x) and isfinite(z)):
-            return None
-        a, b = floor(x / HEIGHT_TILE), floor(z / HEIGHT_TILE)
-        point = (x, z)
-        heights = self._height_tile(a, b).hits(point)
-        # A road boundary at a tile edge can belong only to the preceding tile.
-        on_x = x == a * HEIGHT_TILE
-        on_z = z == b * HEIGHT_TILE
-        if not len(heights) and (on_x or on_z):
-            xs = (a, a - 1) if on_x else (a,)
-            zs = (b, b - 1) if on_z else (b,)
-            heights = np.concatenate([self._height_tile(u, v).hits(point)
-                                      for u in xs for v in zs if (u, v) != (a, b)])
-        if not len(heights):
-            return None
-        if hint is not None and isfinite(hint):
-            return heights[np.argmin(np.abs(heights - hint))]
-        return heights.max()
-
     def roof(self, x, z, above):
         """Keep the driving camera in the bore at grade-separated crossings."""
         return self.structures.roof(x, z, above)
-
-    def _contact_height(self, x, z, hint):
-        y = self._road_height(x, z, hint)
-        if y is None or hint is None or not isfinite(hint) or hint - y <= 0.5:
-            return y
-        # A wheel on the bank can extend over a cut several metres below it.
-        # Keep an upper wheel on the bank only while its hint is at bank
-        # height. A body corner inside the opening can be nearer the upper
-        # terrain even while it is completely below it.
-        ground = np.asarray(self.terrain.height(np.array([x]), np.array([z]))).item()
-        if ground - y > 1.0 and hint >= ground - CLEARANCE:
-            return ground
-        return y
-
-    def height(self, x, z, near=None):
-        """Sample the rendered top, preferring the closest deck to a vertical hint."""
-        x, z = np.broadcast_arrays(np.asarray(x, dtype=float), np.asarray(z, dtype=float))
-        hints = None if near is None else np.broadcast_to(near, x.shape)
-        if not x.ndim:
-            y = self._contact_height(x.item(), z.item(), None if hints is None else hints.item())
-            if y is not None:
-                return float(y)
-            fallback = self.terrain.height(x.reshape(1), z.reshape(1),
-                                           near=None if hints is None else hints.reshape(1))
-            return np.asarray(fallback).item()
-        shape = x.shape
-        x, z = x.ravel(), z.ravel()
-        hints = np.full(len(x), np.nan) if hints is None else hints.ravel()
-        result = np.full(len(x), np.nan)
-        tiles = defaultdict(list)
-        for i, (px, pz) in enumerate(zip(x, z)):
-            if isfinite(px) and isfinite(pz):
-                tiles[floor(px / HEIGHT_TILE), floor(pz / HEIGHT_TILE)].append(i)
-        for (a, b), indices in tiles.items():
-            tile = self._height_tile(a, b)
-            for start in range(0, len(indices), 128):
-                batch = indices[start:start + 128]
-                points = np.column_stack((x[batch], z[batch]))
-                result[batch] = tile.closest(points, hints[batch])
-
-        misses = np.isnan(result)
-        seams = (i for i in np.flatnonzero(misses) if x[i] % HEIGHT_TILE == 0 or z[i] % HEIGHT_TILE == 0)
-        for i in seams:
-            sample = self._road_height(x[i], z[i], hints[i])
-            if sample is not None:
-                result[i] = sample
-                misses[i] = False
-        upper = np.isfinite(hints) & (hints - result > 0.5)
-        if np.any(upper):
-            indices = np.flatnonzero(upper)
-            ground = self.terrain.height(x[indices], z[indices])
-            keep = (ground - result[indices] > 1.0) & (hints[indices] >= ground - CLEARANCE)
-            result[indices[keep]] = ground[keep]
-        if np.any(misses):
-            hint = None if near is None else hints[misses]
-            result[misses] = self.terrain.height(x[misses], z[misses], near=hint)
-        return result.reshape(shape)
 
 
 

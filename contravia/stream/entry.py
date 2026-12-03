@@ -11,10 +11,11 @@ import numpy as np
 
 from contravia import flight, mapview
 from contravia.camera import chase
-from contravia.car import CarState, Driven
+from contravia.car import CarState, Driven, SurfaceGround
 from contravia.geo import to_local
 from contravia.input import Driver
 from contravia.rules import handling
+from contravia.stream.contact import ContactWorker, ResidentContact
 from contravia.stream.forest import Forest
 from contravia.stream.layers import COVER, NATURE, REGISTERED, STREETS, TERRAIN, Layers
 from contravia.stream.materials import ground_material, sea_mesh, street_material, upload_ground_tiles
@@ -28,6 +29,7 @@ TAU = 1.5  # pixels of screen error a node may show before it splits
 FAR_DRIVE = 15_000.0  # metres, as the old game's clear-weather fog
 FPS_SMOOTH = 0.1
 SEA_OPENING_CELL = 200
+CONTACT_RADIUS = 12.0  # chase eye (at most 10.64 m) and the vehicle footprint
 RECENTRE = 2_000.0  # metres from the engine's origin before it moves to the camera
 
 
@@ -48,7 +50,6 @@ class StreamApp:
         self.layers = Layers(REGISTERED, layers)
         self.graph = self.terrain.streets
         self.street_surface = None
-        self._contact_warmup = None
         self._sea_warmup = None
         self.street_map = None
         self.navigation = None
@@ -56,10 +57,9 @@ class StreamApp:
             from contravia.stream.street_map import StreetMap
 
             if surface_factory is None:
-                from contravia.stream.streets import ContactWarmup, StreetSurface
+                from contravia.stream.streets import StreetSurface
 
                 self.street_surface = StreetSurface(self.terrain, self.graph)
-                self._contact_warmup = ContactWarmup(self.street_surface)
             else:
                 self.street_surface = surface_factory(self.terrain, self.graph)
             structures = getattr(self.street_surface, "structures", None)
@@ -72,12 +72,17 @@ class StreamApp:
                     bounds = ((a - 2) * size, (b - 2) * size, (a + 3) * size, (b + 3) * size)
                     return structures.sea_opening(bounds)
 
-                self._sea_opening_at = sea_opening_at
                 self._sea_warmup = NearbyWarmup(sea_opening_at, SEA_OPENING_CELL, "sea-opening")
             self.street_map = StreetMap(self.terrain, self.graph,
                                         grade_offset=getattr(self.street_surface, "grade_offset", None))
             self.navigation = Navigation(engine, self.terrain, self.graph, self.street_surface)
         self.surface = self.terrain if self.street_surface is None else self.street_surface
+        self._contact = ContactWorker(self.terrain, self.street_surface) if surface_factory is None else None
+        self._contact_generation = 0
+        self._pending_place = None
+        self._pending_descent = False
+        self.contact_status = "ready"
+        self.contact_version = None
         self.street_streamer = None
         self._street_staging = None
         self.nav_panel = self.nav_text = self.nav_cross = None
@@ -100,10 +105,16 @@ class StreamApp:
             if spawn is not None:
                 (x, z), (dx, dz) = spawn
                 heading = math.atan2(dz, dx)
-        state = CarState(x, z, heading, 0.0, float(self.surface.height(x, z)))
-        self.driven = Driven(handling.spec_for(self.model.params, "moderno"), state, self.surface)
-        self.car = self.driven.state
-        self.handles = spawn_car(engine, self.model)
+        self.spec = handling.spec_for(self.model.params, "moderno")
+        self.car = CarState(x, z, heading, 0.0, 0.0)
+        self.driven = self.handles = None
+        if self._contact is None:
+            self.car.y = float(self.surface.height(x, z))
+            self.driven = Driven(self.spec, self.car, self.surface)
+            self.car = self.driven.state
+            self.handles = spawn_car(engine, self.model)
+        else:
+            self._queue_place(x, z, heading, None)
         self.driver = Driver()
         self.autopilot = None
         self.rig = None
@@ -122,9 +133,7 @@ class StreamApp:
         self.fps = 0.0
         self._frame = 0
         # the camera starts where the car is, so the first frame does not look at the origin
-        _, self.eye, self.target = chase(None, self.car, 0.0, self.surface)
-        if self.mode == "drive" and self._contact_warmup is not None:
-            self._contact_warmup.focus(x, z)
+        _, self.eye, self.target = chase(None, self.car, 0.0, self.surface if self.driven else None)
         self._place_camera(self.eye, self.target, FAR_DRIVE)
         engine.on("startup")(self._started)
         engine.on("teleport")(self._teleport_event)
@@ -196,11 +205,11 @@ class StreamApp:
         if self.layers.enabled(TERRAIN) and self._sea_warmup is not None:
             a, b = math.floor(x / SEA_OPENING_CELL), math.floor(z / SEA_OPENING_CELL)
             if self._sea_cell != (a, b):
-                self._sea_cell = (a, b)
-                opening = self._sea_opening_at(a, b)
-                if not opening.is_empty or self._sea_has_opening:
-                    self._show_sea(opening)
-            self._sea_warmup.focus(x, z)
+                opening = self._sea_warmup.focus(x, z)
+                if opening is not None:
+                    self._sea_cell = (a, b)
+                    if not opening.is_empty or self._sea_has_opening:
+                        self._show_sea(opening)
         if self.street_streamer is not None:
             from contravia.stream.street_map import map_style
 
@@ -292,7 +301,8 @@ class StreamApp:
 
     def waiting(self) -> bool:
         """Whether the camera's nodes or trees are still building."""
-        return (self._street_staging is not None
+        return ((self.mode == "drive" and self.contact_status != "ready")
+                or self._street_staging is not None
                 or any(s is not None and not s.settled for s in (self.streamer, self.street_streamer))
                 or bool(self.forest.waiting()))
 
@@ -314,6 +324,8 @@ class StreamApp:
                 self._toggle_layer(number)
         if inp.just_pressed("m"):
             self._toggle_map()
+        if self._pending_descent:
+            self._fly_down()
         if self.flight is not None:
             self._flight_frame(dt)
         elif self.mode == "map":
@@ -337,6 +349,23 @@ class StreamApp:
     def _drive_frame(self, dt: float) -> None:
         from manifoldx.modeling.assets.car import place_car
 
+        if self._pending_place is not None:
+            x, z, yaw, near = self._pending_place
+            surface = self._resident(x, z, yaw)
+            if surface is None:
+                self._focus(x, z, 0.0)
+                return
+            self._pending_place = None
+            self._finish_place(x, z, yaw, near, surface)
+        velocity = self.driven.fleet.velocity[0]
+        travel = math.hypot(float(velocity[0]), float(velocity[2])) * dt + 1.0
+        surface = self._resident(self.car.x, self.car.z, self.car.yaw, self.car.speed, travel)
+        if surface is None:
+            self.driven.substeps = 0
+            self._focus(self.car.x, self.car.z, self.car.y)
+            return
+        if self._contact is not None:
+            self.driven.ground = SurfaceGround(surface)
         inp = self.engine.input
         if self.autopilot is not None:
             from contravia.bench import autopilot
@@ -351,14 +380,12 @@ class StreamApp:
                                           inp.is_pressed("ArrowDown") or inp.is_pressed("s"),
                                           inp.is_pressed("Space"), dt)
         if inp.just_pressed("r"):  # right the car where it stands
-            y = float(self.surface.height(self.car.x, self.car.z, near=self.car.y))
+            y = float(surface.height(self.car.x, self.car.z, near=self.car.y))
             self.driven.place(self.car.x, self.car.z, self.car.yaw, y)
             self.car = self.driven.state
-        if self._contact_warmup is not None:
-            self._contact_warmup.focus(self.car.x, self.car.z)
         self.car = self.driven.step(controls, dt, np.zeros((0, 2, 2), np.float32))
         place_car(self.handles, self.model, **self.driven.pose())
-        self.rig, self.eye, self.target = chase(self.rig, self.driven.seen(), dt, self.surface)
+        self.rig, self.eye, self.target = chase(self.rig, self.driven.seen(), dt, surface)
         self._place_camera(self.eye, self.target, FAR_DRIVE)
         self.engine.camera.vertical_scale = 1.0
         self._focus(self.car.x, self.car.z, self.car.y)
@@ -429,8 +456,14 @@ class StreamApp:
         """Leave the map for the ground under its centre: the camera descends and the car goes down on landing."""
         x, z = self.map.x, self.map.z
         yaw = -math.pi / 2 - self.map.yaw
-        car = CarState(x, z, yaw, 0.0, float(self.surface.height(x, z)))
-        _, eye, target = chase(None, car, 0.0, self.surface)
+        self._pending_place = None
+        surface = self._resident(x, z, yaw)
+        if surface is None:
+            self._pending_descent = True
+            return
+        self._pending_descent = False
+        car = CarState(x, z, yaw, 0.0, float(surface.height(x, z)))
+        _, eye, target = chase(None, car, 0.0, surface)
         self.flight = flight.down(mapview.pose(self.map), (eye, target), (x, z))
         self._yaw = yaw
         self.mode = "drive"
@@ -445,7 +478,14 @@ class StreamApp:
                                   all(s is None or s.settled for s in (self.streamer, self.street_streamer)))
         self.flight = flight.step(f, dt, ready=ready)
         eye, target = self.flight.pose(end)
-        eye[1] = max(float(eye[1]), float(self.surface.height(eye[0], eye[2])) + 1.5)
+        if self._contact is None:
+            surface = self.surface
+        else:
+            snapshot = self._contact.snapshot
+            surface = (ResidentContact(self.terrain, snapshot, self.street_surface is not None)
+                       if snapshot.covers(eye[0], eye[2], 0.0) else None)
+        if surface is not None:
+            eye[1] = max(float(eye[1]), float(surface.height(eye[0], eye[2])) + 1.5)
         view = flight.view((eye, target))
         far, _ = mapview.far_and_fog(view)
         self._place_camera(eye, target, max(far, FAR_DRIVE))
@@ -457,7 +497,11 @@ class StreamApp:
                 self.flight = None
             else:
                 dest, self.flight = self.flight.dest, None
-                self._place_car(dest[0], dest[1], self._yaw, reset=False)
+                resident = self._resident(*dest, self._yaw)
+                if resident is None:
+                    self._queue_place(*dest, self._yaw, None)
+                else:
+                    self._finish_place(*dest, self._yaw, None, resident)
                 self._publish()
 
     def _drop_car(self) -> None:
@@ -466,18 +510,48 @@ class StreamApp:
 
     def _place_car(self, x: float, z: float, yaw: float, near=None, *, reset=True) -> None:
         """Stand the car on the decoded ground at (x, z) and let the chase camera start from there."""
-        from manifoldx.modeling.assets.car import place_car
+        if reset:
+            self._reset_location()
+        if self._contact is None:
+            self._finish_place(x, z, yaw, near, self.surface)
+        else:
+            self._queue_place(x, z, yaw, near)
 
-        y = float(self.surface.height(x, z, near=near))
-        self.driven.place(x, z, yaw, y)
+    def _queue_place(self, x, z, yaw, near):
+        self._contact_generation += 1
+        self._pending_place = (x, z, yaw, near)
+        self._resident(x, z, yaw)
+
+    def _resident(self, x, z, yaw, speed=0.0, travel=0.0):
+        if self._contact is None:
+            return self.surface
+        radius = CONTACT_RADIUS + travel
+        generation = self._contact_generation
+        self._contact.focus(generation, x, z, yaw, speed, radius)
+        snapshot = self._contact.snapshot
+        if snapshot.generation != generation or not snapshot.covers(x, z, radius):
+            self.contact_status = snapshot.error or "loading contact"
+            self.contact_version = None
+            return None
+        self.contact_status = "ready"
+        self.contact_version = snapshot.version
+        return ResidentContact(self.terrain, snapshot, self.street_surface is not None)
+
+    def _finish_place(self, x, z, yaw, near, surface):
+        from manifoldx.modeling.assets.car import place_car, spawn_car
+
+        y = float(surface.height(x, z, near=near))
+        if self.driven is None:
+            self.driven = Driven(self.spec, CarState(x, z, yaw, 0.0, y), surface)
+            self.handles = spawn_car(self.engine, self.model)
+        else:
+            if self._contact is not None:
+                self.driven.ground = SurfaceGround(surface)
+            self.driven.place(x, z, yaw, y)
         self.car = self.driven.state
         place_car(self.handles, self.model, **self.driven.pose())
         self.rig = None
-        _, self.eye, self.target = chase(None, self.car, 0.0, self.surface)
-        if self._contact_warmup is not None:
-            self._contact_warmup.focus(x, z)
-        if reset:
-            self._reset_location()
+        _, self.eye, self.target = chase(None, self.car, 0.0, surface)
         self.engine.state.teleport = {"to": [x, z], "error": None}
 
     def _reset_location(self):
@@ -517,9 +591,14 @@ class StreamApp:
         else:
             x, z = float(payload["x"]), float(payload["z"])
         self.flight = None
+        self._pending_descent = False
         altitude = payload.get("altitude", payload.get("height"))
         if altitude is not None and float(altitude) > 100.0:
             self.mode = "map"
+            self._pending_place = None
+            if self._contact is not None:
+                self._contact_generation += 1
+                self._contact.cancel()
             self.map = mapview.MapCam(x, z, float(altitude), 0.0)
             self._reset_location()
         else:
@@ -583,7 +662,7 @@ class StreamApp:
                  f"{nature['trees']} árboles · {nature['mangroves']} mangles · {nature['grass']} matas",
                  f"LOD {' / '.join(map(str, nature['lod']))} · {nature['leaves']} grupos de hojas · {nature['waiting']} pendientes",
                  f"{sum(self.street_streamer.visible_levels().values()) if self.street_streamer else 0} street nodes",
-                 "layers"]
+                 self.contact_status if self.contact_status != "ready" else "layers"]
         for number, row in enumerate(self.layers.state(), 1):
             lines.append(f"  {number} {row['name']:<10} {'on ' if row['on'] else 'off'} {row['ms']:6.2f} ms")
         for text, line in zip(self.overlay, lines, strict=False):
@@ -602,6 +681,7 @@ class StreamApp:
             "nodes": len(drawn), "by_level": {str(k): v for k, v in sorted(by_level.items())},
             "streets": {"available": self.graph is not None, "nodes": sum(street_levels.values()),
                         "by_level": {str(k): v for k, v in sorted(street_levels.items())}},
+            "contact": self.contact_status, "contact_version": self.contact_version,
             "gps": None if self.navigation is None else self.navigation.state(),
             "layers": self.layers.state(), "nature": self.forest.counts(), "waiting": self.waiting(),
             "flight": None if self.flight is None else {
@@ -634,8 +714,8 @@ class StreamApp:
         self.forest.close()
         if self._sea_warmup is not None:
             self._sea_warmup.close()
-        if self._contact_warmup is not None:
-            self._contact_warmup.close()
+        if self._contact is not None:
+            self._contact.close()
         self.terrain.close()
 
 
