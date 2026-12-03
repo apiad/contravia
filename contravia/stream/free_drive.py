@@ -167,6 +167,7 @@ class FreeDriveApp(StreamApp):
         self.curtain = self._curtain_panel = self.pending = None
         self.family, self.photo, self.area, self.km = "moderno", None, "", 0.0
         self.in_drive = False
+        self._land_car = False
         self.display = StreetDisplay(self.graph)
         self._display_result = None
         self._labels_key, self._labels = None, []
@@ -227,21 +228,18 @@ class FreeDriveApp(StreamApp):
             self.menu.screens["map"].key("back")
             return True
         if inp.just_pressed("t"):
-            self.flight = None
+            self.menu.show(None)
+            self._land_car = True
             if self.in_drive:
-                self._drop_car()
                 self._session += 1
+                self.gps_clear()
                 self._clear_location_hud()
-                self.menu.resume()
-                self._still_view()
+                self._fly_down(start=(self.eye.copy(), self.target.copy()))
+                self.resume()
             else:
-                setup = self.menu.free.start()
-                setup["at"] = (self.map.x, self.map.z)
-                yaw = -math.pi / 2 - self.map.yaw
                 self.menu.chosen = self.menu.free["vehicle"].value
-                self.menu.show(None)
-                self.map, self.mode = None, "menu"
-                self.start(setup, self.menu.chosen, yaw=yaw)
+                self.mode, self.flight = "menu", None
+                self.start(self.menu.free.start(), self.menu.chosen, from_map=True)
             return True
         if inp.just_pressed("p"):
             self.menu.screens["map"].key("enter")
@@ -258,6 +256,7 @@ class FreeDriveApp(StreamApp):
                 self.map = mapview.MapCam(self.car.x, self.car.z, MAP_TOP, 0.0)
 
     def return_from_map(self, paused):
+        self._land_car = False
         # Start from the displayed pose even when the climb is interrupted.
         _, eye, target = chase(None, self.car, 0.0, self.surface)
         self.flight = flight.down((self.eye.copy(), self.target.copy()), (eye, target),
@@ -289,21 +288,23 @@ class FreeDriveApp(StreamApp):
         self.drop_curtain()
 
     def drop_curtain(self):
-        if self.pending is not None:
+        if self.pending is not None and self.pending[2] is not None:
             self.pending[2].cancel()
         self.curtain, self.pending = None, None
         if self._curtain_panel is not None:
             self._curtain_panel.show(0.0)
 
-    def start(self, setup, design, *, yaw=None):
+    def start(self, setup, design, *, from_map=False):
         self._session += 1
-        self.curtain = curtain.Curtain(perf_counter())
-        self._curtain_panel.show(1.0)
-        self.pending = setup, design, self.display.worker.submit(self._spawn, setup["at"], yaw)
+        if from_map:
+            # Keep displaying the map while the selected vehicle is being prepared.
+            self.pending = setup, design, None
+        else:
+            self.curtain = curtain.Curtain(perf_counter())
+            self._curtain_panel.show(1.0)
+            self.pending = setup, design, self.display.worker.submit(self._spawn, setup["at"])
 
-    def _spawn(self, at, yaw=None):
-        if yaw is not None:
-            return at, (math.cos(yaw), math.sin(yaw))
+    def _spawn(self, at):
         if at is None and self.graph is not None:
             for ref in self._rng.sample(range(1, len(self.graph.edges) + 1), min(20, len(self.graph.edges))):
                 curve = self.graph.alignment(ref)
@@ -330,11 +331,18 @@ class FreeDriveApp(StreamApp):
 
     def _finish_start(self):
         setup, design, spawn = self.pending
-        if not spawn.done() or (design is not None and self.menu.builder.want(design) is None):
+        if spawn is not None and not spawn.done():
             return
+        if design is not None and self.menu.builder.want(design) is None:
+            return
+        start_pose = (self.eye.copy(), self.target.copy()) if spawn is None else None
         self.menu._put(design)
-        (x, z), (dx, dz) = spawn.result()
-        self._place_car(float(x), float(z), math.atan2(dz, dx))
+        if spawn is None:
+            self._fly_down(start=start_pose)
+            self.clock.resume()
+        else:
+            (x, z), (dx, dz) = spawn.result()
+            self._place_car(float(x), float(z), math.atan2(dz, dx))
         self.km = 0.0
         self.clock.set(parse_at(setup["when"]), setup["warp"])
         self.mode, self.in_drive, self.pending = "drive", True, None
@@ -351,7 +359,7 @@ class FreeDriveApp(StreamApp):
 
     def _step_view(self, dt):
         if self.flight is not None and self.map is None:
-            self._flight_frame(dt, move_car=False)
+            self._flight_frame(dt, move_car=self._land_car)
             return
         previous = self.mode
         self.menu.update(None, dt)
@@ -360,12 +368,14 @@ class FreeDriveApp(StreamApp):
             if previous == self.mode == "map":
                 self._map_frame(dt)
             if self.flight is not None:
-                self._flight_frame(dt, move_car=False)
+                self._flight_frame(dt, move_car=self._land_car)
             return
         if self.mode != previous and self.mode != "drive":
             return
         if self.pending is not None:
             self._finish_start()
+            if self.flight is not None:
+                return
         if self.mode == "drive":
             if self.curtain is None and previous == "drive":
                 x, z = self.car.x, self.car.z
