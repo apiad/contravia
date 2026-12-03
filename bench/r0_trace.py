@@ -407,6 +407,7 @@ def replay(args):
 
             targets.extend([
                 ("contact_tile_build", entry.ContactWorker._build),
+                ("contact_snapshot_build", entry.ContactWorker._make_snapshot),
                 ("contact_consume", app._resident),
                 ("contact_height", ResidentContact.height),
                 ("contact_roof", ResidentContact.roof),
@@ -460,7 +461,7 @@ def replay(args):
         if worker is not None:
             snapshot = worker.snapshot
             contact_trace.append([index + 1, time.perf_counter_ns(), status, snapshot.generation,
-                                  snapshot.version, len(snapshot.tiles), snapshot.error, app.contact_version])
+                                  snapshot.version, snapshot.tile_count, snapshot.error, app.contact_version])
         if first_ready is None and not is_map and status == "ready":
             first_ready = index + 1
         if crossing and app.autopilot is not None and index >= drive_start:
@@ -512,8 +513,14 @@ def replay(args):
         verify_light(desktop, light, args)
         if getattr(app, "_contact", None) is not None:
             contact_builders = ("contact_road_build", "contact_triangle_build", "contact_roof_candidates",
-                                "contact_tile_build")
+                                "contact_tile_build", "contact_snapshot_build")
             contact_waits = ("contact_condition_wait", "contact_thread_join")
+            if not any(row.get("contact_height", [0])[0] for row in light.rows[1:]):
+                raise RuntimeError("replay did not exercise resident wheel height")
+            if args.scenario in ("quinta-east", "quinta-west") and not any(
+                row.get("contact_roof", [0])[0] for row in light.rows[1:]
+            ):
+                raise RuntimeError("tunnel replay did not exercise resident roof lookup")
             assert not any(row.get(name, [0])[0] for row in light.rows[1:]
                            for name in (*contact_builders, *contact_waits, "ground_window"))
     if getattr(app, "_contact", None) is not None and args.scenario in ("cold-miss", "backlog"):

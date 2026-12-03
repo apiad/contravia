@@ -482,7 +482,7 @@ class StreamApp:
             surface = self.surface
         else:
             snapshot = self._contact.snapshot
-            surface = (ResidentContact(self.terrain, snapshot, self.street_surface is not None)
+            surface = (ResidentContact(snapshot)
                        if snapshot.covers(eye[0], eye[2], 0.0) else None)
         if surface is not None:
             eye[1] = max(float(eye[1]), float(surface.height(eye[0], eye[2])) + 1.5)
@@ -535,7 +535,7 @@ class StreamApp:
             return None
         self.contact_status = "ready"
         self.contact_version = snapshot.version
-        return ResidentContact(self.terrain, snapshot, self.street_surface is not None)
+        return ResidentContact(snapshot)
 
     def _finish_place(self, x, z, yaw, near, surface):
         from manifoldx.modeling.assets.car import place_car, spawn_car
