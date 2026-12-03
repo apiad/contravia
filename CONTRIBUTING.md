@@ -4,18 +4,16 @@ Thank you for helping. Bug reports, fixes, buildings, cars, missions and data ar
 
 ## What your contribution is licensed under
 
-Contravía has four layers, each with its own licence (`REUSE.toml` maps every path to one):
+The sandbox includes the whole island, all mechanics and every sandbox activity. Use the licence for each contribution:
 
-| Layer | Licence | Where |
-|-------|---------|-------|
-| Code | GPL-3.0-or-later | `contravia/`, `havana/`, `tests/`, `packaging/` and the build files |
-| Map data | ODbL-1.0 | `data/`, `contravia/places.json`, `contravia/towns.json` |
-| Core assets and docs | CC-BY-NC-SA-4.0 | `assets/`, `branding/`, `docs/`, `know-how/` |
-| Paid extras (mods and assets, never mechanics or essential content) | all rights reserved | not in this repository |
+| Contribution | Licence |
+|---|---|
+| Code, including a mechanic first used by a campaign mission | GPL-3.0-or-later |
+| Original sandbox assets and project-owned landmark geometry | CC-BY-SA-4.0 |
+| Geographic inputs and derived layers | Record the source, attribution and applicable terms. OSM-derived databases use ODbL-1.0. |
+| Fonts, reference materials, documentation and branding | Follow the specific notices in `REUSE.toml` and the trademark policy. |
 
-Inbound equals outbound: what you send comes in under the licence of the path it touches. There is no contributor
-licence agreement. Fonts keep their own licence (OFL-1.1), and `uvx reuse lint` checks every path in CI, so a new
-top-level path needs a block in `REUSE.toml`.
+The optional commercial campaign is distributed separately. Keep its original scripts, narrative characters, dialogue, scenes and recordings in its own pack and obtain the necessary rights from authors and performers. Published material retains its prior grants. Inbound equals outbound. New paths need an accurate REUSE annotation and there is no contributor licence agreement.
 
 Fixes to streets, buildings or places belong in [OpenStreetMap](https://www.openstreetmap.org) itself: the game
 rebuilds Cuba from it, and every map that uses OSM gets the fix.
@@ -71,9 +69,4 @@ By making a contribution to this project, I certify that:
 
 ## En español
 
-Contravía tiene cuatro capas con su licencia cada una: el código (GPLv3 o posterior), los datos del mapa (ODbL), el
-arte, la música, la historia y la documentación (CC BY-NC-SA 4.0) y los extras de pago (mods y assets, nunca mecánicas ni contenido esencial), que no están en este
-repositorio. Lo que envías entra con la licencia de la ruta que toca, sin firmar ningún acuerdo aparte. Los arreglos
-de calles y edificios van a OpenStreetMap. Lo que entra al repositorio es del juego común y gratis para todos; lo que
-distribuyes aparte es un mod, sigue siendo tuyo y `MODS.md` dice cómo puedes venderlo. Firma cada commit con
-`git commit -s`.
+El sandbox será siempre gratis en toda Cuba, con todas sus mecánicas y actividades. El código usa GPL-3.0-or-later y los recursos originales del sandbox usan CC BY-SA 4.0. Los datos y las capas derivadas llevan los créditos y las condiciones de cada fuente. La campaña comercial se distribuye aparte con su guion, personajes, escenas y voces grabadas. Cada aporte entra con la licencia de su ruta. Firma cada commit con `git commit -s`.
