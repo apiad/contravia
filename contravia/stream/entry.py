@@ -397,7 +397,7 @@ class StreamApp:
             move /= np.linalg.norm(move)
             self.map = mapview.MapCam(self.map.x + move[0] * step, self.map.z + move[1] * step,
                                       self.map.h, self.map.yaw)
-        if self._map_actions(inp):
+        if self._map_actions(inp) or self.flight is not None:
             return
         eye, target = mapview.pose(self.map)
         far, _ = mapview.far_and_fog(self.map)
@@ -447,7 +447,7 @@ class StreamApp:
         self.map = None
         self._publish()
 
-    def _flight_frame(self, dt: float) -> None:
+    def _flight_frame(self, dt: float, *, move_car=True) -> None:
         """This frame's pose on the flight; a descent slows while the ground under it is still building."""
         f = self.flight
         end = mapview.pose(self.map) if f.dest is None and self.map is not None else None
@@ -467,7 +467,8 @@ class StreamApp:
                 self.flight = None
             else:
                 dest, self.flight = self.flight.dest, None
-                self._place_car(dest[0], dest[1], self._yaw, reset=False)
+                if move_car:
+                    self._place_car(dest[0], dest[1], self._yaw, reset=False)
                 self._publish()
 
     def _drop_car(self) -> None:
