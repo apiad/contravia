@@ -202,10 +202,12 @@ class LightTrace:
         _, frame, start_wall, start_cpu, child_cpu = self.stack[index]
         del self.stack[index:]
         name = self.targets[code]
-        if name == "condition_wait" and any(
-            self.targets[parent[0]] == "control_wait" for parent in self.stack
-        ):
-            name = "control_condition_wait"
+        if name in ("condition_wait", "thread_join"):
+            parents = {self.targets[parent[0]] for parent in self.stack}
+            if name == "condition_wait" and "control_wait" in parents:
+                name = "control_condition_wait"
+            elif parents & {"contact_consume", "contact_height", "contact_roof"}:
+                name = f"contact_{name}"
         wall = time.perf_counter_ns() - start_wall
         cpu = time.thread_time_ns() - start_cpu
         if self.stack:
@@ -401,7 +403,14 @@ def replay(args):
             ("ground_window", Store.window),
         ])
         if hasattr(entry, "ContactWorker"):
-            targets.append(("contact_tile_build", entry.ContactWorker._build))
+            from contravia.stream.contact import ResidentContact
+
+            targets.extend([
+                ("contact_tile_build", entry.ContactWorker._build),
+                ("contact_consume", app._resident),
+                ("contact_height", ResidentContact.height),
+                ("contact_roof", ResidentContact.roof),
+            ])
         for cls in (streaming.QuadStreamer, streaming.Streamer):
             for name in ("_collect_publications", "_retire_held_version", "_destroy", "close"):
                 if fn := getattr(cls, name, None):
@@ -494,7 +503,15 @@ def replay(args):
         if getattr(app, "_contact", None) is not None:
             contact_builders = ("contact_road_build", "contact_triangle_build", "contact_roof_candidates",
                                 "contact_tile_build")
-            assert not any(row.get(name, [0])[0] for row in light.rows[1:] for name in contact_builders)
+            contact_waits = ("contact_condition_wait", "contact_thread_join")
+            assert not any(row.get(name, [0])[0] for row in light.rows[1:]
+                           for name in (*contact_builders, *contact_waits, "ground_window"))
+    if getattr(app, "_contact", None) is not None and args.scenario in ("cold-miss", "backlog"):
+        latest_generation = contact_trace[-1][3]
+        waiting = [row for row in contact_trace if row[3] == latest_generation and row[2] == "loading contact"]
+        if not waiting or not any(row[3] == latest_generation and row[2] == "ready" and row[0] > waiting[0][0]
+                                  for row in contact_trace):
+            raise RuntimeError("forced contact miss did not gate driving and recover within the capture")
     if crossing:
         if not crossing_trace or crossing_trace[-1][1] < max(structure_span[1], route_line.length - 4):
             raise RuntimeError(f"incomplete crossing: {crossing_trace[-1:]}")
@@ -523,6 +540,8 @@ def replay(args):
     record = {
         "schema": 2, "game_reference": GAME_REFERENCE, "engine_reference": ENGINE_REFERENCE,
         "checkout": git, "engine_binary_sha256": native_hash, "pack_sha256": inputs,
+        "replay_sha256": sha256(Path(__file__)),
+        "driver_sha256": sha256(Path(__file__).with_name("r1_driver.py")) if crossing else None,
         "scenario": args.scenario, "mode": args.mode, "warmup_frames": args.warmup,
         "simulation_hz": 30, "python": sys.version, "main_tid": threading.get_native_id(),
         "contact_delay_ms": args.contact_delay_ms, "first_ready": first_ready,

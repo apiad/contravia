@@ -81,8 +81,9 @@ camera and vehicle position through the structure.
 
 Use `cold-miss` for a teleport into an empty resident generation and `backlog`
 for delayed renderer builds with early throttle. Run both with `light --frames
-240 --warmup 60 --contact-delay-ms 250`. The delay applies only to the R1 worker,
+1600 --warmup 500 --contact-delay-ms 250`. The delay applies only to the R1 worker,
 when available. The frame probe counts triangle preparation, roof candidate
-collection and terrain window reads on the consumer. The contact trace reports
+collection and terrain window reads on the consumer. It separately counts waits
+under the contact lookup and coverage gate. The contact trace reports
 the frame-boundary snapshot and the version selected for driving. Keep the
 positive and negative R0 controls in the same capture set.
