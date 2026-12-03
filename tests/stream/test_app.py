@@ -216,10 +216,26 @@ def test_player_menu_starts_pauses_and_restarts_the_same_stream(tmp_path, monkey
         assert (app.car.x, app.car.z, app.car.yaw) == pose
         press("Escape")
         assert app.menu.current is None and app.mode == "drive"
-        press("m")
-        assert app.menu.current == "map"
+        low = app.eye[1]
         pose = (app.car.x, app.car.z, app.car.yaw)
+        press("m")
+        assert app.menu.current == "map" and app.flight is not None
+        def flight_heights():
+            heights = []
+            for _ in range(160):
+                engine.render_frame(dt=1 / 30)
+                heights.append(app.eye[1])
+                if app.flight is None:
+                    return heights
+            pytest.fail("camera flight did not finish")
+        up = flight_heights()
+        press("ArrowRight")
+        assert app.map.x != pose[0]
         press("Escape")
+        down = flight_heights()
+        assert sum(low + 2 < h < up[-1] - 2 for h in up) > 5
+        assert sum(low + 2 < h < up[-1] - 2 for h in down) > 5
+        assert down[-1] == pytest.approx(low, abs=1)
         assert (app.car.x, app.car.z, app.car.yaw) == pose
         press("Escape")
         press("ArrowUp")

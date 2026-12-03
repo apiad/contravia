@@ -7,7 +7,8 @@ from typing import ClassVar
 
 import numpy as np
 
-from contravia import album, collect, curtain, mapview, ui
+from contravia import album, collect, curtain, flight, mapview, ui
+from contravia.camera import chase
 from contravia.car import CarState, Driven
 from contravia.clock import Clock, parse_at
 from contravia.hud import MARGIN, MINIMAP_LOW, MINIMAP_SHOWN, Hud
@@ -85,12 +86,8 @@ class StreamMap(Screen):
 
     def key(self, key):
         if key == "back":
-            if self.back_to_pause:
-                self.menu.game.map = None
-                self.menu.game._still_view()
-                self.menu.show("pause")
-            elif self.menu.game.in_drive:
-                self.menu.resume()
+            if self.menu.game.in_drive:
+                self.menu.game.return_from_map(self.back_to_pause)
             else:
                 self.menu.to_menu()
         elif key == "enter":
@@ -230,6 +227,7 @@ class FreeDriveApp(StreamApp):
             self.menu.screens["map"].key("back")
             return True
         if inp.just_pressed("t"):
+            self.flight = None
             if self.in_drive:
                 self._drop_car()
                 self._session += 1
@@ -254,7 +252,21 @@ class FreeDriveApp(StreamApp):
     def open_map(self):
         self.clock.pause()
         if self.map is None:
-            self.map = mapview.MapCam(self.car.x, self.car.z, MAP_TOP, 0.0)
+            if self.in_drive:
+                self._fly_up()
+            else:
+                self.map = mapview.MapCam(self.car.x, self.car.z, MAP_TOP, 0.0)
+
+    def return_from_map(self, paused):
+        # Start from the displayed pose even when the climb is interrupted.
+        _, eye, target = chase(None, self.car, 0.0, self.surface)
+        self.flight = flight.down((self.eye.copy(), self.target.copy()), (eye, target),
+                                  (self.car.x, self.car.z))
+        if paused:
+            self.map = None
+            self.menu.show("pause")
+        else:
+            self.menu.resume()
 
     def open_garage(self):
         self.mode = "garage"
@@ -338,9 +350,18 @@ class FreeDriveApp(StreamApp):
         self.hud.disc_image.svg = EMPTY_MAP
 
     def _step_view(self, dt):
+        if self.flight is not None and self.map is None:
+            self._flight_frame(dt, move_car=False)
+            return
         previous = self.mode
         self.menu.update(None, dt)
-        self.hud.show(self.mode == "drive" and self.curtain is None)
+        self.hud.show(self.mode == "drive" and self.curtain is None and self.flight is None)
+        if self.flight is not None:
+            if previous == self.mode == "map":
+                self._map_frame(dt)
+            if self.flight is not None:
+                self._flight_frame(dt, move_car=False)
+            return
         if self.mode != previous and self.mode != "drive":
             return
         if self.pending is not None:
@@ -367,8 +388,6 @@ class FreeDriveApp(StreamApp):
                 self._curtain_panel.show(1.0)
 
     def _still_view(self):
-        from contravia.camera import chase
-
         self.rig, eye, target = chase(None, self.car, 0.0, self.surface)
         self._place_camera(eye, target, FAR_DRIVE)
         self.engine.camera.vertical_scale = 1.0
