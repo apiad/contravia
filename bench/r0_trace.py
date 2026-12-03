@@ -1,6 +1,8 @@
 """Measure the pinned native desktop renderer with a deterministic streaming replay."""
 
 import argparse
+from concurrent.futures import Future, ThreadPoolExecutor
+from contextlib import contextmanager
 import gzip
 import hashlib
 import json
@@ -145,6 +147,128 @@ class FrameTrace:
             engine._world._loop = loop
 
 
+
+# Start/end points resolved from the prior audit routes on the pinned CTG.
+ROADS = {
+    "contact": ((-3670.424081549219, 1376.1296674888138),
+                (-3734.2298966706517, 1371.1672148721343)),
+    "bridge": ((-4965.03406588093, 1762.4950031136038),
+               (-5023.645, 1987.3099999999997)),
+}
+
+
+class LightTrace:
+    """Observe selected Python code objects and retain main-thread aggregates."""
+
+    def __init__(self, targets):
+        self.targets = {fn.__code__: name for name, fn in targets}
+        self.thread = threading.get_native_id()
+        self.frame = 0
+        self.rows = [{}]
+        self.stack = []
+        self.cpu_ticks = []
+
+    def start(self, code, _offset):
+        if threading.get_native_id() != self.thread:
+            return
+        name = self.targets[code]
+        if name == "begin":
+            self.frame += 1
+            self.rows.append({})
+            self.cpu_ticks.append(time.thread_time_ns())
+        elif name == "close":
+            self.frame = 0
+        self.stack.append([code, self.frame, time.perf_counter_ns(), time.thread_time_ns(), 0])
+
+    def finish(self, code, _offset, _value):
+        if threading.get_native_id() != self.thread or not self.stack:
+            return
+        # A tracked child that raised has no PY_RETURN. Discard its
+        # incomplete span when its nearest tracked caller returns.
+        for index in range(len(self.stack) - 1, -1, -1):
+            if self.stack[index][0] is code:
+                break
+        else:
+            return
+        _, frame, start_wall, start_cpu, child_cpu = self.stack[index]
+        del self.stack[index:]
+        name = self.targets[code]
+        if name == "condition_wait" and any(
+            self.targets[parent[0]] == "control_wait" for parent in self.stack
+        ):
+            name = "control_condition_wait"
+        wall = time.perf_counter_ns() - start_wall
+        cpu = time.thread_time_ns() - start_cpu
+        if self.stack:
+            self.stack[-1][4] += cpu
+        totals = self.rows[frame].setdefault(name, [0, 0, 0, 0])
+        totals[0] += 1
+        totals[1] += wall
+        totals[2] += cpu
+        totals[3] += cpu - child_cpu
+
+    @contextmanager
+    def enabled(self):
+        monitor = sys.monitoring
+        tool = next((i for i in (3, 4) if monitor.get_tool(i) is None), None)
+        if tool is None:
+            raise RuntimeError("no free local monitoring tool ID")
+        monitor.use_tool_id(tool, "contravia-r0")
+        events = monitor.events
+        try:
+            monitor.register_callback(tool, events.PY_START, self.start)
+            monitor.register_callback(tool, events.PY_RETURN, self.finish)
+            # Unwind is a global event. A bounded replay fails on unexpected
+            # errors, so successful returns are the only light-mode spans.
+            for code in self.targets:
+                monitor.set_local_events(tool, code, events.PY_START | events.PY_RETURN)
+            yield
+        finally:
+            monitor.clear_tool_id(tool)
+            monitor.free_tool_id(tool)
+
+
+def physical_route(app, scenario):
+    """Use the archived endpoints against the verified graph."""
+    import numpy as np
+    import shapely
+    from contravia.stream.routing import Router
+
+    raw = Router(app.graph).route(*ROADS[scenario])
+    if raw is None:
+        raise RuntimeError(f"unreachable R0 route: {scenario}")
+    line = shapely.LineString(raw)
+    route = shapely.get_coordinates(
+        shapely.line_interpolate_point(line, np.linspace(0, line.length, round(line.length) + 1))
+    )
+    x, z = route[0]
+    dx, dz = route[1] - route[0]
+    app._place_car(x, z, math.atan2(dz, dx))
+    return route
+
+
+def verify_light(desktop, light, args):
+    probe = desktop["frame_probe"]
+    if [row[0] for row in probe["frames"]] != list(range(1, args.frames + 1)):
+        raise RuntimeError("native frame probe sequence mismatch")
+    if len(light.rows) != args.frames + 1:
+        raise RuntimeError("Python frame probe sequence mismatch")
+    scheduler = probe["sites"].index("Scheduler")
+    if args.mode in ("light-positive", "light-negative"):
+        positive = args.mode == "light-positive"
+        expected = 2 if positive else 1
+        if any(row[scheduler][0] != expected for _, row in probe["frames"]):
+            raise RuntimeError("native scheduler control count mismatch")
+        if any(row.get("control_callback", [0])[0] != int(positive) for row in light.rows[1:]):
+            raise RuntimeError("Python callback control count mismatch")
+        for row in light.rows[1:]:
+            waits = row.get("control_condition_wait", [0, 0])
+            if waits[0] != int(positive) or (positive and waits[1] <= 0):
+                raise RuntimeError("worker wait control count mismatch")
+            if row.get("control_wait", [0])[0] != 1:
+                raise RuntimeError("worker wait control did not execute")
+
+
 def sha256(path):
     with open(path, "rb") as source:
         return hashlib.file_digest(source, "sha256").hexdigest()
@@ -161,7 +285,7 @@ def replay(args):
     if select_core() != "rust":
         raise RuntimeError("R0 requires the native core")
 
-    from manifoldx import Engine, _core_native
+    from manifoldx import Engine, _core_native, streaming
     from contravia import mapview
     from contravia.stream import bench, entry
 
@@ -171,7 +295,21 @@ def replay(args):
     native_hash = sha256(_core_native.__file__)
     os.environ["MANIFOLDX_DESKTOP_FRAMES"] = str(args.frames)
     os.environ["MANIFOLDX_PRESENT"] = "immediate"
-    os.environ["MANIFOLDX_GPU_TIMINGS"] = "0" if args.mode == "baseline" else "1"
+    light_mode = args.mode.startswith("light")
+    os.environ["MANIFOLDX_GPU_TIMINGS"] = str(int(args.mode in ("gpu", "trace", "control", "light-gpu")))
+    if light_mode:
+        os.environ["MANIFOLDX_FRAME_PROBE"] = "1"
+    else:
+        os.environ.pop("MANIFOLDX_FRAME_PROBE", None)
+    if args.scenario == "backlog":
+        pack_cell = streaming._pack_native_cell
+
+        def delayed_cell(*values, **kwargs):
+            time.sleep(0.35)
+            return pack_cell(*values, **kwargs)
+
+        streaming._pack_native_cell = delayed_cell
+    setup_start = time.perf_counter_ns()
 
     engine = Engine("Contravia R0 replay", width=1920, height=1080)
     engine.background_color = (.42, .62, .82)
@@ -180,16 +318,53 @@ def replay(args):
     origin = (23.135, -82.36) if is_map else (23.1439, -82.3640)
     app = entry.StreamApp(engine, args.pack, at=origin, layers="all",
                           screen="map" if is_map else "drive", height=300000 if is_map else None)
-    if args.mode == "control":
+    if args.mode in ("control", "light-positive"):
         engine.system(positive_callback)
-    route = bench._route(app.car.x, app.car.z, 0, 300)
+    route = (physical_route(app, args.scenario) if args.scenario in ROADS
+             else bench._route(app.car.x, app.car.z, 0, 300))
+    pool = None
+    if args.mode == "light-positive":
+        pool = ThreadPoolExecutor(1)
+        pool.submit(lambda: None).result()
+    completed = Future()
+    completed.set_result(None)
+
+    def await_control():
+        # An already-complete future follows the same result path without
+        # entering Condition.wait. The positive one runs on the pool.
+        future = pool.submit(time.sleep, .002) if pool is not None else completed
+        future.result()
+
+    light = None
+    if light_mode:
+        targets = [
+            ("begin", engine._desktop_begin_frame), ("close", engine.close),
+            ("input", engine._pump_events), ("prepare", engine._desktop_finish_frame),
+            ("tick", app.frame), ("camera", app._place_camera),
+            ("game_publish", app._publish), ("app_close", app.close),
+            ("condition_wait", threading.Condition.wait), ("thread_join", threading.Thread.join),
+            ("future_result", Future.result), ("control_callback", positive_callback),
+            ("control_wait", await_control),
+        ]
+        for cls in (streaming.QuadStreamer, streaming.Streamer):
+            for name in ("_collect_publications", "_retire_held_version", "_destroy", "close"):
+                if fn := getattr(cls, name, None):
+                    targets.append((f"{cls.__name__}.{name}", fn))
+        light = LightTrace(targets)
+    setup_ns = time.perf_counter_ns() - setup_start
     trace = FrameTrace() if args.mode in ("trace", "control") else None
     samples = []
+    first_settled = None
+    first_moving = None
 
     @engine.on("frame")
     def replay_frame(event):
+        nonlocal first_settled, first_moving
         index = event["frame"]
-        if args.scenario == "urban" and index == args.warmup:
+        if args.mode in ("light-positive", "light-negative"):
+            await_control()
+        drive_start = min(args.warmup, 8) if args.scenario == "backlog" else args.warmup
+        if args.scenario in ("urban", "contact", "bridge", "backlog") and index == drive_start:
             app.autopilot = (route, 0)
         if args.scenario == "teleport" and index == args.warmup:
             engine.emit("teleport", {"lat": 20.02, "lon": -75.83})
@@ -197,10 +372,17 @@ def replay(args):
             fraction = (index - args.warmup) / max(1, args.frames - args.warmup - 1)
             height = 300000 * math.exp(math.log(220 / 300000) * (1 - abs(2 * fraction - 1)))
             app.map = mapview.MapCam(app.map.x, app.map.z, height, 0)
-        if trace is not None:
+        if light and first_moving is None and not is_map and abs(app.car.speed) > 0.1:
+            first_moving = index + 1
+        if light and first_settled is None and not is_map and not app.waiting():
+            first_settled = index + 1
+        if trace is not None or (light and index % 30 == 0):
             samples.append({
                 "frame": index + 1, "wall_ns": time.perf_counter_ns(), "waiting": app.waiting(),
                 "position": [app.car.x, app.car.z, app.car.y],
+                "substeps": app.driven.substeps,
+                "speed": app.car.speed,
+                "autopilot_index": app.autopilot[1] if app.autopilot else None,
                 "streams": {name: streamer.stats() for name, streamer in (
                     ("terrain", app.streamer), ("street", app.street_streamer),
                     ("staging", app._street_staging),
@@ -208,16 +390,25 @@ def replay(args):
             })
 
     started = time.perf_counter_ns()
-    if trace is None:
-        engine.run()
-    else:
-        trace.run(engine)
+    try:
+        if light:
+            with light.enabled():
+                engine.run()
+        elif trace is None:
+            engine.run()
+        else:
+            trace.run(engine)
+    finally:
+        if pool is not None:
+            pool.shutdown()
     elapsed_ns = time.perf_counter_ns() - started
     desktop = engine.desktop_report
     if desktop["presented"] != args.frames or any(
         tuple(row["physical_px"]) != (1920, 1080) for row in desktop["samples"]
     ):
         raise RuntimeError("replay did not present every frame at 1920×1080")
+    if light:
+        verify_light(desktop, light, args)
     native_metrics = []
     if trace is not None:
         if len(trace.frames) != args.frames or len(trace.native_metrics) != args.frames + 1:
@@ -239,10 +430,14 @@ def replay(args):
     git = subprocess.check_output(["git", "rev-parse", "HEAD"],
                                   cwd=Path(__file__).resolve().parents[1], text=True).strip()
     record = {
-        "schema": 1, "game_reference": GAME_REFERENCE, "engine_reference": ENGINE_REFERENCE,
+        "schema": 2, "game_reference": GAME_REFERENCE, "engine_reference": ENGINE_REFERENCE,
         "checkout": git, "engine_binary_sha256": native_hash, "pack_sha256": inputs,
         "scenario": args.scenario, "mode": args.mode, "warmup_frames": args.warmup,
         "simulation_hz": 30, "python": sys.version, "main_tid": threading.get_native_id(),
+        "setup_ns": setup_ns, "first_settled": first_settled, "first_moving": first_moving,
+        "light_python": light.rows if light else [],
+        "light_python_fields": ["calls", "wall_ns", "cpu_ns", "cpu_excluding_tracked_children_ns"],
+        "light_cpu_ticks_ns": light.cpu_ticks if light else [],
         "elapsed_ns": elapsed_ns, "desktop": desktop, "native_metrics": native_metrics,
         "game_samples": samples, "update_begin_ns": trace.frames if trace else [],
         "threads": trace.buffers if trace else {},
@@ -251,21 +446,23 @@ def replay(args):
     }
     with gzip.open(args.output, "wt", encoding="utf-8") as file:
         json.dump(record, file, separators=(",", ":"), allow_nan=False)
-    print(f"{desktop['presented']} frames, {len(native_metrics)} native update samples, "
+    measured = len(desktop.get("frame_probe", {}).get("frames", native_metrics))
+    print(f"{desktop['presented']} frames, {measured} native update samples, "
           f"{sum(len(thread['spans']) for thread in record['threads'].values())} spans")
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("pack", type=Path)
-    parser.add_argument("scenario", choices=("urban", "zoom", "teleport"))
-    parser.add_argument("mode", choices=("baseline", "gpu", "trace", "control"))
+    parser.add_argument("scenario", choices=("urban", "zoom", "teleport", "contact", "bridge", "backlog"))
+    parser.add_argument("mode", choices=("baseline", "gpu", "trace", "control", "light", "light-gpu",
+                                         "light-positive", "light-negative"))
     parser.add_argument("output", type=Path)
-    parser.add_argument("--frames", type=int, default=360)
+    parser.add_argument("--frames", type=int, default=720)
     parser.add_argument("--warmup", type=int, default=120)
     args = parser.parse_args()
-    if not 0 < args.warmup < args.frames <= 600:
-        parser.error("require 0 < warmup < frames <= 600")
+    if not 0 < args.warmup < args.frames <= 10000:
+        parser.error("require 0 < warmup < frames <= 10000")
     replay(args)
 
 
