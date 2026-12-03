@@ -320,7 +320,7 @@ prepare = [
 [package.metadata]
 requires-dist = [
     { name = "euterpe", git = "https://github.com/gia-uh/euterpe?rev=8c9b8f39428aa4d0e6fe2b1ab6641257ab70c512" },
-    { name = "manifold-gfx", extras = ["desktop", "svg", "audio"], git = "https://github.com/gia-uh/manifoldx?rev=8748f5151d35103e0148dbf0a9405c26943bc82a" },
+    { name = "manifold-gfx", extras = ["desktop", "svg", "audio"], git = "https://github.com/gia-uh/manifoldx?rev=9f4ab8e2bce99e545eb04373b9aba037be8a3503" },
     { name = "numpy" },
     { name = "pillow" },
     { name = "scipy" },
@@ -585,7 +585,7 @@ wheels = [
 [[package]]
 name = "manifold-gfx"
 version = "0.10.0"
-source = { git = "https://github.com/gia-uh/manifoldx?rev=8748f5151d35103e0148dbf0a9405c26943bc82a#8748f5151d35103e0148dbf0a9405c26943bc82a" }
+source = { git = "https://github.com/gia-uh/manifoldx?rev=9f4ab8e2bce99e545eb04373b9aba037be8a3503#9f4ab8e2bce99e545eb04373b9aba037be8a3503" }
 dependencies = [
     { name = "numpy" },
     { name = "rendercanvas" },
