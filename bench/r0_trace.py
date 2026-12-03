@@ -348,7 +348,18 @@ def replay(args):
 
         from r1_driver import drive
 
-        driving.autopilot = drive
+        if args.scenario == "almendares":
+            from contravia.car import Controls
+
+            def bridge_driver(state, path, index):
+                if app._frame < args.warmup:
+                    return Controls(0.0, 1.0, 0.0, True), index
+                return drive(state, path, index)
+
+            driving.autopilot = bridge_driver
+            app.autopilot = (route, 0)
+        else:
+            driving.autopilot = drive
         route_line = shapely.LineString(route)
         curve = app.graph.alignment(CROSSINGS[args.scenario])
         structure_span = sorted(route_line.project(shapely.Point(curve.position(s)))
@@ -414,6 +425,11 @@ def replay(args):
         drive_start = min(args.warmup, 8) if args.scenario == "backlog" else args.warmup
         if (crossing or args.scenario in ("urban", "contact", "bridge", "backlog")) and index == drive_start:
             app.autopilot = (route, 0)
+            if args.scenario == "almendares":
+                if app.driven is None or getattr(app, "contact_status", "ready") != "ready":
+                    raise RuntimeError("contact was unavailable at the bridge launch")
+                app.driven.launch(6.0)
+                app.car = app.driven.state
         if args.scenario in ("teleport", "cold-miss") and index == args.warmup:
             engine.emit("teleport", {"lat": 20.02, "lon": -75.83})
         if is_map and index >= args.warmup:
@@ -428,7 +444,7 @@ def replay(args):
                                   snapshot.version, len(snapshot.tiles), snapshot.error, app.contact_version])
         if first_ready is None and not is_map and status == "ready":
             first_ready = index + 1
-        if crossing and app.autopilot is not None:
+        if crossing and app.autopilot is not None and index >= drive_start:
             car = app.car
             point = shapely.Point(car.x, car.z)
             if app.driven is not None and status == "ready":

@@ -74,7 +74,8 @@ game SHA, native extension and pack hashes in the JSON. The crossing scenarios
 `quinta-east`, `quinta-west` and `almendares` use the archived approach and exit
 points on the verified graph. Each run checks the path spans the whole structure
 and the car reaches the exit within four metres of the route end, while staying
-within four metres of its centreline. Use `light --frames 1350 --warmup 150`. Compare
+within four metres of its centreline. The steep Almendares approach holds the
+brake during warmup and starts with 6 m/s forward speed. Use `light --frames 1350 --warmup 150`. Compare
 the crossing traces by simulated frame, checking the wheel heights, chase
 camera and vehicle position through the structure.
 
