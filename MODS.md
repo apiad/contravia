@@ -1,7 +1,7 @@
 # Contravía Mod Licence v1
 
 This licence is an additional permission the copyright holders of Contravía grant on top of the licence of the
-game's core assets (CC BY-NC-SA 4.0). It does not limit any right those licences already give you.
+game assets previously offered under CC BY-NC-SA 4.0. It does not limit any right those licences already give you.
 
 1. A mod is a work that needs the base game installed to run and that adds or changes content: cars, missions,
    activities, music, characters, textures, zones.
@@ -21,12 +21,14 @@ game's core assets (CC BY-NC-SA 4.0). It does not limit any right those licences
 Code in a mod that imports the game's code is covered by the GPL like any other work based on it: its source must
 be published, though the mod may still be sold, and the mod's own assets stay its author's.
 
+Project-owned original sandbox assets are now offered under CC BY-SA 4.0, which permits commercial reuse under its own terms. Earlier permissions remain available for earlier releases. The official campaign will carry a separate commercial licence for its narrative content and recordings. This mod permission does not grant rights to redistribute that pack.
+
 ## Traducción (informativa)
 
 El texto en inglés de arriba es el que rige. Esta traducción solo ayuda a leerlo.
 
 Esta licencia es un permiso adicional que los titulares de los derechos de Contravía conceden sobre la licencia de
-los assets del juego base (CC BY-NC-SA 4.0). No limita ningún derecho que esas licencias ya te den.
+los recursos ya publicados bajo CC BY-NC-SA 4.0. No limita ningún derecho que esas licencias ya te den.
 
 1. Un mod es una obra que necesita el juego base instalado para funcionar y que añade o cambia contenido: carros,
    misiones, actividades, música, personajes, texturas, zonas.
@@ -45,3 +47,5 @@ los assets del juego base (CC BY-NC-SA 4.0). No limita ningún derecho que esas 
 
 El código de un mod que importa el código del juego queda bajo la GPL como cualquier obra basada en él: hay que
 publicar su fuente, aunque el mod se puede vender, y los assets propios del mod siguen siendo de su autor.
+
+Los recursos originales del sandbox se ofrecen bajo CC BY-SA 4.0. Las versiones anteriores conservan sus permisos. La campaña oficial tendrá su propia licencia comercial.

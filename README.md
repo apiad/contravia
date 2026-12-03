@@ -1,6 +1,8 @@
 # Contravía
 
-An open-world driving game set in a real-size Havana, built with manifoldx for the desktop. The city is generated procedurally from OpenStreetMap and elevation data, with per-zone building recipes and textures, so the game ships rules and a small asset library instead of a modelled city. A few landmarks are modelled by hand from photos.
+An open-world driving game set in a real-size Cuba, built with manifoldx for the desktop. The city is generated procedurally from OpenStreetMap and elevation data, with per-zone building recipes and textures, so the game ships rules and a small asset library instead of a modelled city. A few landmarks are modelled by hand from photos.
+
+The official sandbox is permanently free throughout Cuba, with every mechanic and sandbox activity. The optional main campaign will be sold separately under a commercial licence covering its story, characters, scenes and recorded performances.
 
 The design is being specified in `docs/`.
 
@@ -15,7 +17,8 @@ The design is being specified in `docs/`.
 ## Licence
 
 - Code: GPL-3.0-or-later, in `LICENSE`.
-- Map data: ODbL-1.0, in `LICENSES/ODbL-1.0.txt`.
-- Core assets, story and docs: CC-BY-NC-SA-4.0, in `LICENSES/CC-BY-NC-SA-4.0.txt`; fonts under OFL-1.1.
+- The sandbox includes geographic data and generated world and landmark geometry. OSM-derived databases use ODbL-1.0. Other layers retain the terms and credits of their sources listed above.
+- Project-owned original sandbox assets use CC-BY-SA-4.0. Fonts retain OFL-1.1. Documentation, branding artwork and reference materials have separate notices in `REUSE.toml`. Credits and prior grants continue to apply to material already distributed.
+- The future commercial campaign is a separate content download. All sandbox activities work with the base installation alone.
 - Mods may be sold under the terms of [`MODS.md`](MODS.md); the name and logo are covered by [`TRADEMARKS.md`](TRADEMARKS.md).
 - `REUSE.toml` gives the licence of every path. To contribute, read [`CONTRIBUTING.md`](CONTRIBUTING.md).
