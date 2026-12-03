@@ -188,7 +188,8 @@ sampler for vehicle contact. A terrain-only pack still runs.
 `contravia stream play --data data/stream` opens the main menu. Choose a vehicle and starting
 place in **Modo libre**, or pick a design in **Garaje**. In the drive, **M** opens the map over
 the car. Use the wheel to zoom, drag to move, and press **Enter** to route from the car to the
-crosshair. **Esc** returns to the previous screen without moving the car. **Esc** while driving
+crosshair. Press **T** to teleport the car to the exact crosshair, including off-road, and clear the
+old route. On the main menu’s **Mapa de Cuba**, **T** starts a free drive at that point. **Esc** returns to the previous screen without moving the car. **Esc** while driving
 pauses the session, where the player can change units, hide the minimap, or return to the menu.
 The HUD and maps read street names from the installed graph.
 
