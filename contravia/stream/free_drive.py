@@ -76,8 +76,10 @@ class StreamMap(Screen):
         self.notice = _text("", ui.BOLD, 17, ui.PAPER)
         self.status = Panel([self.notice], anchor="top-left", offset=(24, 24),
                        style_overrides={"padding": "4 8", "bg": ui.alpha(ui.INK, .88)})
-        hints = _hints(width, [("RUEDA", "Zoom"), ("ARRASTRAR", "Mover"), ("Q E", "Girar"),
-                               ("ENTER", "Trazar ruta"), ("ESC", "Volver")])
+        keys = [("RUEDA", "Zoom"), ("ARRASTRAR", "Mover"), ("Q E", "Girar")]
+        if self.menu.game.in_drive and self.menu.game.navigation is not None:
+            keys.append(("ENTER", "Trazar ruta"))
+        hints = _hints(width, [*keys, ("T", "Teletransportarse"), ("ESC", "Volver")])
         self.panels = [*(p for p, _ in self.labels), self.marker, cross, self.status, hints]
         self.menu.game.open_map()
 
@@ -227,6 +229,22 @@ class FreeDriveApp(StreamApp):
         if inp.just_pressed("m"):
             self.menu.screens["map"].key("back")
             return True
+        if inp.just_pressed("t"):
+            if self.in_drive:
+                self._drop_car()
+                self._session += 1
+                self._clear_location_hud()
+                self.menu.resume()
+                self._still_view()
+            else:
+                setup = self.menu.free.start()
+                setup["at"] = (self.map.x, self.map.z)
+                yaw = -math.pi / 2 - self.map.yaw
+                self.menu.chosen = self.menu.free["vehicle"].value
+                self.menu.show(None)
+                self.map, self.mode = None, "menu"
+                self.start(setup, self.menu.chosen, yaw=yaw)
+            return True
         if inp.just_pressed("p"):
             self.menu.screens["map"].key("enter")
         if inp.just_pressed("Delete"):
@@ -265,13 +283,15 @@ class FreeDriveApp(StreamApp):
         if self._curtain_panel is not None:
             self._curtain_panel.show(0.0)
 
-    def start(self, setup, design):
+    def start(self, setup, design, *, yaw=None):
         self._session += 1
         self.curtain = curtain.Curtain(perf_counter())
         self._curtain_panel.show(1.0)
-        self.pending = setup, design, self.display.worker.submit(self._spawn, setup["at"])
+        self.pending = setup, design, self.display.worker.submit(self._spawn, setup["at"], yaw)
 
-    def _spawn(self, at):
+    def _spawn(self, at, yaw=None):
+        if yaw is not None:
+            return at, (math.cos(yaw), math.sin(yaw))
         if at is None and self.graph is not None:
             for ref in self._rng.sample(range(1, len(self.graph.edges) + 1), min(20, len(self.graph.edges))):
                 curve = self.graph.alignment(ref)
@@ -303,12 +323,16 @@ class FreeDriveApp(StreamApp):
         self.menu._put(design)
         (x, z), (dx, dz) = spawn.result()
         self._place_car(float(x), float(z), math.atan2(dz, dx))
-        self.km, self.area = 0.0, ""
+        self.km = 0.0
         self.clock.set(parse_at(setup["when"]), setup["warp"])
         self.mode, self.in_drive, self.pending = "drive", True, None
         self.rig = None
         self.driver = Driver()
         self.hud.height = None
+        self._clear_location_hud()
+
+    def _clear_location_hud(self):
+        self.area = ""
         self.hud.set_address("", "", "")
         self._minimap_name.text = ""
         self.hud.disc_image.svg = EMPTY_MAP
