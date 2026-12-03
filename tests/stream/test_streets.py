@@ -56,6 +56,31 @@ class Graph:
         return tuple(self.lines)
 
 
+@pytest.mark.parametrize("tags", [{}, {"shoulder": "both"}, {"shoulder:right": "unpaved"}])
+def test_streets_do_not_generate_gravel_shoulders(tags):
+    from contravia.stream.street_section import ASPHALT, GRAVEL, packed_section
+
+    profile = Graph([(0, 0), (0, 20)], [(0, 1, [], {})]).profile(1)
+    profile["osm"] = {"highway": "secondary", **tags}
+    bands, road = packed_section(profile)
+    assert (bands[0].left, bands[-1].right) == (-4, 4)
+    assert road == ASPHALT and all(b.color != GRAVEL for b in bands)
+
+
+@pytest.mark.parametrize("unpaved", [True, False])
+def test_old_shoulders_match_the_road_and_still_meet_packed_mouths(unpaved):
+    from contravia.stream.street_section import ASPHALT, GRAVEL, packed_section
+
+    road = GRAVEL if unpaved else ASPHALT
+    profile = {"width_m": 8, "road_color": list(road), "bands": [
+        [left, right, list(color), [0, 0], False]
+        for left, right, color in [(-4.8, -4, GRAVEL), (-4, 4, road), (4, 4.8, GRAVEL)]
+    ]}
+    bands, color = packed_section(profile)
+    assert color == road and all(b.color == road for b in bands)
+    assert (bands[0].left, bands[-1].right) == (-4.8, 4.8)
+
+
 def triangles(surface, level, a, b):
     mesh = surface.mesh(level, a, b, structures=False)
     assert mesh is not None
@@ -508,8 +533,8 @@ def test_two_arm_bend_can_reserve_room_for_a_legal_continuation():
     from contravia.stream.road_validation import stock_car
 
     graph = Graph([(0, 0), (50, 0), (0, 50)], [
-        (0, 1, [], {"width": 7.6, "shoulder": "both"}),
-        (0, 2, [], {"width": 7.6, "shoulder": "both"}),
+        (0, 1, [], {"width": 7.6, "shoulder": "paved"}),
+        (0, 2, [], {"width": 7.6, "shoulder": "paved"}),
     ])
     edges = [dict(graph.edge(ref), knots=[], profile=ref - 1) for ref in graph.lines]
     profiles = [graph.profile(ref) for ref in graph.lines]
