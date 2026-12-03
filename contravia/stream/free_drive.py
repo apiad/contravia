@@ -168,6 +168,7 @@ class FreeDriveApp(StreamApp):
         self.family, self.photo, self.area, self.km = "moderno", None, "", 0.0
         self.in_drive = False
         self._land_car = False
+        self._pending_descent = False
         self.display = StreetDisplay(self.graph)
         self._display_result = None
         self._labels_key, self._labels = None, []
@@ -235,7 +236,8 @@ class FreeDriveApp(StreamApp):
                 self.gps_clear()
                 self._clear_location_hud()
                 self._fly_down(start=(self.eye.copy(), self.target.copy()))
-                self.resume()
+                if not self._pending_descent:
+                    self.resume()
             else:
                 self.menu.chosen = self.menu.free["vehicle"].value
                 self.mode, self.flight = "menu", None
@@ -319,7 +321,7 @@ class FreeDriveApp(StreamApp):
     def set_vehicle(self, vehicle, palette=None, family=None):
         from manifoldx.modeling.assets.car import spawn_car
 
-        for handles in self.handles.values():
+        for handles in (self.handles or {}).values():
             for h in handles:
                 h.destroy()
         self.model, self.family = vehicle, family or self.family
@@ -358,6 +360,10 @@ class FreeDriveApp(StreamApp):
         self.hud.disc_image.svg = EMPTY_MAP
 
     def _step_view(self, dt):
+        if self._pending_descent:
+            self._fly_down(start=(self.eye.copy(), self.target.copy()))
+            if not self._pending_descent:
+                self.resume()
         if self.flight is not None and self.map is None:
             self._flight_frame(dt, move_car=self._land_car)
             return

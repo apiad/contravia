@@ -310,3 +310,23 @@ def test_map_teleports_to_the_crosshair_without_a_street_graph(tmp_path, monkeyp
     finally:
         app.close()
         engine.close()
+
+
+def test_free_drive_can_select_first_vehicle_before_contact_placement(tmp_path, monkeypatch):
+    from contravia.stream.free_drive import FreeDriveApp
+
+    mx = native(monkeypatch)
+    engine = mx.Engine("first free-drive vehicle", width=320, height=180)
+    app = FreeDriveApp(engine, packed(tmp_path), at=(1300.0, 1400.0))
+    try:
+        # Resident contact can defer the initial model until its snapshot is ready.
+        for handles in app.handles.values():
+            for handle in handles:
+                handle.destroy()
+        app.handles = None
+        app.set_vehicle(app.model)
+        assert app.handles
+        engine.render_frame(dt=1 / 60)
+    finally:
+        app.close()
+        engine.close()
