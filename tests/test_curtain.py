@@ -71,6 +71,16 @@ def test_a_free_drive_from_the_menu_starts_under_the_curtain_and_lifts_once_read
     engine, game, menu = _menu(city_npz, tmp_path, monkeypatch)
     waits = [Waiting(nodes=4, trees=2)]
     game.waiting_round = lambda: waits[0]
+    step_curtain = game._step_curtain
+    elapsed = 0.0
+
+    def step_at_frame_time(_now):
+        nonlocal elapsed
+        elapsed += 0.05
+        step_curtain(game.curtain.started + elapsed)
+
+    # Exercise readiness and fade even if software rendering takes longer than CAP.
+    monkeypatch.setattr(game, "_step_curtain", step_at_frame_time)
     menu.press("Enter")  # Modo libre
     menu.press("Enter")  # Arrancar
     assert game.curtain is not None and game.curtain.up
