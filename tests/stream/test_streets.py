@@ -31,6 +31,7 @@ class Graph:
     def __init__(self, nodes, lines):
         self.nodes = {str(i): {"xz": p, "mouths": []} for i, p in enumerate(nodes)}
         self.lines = {}
+        self.knots = {}
         for ref, (i, j, knots, tags) in enumerate(lines, 1):
             tags = dict(tags)
             width = tags.pop("width", 8)
@@ -40,8 +41,18 @@ class Graph:
             profile = dict(width_m=width, lanes_forward_osm=None, lanes_backward_osm=None, lanes_osm=None,
                            lanes_forward=1, lanes_backward=1, structure=structure, layer=layer, osm=osm)
             self.lines[ref] = ({"a": str(i), "b": str(j)}, Alignment([nodes[i], *knots, nodes[j]]), profile)
+            self.knots[ref] = knots
             self.nodes[str(i)]["mouths"].append(ref)
             self.nodes[str(j)]["mouths"].append(-ref)
+
+    def sidewalk_profiles(self):
+        from contravia.stream.sidewalk_profile import resolve
+
+        return resolve(
+            [dict(edge, knots=self.knots[i + 1], profile=i)
+             for i, (edge, _, _) in enumerate(self.lines.values())],
+            [profile for _, _, profile in self.lines.values()], self.nodes,
+        )
 
     def alignment(self, ref):
         return self.lines[abs(ref)][1]
@@ -839,15 +850,61 @@ def test_block_walk_wraps_corner_and_matches_across_tiles():
                for part in shapely.get_parts(land))
 
 
-def test_sidewalk_tags_and_small_traffic_islands():
-    from contravia.stream.sidewalks import bands, sides
+def test_sidewalks_avoid_small_islands_but_face_a_block():
+    from contravia.stream.sidewalks import bands
 
-    assert sides({"highway": "residential", "sidewalk": "no", "sidewalk:left": "yes"}, True) == (True, False)
-    assert sides({"highway": "residential", "sidewalk:both": "separate"}, True) == (False, False)
-    assert sides({"highway": "primary", "sidewalk": "right"}, False) == (False, True)
     island = shapely.box(9, 9, 11, 12)
     road = shapely.box(0, 0, 20, 20).difference(island)
     clip = (-10, -10, 30, 30)
     walks, _ = bands([road], [road.exterior, island.exterior], [], clip)
     assert all(shape.intersection(island).is_empty for shape, _ in walks)
     assert sum(shape.area for shape, _ in walks) > 0
+
+
+    block = shapely.box(20, 10, 52, 70)
+    road = shapely.box(0, 0, 72, 80).difference(block)
+    walks, _ = bands([road], [road.exterior, block.exterior], [], (0, 0, 72, 80))
+    assert sum(shape.intersection(block).area for shape, _ in walks) > 350
+    assert all(shape.intersection(road).area < 1e-8 for shape, _ in walks)
+
+
+def test_profiles_ignore_conflicting_tags_at_urban_splits_and_stop_outside_town():
+    from contravia.stream.sidewalk_profile import MOTORWAY, RURAL, URBAN
+
+    main = {"highway": "primary", "name": "Avenida"}
+    local = {"highway": "residential"}
+    graph = Graph([
+        (-250, 0), (0, 0), (12, 0), (45, 0), (300, 0), (650, 0),
+        (0, 45), (42, 45), (12, -420), (12, 22), (12, -22),
+    ], [
+        (0, 1, [], main),
+        (1, 2, [], {**main, "sidewalk": "no"}),
+        (2, 3, [], {**main, "sidewalk:right": "separate"}),
+        (3, 4, [], main),
+        (4, 5, [], {**main, "sidewalk": "both"}),
+        (1, 6, [], local),
+        (6, 7, [], local),
+        (3, 7, [], local),
+        (2, 8, [], {"highway": "secondary", "name": "Other street"}),
+        (9, 10, [], {**main, "layer": 1}),
+        (7, 5, [], {"highway": "motorway", "sidewalk": "both"}),
+    ])
+    profiles = graph.sidewalk_profiles()
+    assert profiles[1] == profiles[2] == URBAN | 3
+    assert profiles[4] == profiles[8] == profiles[9] == RURAL
+    assert profiles[10] == MOTORWAY
+
+
+@pytest.mark.parametrize("span, expected", [(21, (5, 5)), (46, (7, 7))])
+def test_profiles_distinguish_open_medians_from_wide_blocks(span, expected):
+    main = {"highway": "primary", "oneway": "yes", "name": "Avenida"}
+    local = {"highway": "residential"}
+    graph = Graph([
+        (0, 0), (100, 0), (100, span), (0, span), (0, -30), (100, -30),
+        (100, span + 30), (0, span + 30),
+    ], [
+        (0, 1, [], main), (2, 3, [], main),
+        (0, 4, [], local), (4, 5, [], local), (5, 1, [], local),
+        (2, 6, [], local), (6, 7, [], local), (7, 3, [], local),
+    ])
+    assert tuple(graph.sidewalk_profiles()[:2]) == expected

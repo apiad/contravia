@@ -5,6 +5,7 @@ from __future__ import annotations
 import gzip
 import json
 import math
+import os
 import sqlite3
 from collections import defaultdict, deque
 from collections.abc import Iterator
@@ -186,8 +187,11 @@ class StreetGraph:
     def __init__(self, path: str | Path):
         path = Path(path)
         self._store = None
+        self._path = path
         try:
             with path.open("rb") as stream:
+                stat = os.fstat(stream.fileno())
+                self._signature = (stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns)
                 magic = stream.read(len(SQLITE_MAGIC))
             if magic == SQLITE_MAGIC:
                 self._store = store = StreetStore(path)
@@ -213,6 +217,23 @@ class StreetGraph:
             self.close()
             raise ValueError(f"{path}: invalid streets.ctg ({exc})") from exc
 
+    def sidewalk_profiles(self):
+        """Load the build-time selection or derive it once before starting play."""
+        from contravia.stream import sidewalk_profile
+
+        if isinstance(self._sidewalks, bytes):
+            return self._sidewalks
+        if self._sidewalks is not None:
+            version, encoded = self._sidewalks
+            if version == sidewalk_profile.VERSION:
+                packed = bytes.fromhex(encoded)
+                if len(packed) == len(self.edges):
+                    self._sidewalks = packed
+                    return packed
+        self._sidewalks = sidewalk_profile.installed(
+            self._path, self._signature, self.edges, self.profiles, self.nodes)
+        return self._sidewalks
+
     def close(self):
         """Close the indexed file after its workers have finished using the graph."""
         if self._store is not None:
@@ -223,6 +244,7 @@ class StreetGraph:
             PROJECTION, ALIGNMENT, STATIONING, INDEX_CELL
         ):
             raise ValueError("unsupported coordinate, station or index contract")
+        self._sidewalks = data.get("sidewalks")
         self.road_rules = data.get("road_rules", 0)
         self.vehicle_classes = tuple(data.get("vehicle_classes", ()))
         if self.road_rules:
@@ -414,6 +436,7 @@ def build(pbf: str | Path, path: str | Path) -> dict:
     import os
     from tempfile import NamedTemporaryFile
 
+    from contravia.stream import sidewalk_profile
     from contravia.stream.probe import province_shapes
     from contravia.stream.road_network import RULES_VERSION, normalize
     from contravia.stream.street_section import lane_offsets, section
@@ -446,7 +469,9 @@ def build(pbf: str | Path, path: str | Path) -> dict:
         nodes[node]["mouths"] = [ref for _, ref in sorted(outgoing)]
     country = _country_refs(edges, data["profiles"], nodes)
     statistics = normalize(data, validate=True, include_fleet=True)
-    data.update(road_rules=RULES_VERSION, normalization=statistics)
+    walks = sidewalk_profile.resolve(edges, data["profiles"], nodes)
+    data.update(road_rules=RULES_VERSION, normalization=statistics,
+                sidewalks=(sidewalk_profile.VERSION, walks.hex()))
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
     with NamedTemporaryFile(dir=path.parent, delete=False) as temp:
