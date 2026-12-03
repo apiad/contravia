@@ -351,6 +351,44 @@ def replay(args):
         engine.system(positive_callback)
     route = (physical_route(app, args.scenario) if args.scenario in ROADS
              else bench._route(app.car.x, app.car.z, 0, 300))
+    parked_pose = None
+    if args.parked:
+        import numpy as np
+        from manifoldx.modeling.assets.car import place_car
+
+        from contravia.car import CarState, Driven
+
+        if args.scenario == "bridge":
+            x, z = map(float, route[0])
+            dx, dz = route[1] - route[0]
+            yaw = math.atan2(dz, dx)
+        else:
+            x, z, yaw = app.car.x, app.car.z, app.car.yaw
+        y = float(app.surface.height(x, z))
+        spec = app.spec if app.driven is None else app.driven.spec
+        parked_car = Driven(spec, CarState(x, z, yaw, 0.0, y), app.surface)
+        app.car = parked_car.state
+        _, eye, target = entry.chase(None, app.car, 0.0, app.terrain)
+        app.camera_override = (eye.copy(), target.copy(), entry.FAR_DRIVE)
+        app._place_camera(*app.camera_override)
+        parked_pose = ([app.car.x, app.car.y, app.car.z], app.car.yaw, eye.tolist(), target.tolist())
+        placed = False
+
+        def park(_dt):
+            nonlocal placed
+            if not placed and getattr(app, "_contact", None) is not None:
+                surface = app._resident(x, z, yaw)
+                if surface is not None:
+                    app._pending_place = None
+                    app._finish_place(x, z, yaw, None, surface)
+            if not placed and app.handles is not None:
+                app.driven = parked_car
+                app.car = parked_car.state
+                place_car(app.handles, app.model, **parked_car.pose())
+                placed = True
+            app._focus(x, z, app.car.y)
+
+        app._drive_frame = park
     route_line = None
     structure_span = None
     if crossing:
@@ -429,6 +467,9 @@ def replay(args):
     trace = FrameTrace() if args.mode in ("trace", "control") else None
     samples = []
     first_settled = None
+    first_settled_ns = None
+    last_frame_ns = None
+    parked_drift = []
     first_moving = None
     first_ready = None
     crossing_trace = []
@@ -436,7 +477,16 @@ def replay(args):
 
     @engine.on("frame")
     def replay_frame(event):
-        nonlocal first_settled, first_moving, first_ready
+        nonlocal first_settled, first_settled_ns, first_moving, first_ready, last_frame_ns
+        last_frame_ns = time.perf_counter_ns()
+        if parked_pose is not None:
+            position, yaw, eye, target = parked_pose
+            parked_drift.append([
+                math.dist(position, (app.car.x, app.car.y, app.car.z)),
+                abs(math.remainder(app.car.yaw - yaw, 2 * math.pi)),
+                math.dist(eye, np.asarray(engine.camera.position) + app.o),
+                math.dist(target, np.asarray(engine.camera.target) + app.o),
+            ])
         index = event["frame"]
         if index + 1 == args.burst_frame:
             burst_released.set()
@@ -487,8 +537,9 @@ def replay(args):
                 app.autopilot = None
         if (light or args.sample_streaming) and first_moving is None and not is_map and abs(app.car.speed) > 0.1:
             first_moving = index + 1
-        if (light or args.sample_streaming) and first_settled is None and not is_map and not app.waiting():
+        if (light or args.sample_streaming or args.parked) and first_settled is None and not is_map and not app.waiting():
             first_settled = index + 1
+            first_settled_ns = last_frame_ns
         if trace is not None or ((light or args.sample_streaming) and index % 30 == 0):
             samples.append({
                 "frame": index + 1, "wall_ns": time.perf_counter_ns(), "waiting": app.waiting(),
@@ -584,6 +635,13 @@ def replay(args):
         "burst_frame": args.burst_frame, "worker_busy_ms": args.worker_busy_ms,
         "parked": args.parked, "sample_streaming": args.sample_streaming,
         "first_settled": first_settled, "first_moving": first_moving,
+        "parked_pose": parked_pose,
+        "parked_drift_fields": ["car_position_m", "car_yaw_rad", "camera_eye_m", "camera_target_m"],
+        "parked_drift": parked_drift,
+        "parked_full_detail": None if parked_pose is None else {
+            "seconds": ((first_settled_ns or last_frame_ns) - started) / 1e9,
+            "right_censored": first_settled_ns is None,
+        },
         "light_python": light.rows if light else [],
         "light_python_fields": ["calls", "wall_ns", "cpu_ns", "cpu_excluding_tracked_children_ns"],
         "light_cpu_ticks_ns": light.cpu_ticks if light else [],
