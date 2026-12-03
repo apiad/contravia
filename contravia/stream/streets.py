@@ -12,6 +12,7 @@ import numpy as np
 import shapely
 from manifoldx.streaming import MeshData
 
+from contravia.stream import sidewalks
 from contravia.stream.street_section import (
     KERB, MEDIAN, PAVEMENT, REACH, Band, packed_section, section,
 )
@@ -115,6 +116,7 @@ class StreetSurface:
         self._node_layer = lru_cache(maxsize=1024)(self._make_node_layer)
         self._junction = lru_cache(maxsize=512)(self._make_junction)
         self._height_tile = lru_cache(maxsize=64)(self._build_height_tile)
+        self._sidewalk_sides = lru_cache(maxsize=1024)(self._sidewalk_sides)
         self.structures = Structures(self)
 
     def _layer(self, ref):
@@ -230,7 +232,51 @@ class StreetSurface:
                 patches.extend(_raised_pieces(points, np.array([[0, rise, next_rise]]), color, layer))
         return cuts, tuple(patches)
 
-    def _ribbon(self, ref, bounds, detailed, *, ramp_shoulders=None):
+    def _sidewalk_sides(self, ref):
+        edge = self._edge(ref)
+        profile = self.graph.profile(ref)
+        tags = profile["osm"]
+        if (self._layer(ref) or profile.get("layer", 0)
+                or self._node_layer(edge["a"]) or self._node_layer(edge["b"])):
+            return False, False
+        urban = tags["highway"] in sidewalks.LOCAL
+        if tags["highway"] in sidewalks.ARTERIAL:
+            neighbors = (self.graph.profile(abs(mouth))["osm"]
+                         for node in (edge["a"], edge["b"])
+                         for mouth in self.graph.nodes[node]["mouths"] if abs(mouth) != ref)
+            urban = any(neighbor["highway"] in sidewalks.LOCAL
+                        or (neighbor["highway"] in sidewalks.ARTERIAL and any(sidewalks.sides(neighbor, False)))
+                        for neighbor in neighbors)
+        return sidewalks.sides(tags, urban)
+
+    def _sidewalk_corners(self, nodes):
+        """Join eligible mouth endpoints along the normalized exterior ring."""
+        for node in sorted(nodes):
+            record = self.graph.nodes[node]
+            compound = record.get("compound")
+            if compound:
+                mouths = [(self.graph.nodes[ident], ref) for ident, ref in compound["external_mouths"]]
+                rings = compound["boundaries"]
+            else:
+                junction = record.get("junction")
+                if not junction or "compound_owner" in record:
+                    continue
+                mouths = [(record, ref) for ref in record["mouths"]]
+                rings = junction["boundaries"]
+            if any(self._layer(ref) for _, ref in mouths):
+                continue
+            endpoints = []
+            for mouth, ref in mouths:
+                left, right = self._sidewalk_sides(abs(ref))
+                if ref < 0:
+                    left, right = right, left
+                for row in mouth["junction"]["mouths"]:
+                    if row[0] == ref:
+                        endpoints.extend([(ref, row[4], left), (ref, row[5], right)])
+            for exterior, *_ in rings:
+                yield from sidewalks.corner_arcs(exterior, endpoints)
+
+    def _ribbon(self, ref, bounds, detailed, *, ramp_shoulders=None, sidewalk_edges=None):
         """Sweep full station intervals before clipping, including the outermost bands."""
         curve = self._alignment(ref)
         if curve.length <= EPS:
@@ -252,6 +298,7 @@ class StreetSurface:
                     steps.append((a, b))
         layer = self._layer(ref)
         result = []
+        walk_sides = self._sidewalk_sides(abs(ref)) if sidewalk_edges is not None else (False, False)
         profile = self.structures.profile(ref) if layer else None
         grade = self._grade_ramp(ref, curve.length)
         split_shoulders = ramp_shoulders is not None and (grade[0] or grade[1])
@@ -269,6 +316,9 @@ class StreetSurface:
                 deck_rise += np.interp(stations, profile.stations, profile.correction)
             points, tangents = curve.sample(stations)
             normal = np.stack((-tangents[:, 1], tangents[:, 0]), axis=1)
+            for eligible, offset in zip(walk_sides, (bands[0].left, bands[-1].right)):
+                if eligible:
+                    sidewalk_edges.append(shapely.LineString(points + offset * normal))
             if not detailed:
                 reduced = []
                 for band in bands:
@@ -301,7 +351,7 @@ class StreetSurface:
                     patches.extend(_raised_pieces(quads[:, corners], heights[:, corners], band.color, layer))
         return result
 
-    def _pieces(self, bounds, level, *, detailed=True):
+    def _pieces(self, bounds, level, *, detailed=True, sidewalk_edges=None, sidewalk_nodes=None):
         refs = self.graph.query(_expand(bounds, REACH * 2), level)
         patches, ramp_shoulders = [], []
         nodes = set()
@@ -309,7 +359,7 @@ class StreetSurface:
             edge = self._edge(abs(ref))
             nodes.update((edge["a"], edge["b"]))
             patches.extend(self._ribbon(ref, bounds, detailed=detailed and level == 0,
-                                        ramp_shoulders=ramp_shoulders))
+                                        ramp_shoulders=ramp_shoulders, sidewalk_edges=sidewalk_edges))
         for node in sorted(nodes):
             x, z = self.graph.nodes[node]["xz"]
             x0, z0, x1, z1 = _expand(bounds, REACH * 2)
@@ -317,6 +367,8 @@ class StreetSurface:
                 patches.extend(self._junction(node)[1])
         # A shoulder can overlap the adjacent bore's driving lane on a
         # skew approach. Let the carriageway retain its own grade.
+        if sidewalk_nodes is not None:
+            sidewalk_nodes.update(nodes)
         return patches + ramp_shoulders
 
     def scatter_clear(self, xz, y, radius, height):
@@ -422,10 +474,41 @@ class StreetSurface:
         """Evaluate the common terrain grade triangles at world positions."""
         return self._grade(points[:, None], np.floor(points / GRADE_STEP).astype(int))[:, 0]
 
+    def _sidewalk_triangles(self, bounds):
+        """Triangulate the curb and pavement on the same grade lattice as the road."""
+        edges, nodes = [], set()
+        pieces = self._pieces(_expand(bounds, sidewalks.HALO), 0, detailed=False,
+                              sidewalk_edges=edges, sidewalk_nodes=nodes)
+        footprints = [shape for shape, _, layer, _ in pieces if layer == 0]
+        corners = list(self._sidewalk_corners(nodes)) if edges else []
+        bands, road = sidewalks.bands(footprints, edges, corners, bounds)
+        triangles, colors = [], []
+        for shape, color in bands:
+            parts, owners = _parts(np.asarray([shape]), np.arange(1))
+            if not len(parts):
+                continue
+            parts, cells, _ = _grade_parts(parts, owners)
+            faces, parents = shapely.get_parts(shapely.constrained_delaunay_triangles(parts), return_index=True)
+            xz = shapely.get_coordinates(faces).reshape(-1, 4, 2)[:, :3]
+            valid = abs(_cross(xz[:, 1] - xz[:, 0], xz[:, 2] - xz[:, 0])) > EPS
+            xz = xz[valid]
+            if not len(xz):
+                continue
+            y = self._grade(xz, cells[parents[valid]])
+            y += sidewalks.curb_rise(xz, road) if color == KERB else sidewalks.CURB_HEIGHT
+            triangles.append(np.stack((xz[..., 0], y, xz[..., 1]), axis=-1))
+            colors.extend([color] * len(xz))
+        return (np.concatenate(triangles), np.asarray(colors)) if triangles else (None, None)
+
     def mesh(self, level, a, b, *, structures=True):
         """Return triangles with node-local x/z and absolute y."""
         x, z, side = self.terrain.node_box(level, a, b)
         triangles, colors = self._triangles((x, z, x + side, z + side), level)
+        if self._packed and level <= 1:
+            pavement, paint = self._sidewalk_triangles((x, z, x + side, z + side))
+            if pavement is not None:
+                triangles = np.concatenate((triangles, pavement))
+                colors = np.concatenate((colors, paint))
         if not len(triangles) and not structures:
             return None
         normals = np.cross(triangles[:, 1] - triangles[:, 0], triangles[:, 2] - triangles[:, 0])

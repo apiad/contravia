@@ -487,8 +487,8 @@ def test_packed_through_band_keeps_measured_width_and_excludes_sidewalks():
     np.testing.assert_allclose(left[0, [1, 3]], mouth[4], atol=0.001)
     np.testing.assert_allclose(right[-1, [1, 3]], mouth[5], atol=0.001)
     assert (np.diff(left[:, 0]) > 0).all() and (np.diff(right[:, 0]) < 0).all()
-    mesh = surface.mesh(0, 0, 0, structures=False)
-    assert not np.any(np.all(np.isclose(mesh.colors, PAVEMENT), axis=1))
+    _, colors = surface._triangles((0, 0, 20, 20), 0, contact=True)
+    assert not np.any(np.all(np.isclose(colors, PAVEMENT), axis=1))
 
 
 def test_vehicle_envelope_checks_steering_and_body_clearance():
@@ -796,3 +796,58 @@ def test_batched_contact_matches_scalar_at_tile_seams_and_across_decks():
     region = surface.height(x, z, near=near)
     expected = [surface.height(px, pz, near=hint) for px, pz, hint in zip(x.flat, z.flat, near.flat)]
     np.testing.assert_allclose(region.ravel(), expected, atol=1e-10)
+
+
+def test_block_walk_wraps_corner_and_matches_across_tiles():
+    from contravia.stream.road_network import normalize
+    from contravia.stream.street_section import KERB, PAVEMENT
+    from contravia.stream.sidewalks import CURB_HEIGHT
+
+    graph = Graph([(10, 10), (70, 10), (10, 70), (-40, 10)], [
+        (0, 1, [], {"highway": "residential"}),
+        (0, 2, [], {"highway": "residential"}),
+        (0, 3, [], {"highway": "residential"}),
+    ])
+    graph.road_rules = 1
+    edges = [dict(graph.edge(ref), knots=[], profile=ref - 1) for ref in graph.lines]
+    normalize({"edges": edges, "profiles": [graph.profile(ref) for ref in graph.lines], "nodes": graph.nodes})
+    surface = StreetSurface(Ground(), graph)
+    streets, _ = surface._triangles((0, 0, 40, 20), 0)
+    road = shapely.union_all(shapely.polygons(streets[:, :, [0, 2]]))
+    surfaces = []
+    seam_heights = []
+    for a in (0, 1):
+        mesh = surface.mesh(0, a, 0, structures=False)
+        faces = mesh.positions.reshape(-1, 3, 3) + [20 * a, 0, 0]
+        colors = mesh.colors[::3]
+        top = faces[np.all(np.isclose(colors, PAVEMENT), axis=1)]
+        curb = faces[np.all(np.isclose(colors, KERB), axis=1)]
+        assert len(top) and len(curb)
+        walk = shapely.union_all(shapely.polygons(np.concatenate((top, curb))[:, :, [0, 2]]))
+        assert road.intersection(walk).area < 1e-5
+        sides = walk.intersection(shapely.LineString([(20, 0), (20, 20)]))
+        assert sides.length == pytest.approx(4.4, abs=1e-5)
+        seam_points = top[np.isclose(top[..., 0], 20)]
+        np.testing.assert_allclose(seam_points[:, 1], surface.grade_at(seam_points[:, [0, 2]]) + CURB_HEIGHT,
+                                   atol=1e-6)
+        seam_heights.append(sorted(set(np.round(seam_points[:, 2], 5))))
+        surfaces.append(walk)
+    assert seam_heights[0] == seam_heights[1]
+    land = shapely.union_all(surfaces).buffer(1e-6)
+    assert land.covers(shapely.LineString([(25, 4.5), (10, 4.5), (2, 4.5)]))
+    assert any(part.covers(shapely.MultiPoint([(18, 15), (15, 18)]))
+               for part in shapely.get_parts(land))
+
+
+def test_sidewalk_tags_and_small_traffic_islands():
+    from contravia.stream.sidewalks import bands, sides
+
+    assert sides({"highway": "residential", "sidewalk": "no", "sidewalk:left": "yes"}, True) == (True, False)
+    assert sides({"highway": "residential", "sidewalk:both": "separate"}, True) == (False, False)
+    assert sides({"highway": "primary", "sidewalk": "right"}, False) == (False, True)
+    island = shapely.box(9, 9, 11, 12)
+    road = shapely.box(0, 0, 20, 20).difference(island)
+    clip = (-10, -10, 30, 30)
+    walks, _ = bands([road], [road.exterior, island.exterior], [], clip)
+    assert all(shape.intersection(island).is_empty for shape, _ in walks)
+    assert sum(shape.area for shape, _ in walks) > 0
