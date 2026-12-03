@@ -230,3 +230,50 @@ def test_player_menu_starts_pauses_and_restarts_the_same_stream(tmp_path, monkey
     finally:
         app.close()
         engine.close()
+
+
+def test_map_teleports_to_the_crosshair_without_a_street_graph(tmp_path, monkeypatch):
+    from contravia.stream.free_drive import FreeDriveApp
+
+    mx = native(monkeypatch)
+    engine = mx.Engine("map-teleport", width=320, height=180)
+    app = FreeDriveApp(engine, packed(tmp_path), at=(1300.0, 1400.0))
+
+    def press(key):
+        engine.input._record_key_down(key, ())
+        engine.render_frame(dt=1 / 60)
+        engine.input._record_key_up(key, ())
+        engine.render_frame(dt=1 / 60)
+
+    def choose_point():
+        press("ArrowRight")
+        return app.map.x, app.map.z
+
+    try:
+        engine.render_frame(dt=1 / 60)
+        press("ArrowDown")
+        press("Enter")
+        assert app.menu.current == "map"
+        first = choose_point()
+        press("t")
+        deadline = monotonic() + 10
+        while app.pending is not None and monotonic() < deadline:
+            engine.render_frame(dt=1 / 60)
+        assert app.in_drive and app.map is None and app.menu.current is None
+        assert (app.car.x, app.car.z) == pytest.approx(first)
+        app.drop_curtain()
+        vehicle = app.model
+        app.km = 12.5
+        press("m")
+        second = choose_point()
+        assert second != first
+        press("Enter")
+        assert app.menu.current == "map"
+        press("t")
+        assert app.mode == "drive" and app.menu.current is None
+        assert (app.car.x, app.car.z) == pytest.approx(second)
+        assert app.model is vehicle and app.km == pytest.approx(12.5)
+        assert app.car.speed == pytest.approx(0)
+    finally:
+        app.close()
+        engine.close()
