@@ -435,13 +435,13 @@ class StreamApp:
         self.flight = flight.up((self.eye.copy(), self.target.copy()), mapview.pose(self.map))
         self._publish()
 
-    def _fly_down(self) -> None:
+    def _fly_down(self, *, start=None) -> None:
         """Leave the map for the ground under its centre: the camera descends and the car goes down on landing."""
         x, z = self.map.x, self.map.z
         yaw = -math.pi / 2 - self.map.yaw
         car = CarState(x, z, yaw, 0.0, float(self.surface.height(x, z)))
         _, eye, target = chase(None, car, 0.0, self.surface)
-        self.flight = flight.down(mapview.pose(self.map), (eye, target), (x, z))
+        self.flight = flight.down(mapview.pose(self.map) if start is None else start, (eye, target), (x, z))
         self._yaw = yaw
         self.mode = "drive"
         self.map = None

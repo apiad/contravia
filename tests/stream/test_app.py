@@ -265,27 +265,44 @@ def test_map_teleports_to_the_crosshair_without_a_street_graph(tmp_path, monkeyp
         press("ArrowRight")
         return app.map.x, app.map.z
 
+    def teleport(destination):
+        old = app.car.x, app.car.z
+        high = app.eye[1]
+        press("t")
+        for _ in range(120):
+            if app.flight is not None:
+                break
+            engine.render_frame(dt=1 / 60)
+        assert app.flight is not None and app.curtain is None
+        heights = []
+        for _ in range(360):
+            assert (app.car.x, app.car.z) == old
+            engine.render_frame(dt=1 / 60)
+            heights.append(app.eye[1])
+            if app.flight is None:
+                break
+        assert app.flight is None
+        assert sum(heights[-1] + 2 < h < high - 2 for h in heights) > 5
+        assert (app.car.x, app.car.z) == pytest.approx(destination)
+
     try:
         engine.render_frame(dt=1 / 60)
         press("ArrowDown")
         press("Enter")
         assert app.menu.current == "map"
         first = choose_point()
-        press("t")
-        deadline = monotonic() + 10
-        while app.pending is not None and monotonic() < deadline:
-            engine.render_frame(dt=1 / 60)
+        teleport(first)
         assert app.in_drive and app.map is None and app.menu.current is None
-        assert (app.car.x, app.car.z) == pytest.approx(first)
-        app.drop_curtain()
         vehicle = app.model
         app.km = 12.5
         press("m")
+        while app.flight is not None:
+            engine.render_frame(dt=1 / 30)
         second = choose_point()
         assert second != first
         press("Enter")
         assert app.menu.current == "map"
-        press("t")
+        teleport(second)
         assert app.mode == "drive" and app.menu.current is None
         assert (app.car.x, app.car.z) == pytest.approx(second)
         assert app.model is vehicle and app.km == pytest.approx(12.5)
