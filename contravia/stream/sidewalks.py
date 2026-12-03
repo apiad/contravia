@@ -11,23 +11,7 @@ CURB_WIDTH = 0.18
 CURB_HEIGHT = 0.15
 # Keep artificial ribbon ends and small closed islands outside the tile.
 HALO = 36.0
-MIN_BLOCK_RADIUS = 13.0
-LOCAL = {"residential", "living_street"}
-ARTERIAL = {"primary", "secondary", "tertiary", "unclassified"}
-UNPAVED = {"dirt", "earth", "gravel", "unpaved", "ground", "sand"}
-
-
-def sides(tags, urban):
-    """Apply side-specific tags before the road-wide tag and urban inference."""
-    if tags.get("surface") in UNPAVED or tags["highway"] in {"motorway", "motorway_link"}:
-        return False, False
-    result = []
-    for side in ("left", "right"):
-        value = tags.get(f"sidewalk:{side}", tags.get("sidewalk:both"))
-        if value is None:
-            value = tags.get("sidewalk")
-        result.append(urban if value is None else value in {"yes", "both", side})
-    return tuple(result)
+MAX_ISLAND_AREA = 180
 
 
 def corner_arcs(exterior, endpoints):
@@ -66,10 +50,13 @@ def bands(footprints, edges, junctions, bounds):
     for polygon in shapely.get_parts(road):
         if polygon.geom_type != "Polygon":
             continue
-        # A small hole or a narrow strip between carriageways is a traffic island.
-        land.extend(shapely.Polygon(ring) for ring in polygon.interiors
-                    if shapely.Polygon(ring).area < 180
-                    or shapely.Polygon(ring).buffer(-MIN_BLOCK_RADIUS).is_empty)
+        # Only suppress complete, compact holes visible on both sides of any
+        # tile seam. Open medians use the build-time carriageway side profile.
+        for ring in polygon.interiors:
+            island = shapely.Polygon(ring)
+            x0, z0, x1, z1 = island.bounds
+            if max(x1 - x0, z1 - z0) < HALO and island.area < MAX_ISLAND_AREA:
+                land.append(island)
     excluded = shapely.union_all([road, *land])
     curb_edge = shapely.buffer(road, CURB_WIDTH, join_style="mitre")
     outer_edge = shapely.buffer(road, WIDTH, join_style="mitre")
