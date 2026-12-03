@@ -66,3 +66,24 @@ can see the extra callback and its minimum elapsed duration.
 
 Each gzip JSON contains the raw runtime measurements and input hashes. Frame 1 has no
 preceding interval. Use sequence, not timing similarity, to join native frame records.
+
+## R1 contact checks
+
+Run the same copy of `r0_trace.py` and `r1_driver.py` on both checkouts. Preserve the
+game SHA, native extension and pack hashes in the JSON. The crossing scenarios
+`quinta-east`, `quinta-west` and `almendares` use the archived approach and exit
+points on the verified graph. Each run checks the path spans the whole structure
+and the car reaches the exit within four metres of the route end, while staying
+within four metres of its centreline. The steep Almendares approach holds the
+brake during warmup and starts with 6 m/s forward speed. Use `light --frames 1350 --warmup 150`. Compare
+the crossing traces by simulated frame, checking the wheel heights, chase
+camera and vehicle position through the structure.
+
+Use `cold-miss` for a teleport into an empty resident generation and `backlog`
+for delayed renderer builds with early throttle. Run both with `light --frames
+1600 --warmup 500 --contact-delay-ms 250`. The delay applies only to the R1 worker,
+when available. The frame probe counts triangle preparation, roof candidate
+collection and terrain window reads on the consumer. It separately counts waits
+under the contact lookup and coverage gate. The contact trace reports
+the frame-boundary snapshot and the version selected for driving. Keep the
+positive and negative R0 controls in the same capture set.

@@ -156,6 +156,15 @@ ROADS = {
                (-5023.645, 1987.3099999999997)),
 }
 
+# Approaches and exits from the archived physical routes, resolved on INPUTS.
+CROSSINGS = {"quinta-east": 27, "quinta-west": 174202, "almendares": 407248}
+ROADS.update({
+    "quinta-east": ((-5136.180380150674, 490.62794864768324), (-5385.738724537791, 693.045201804699)),
+    "quinta-west": ((-5381.948572904902, 700.1274229784137), (-5133.082677345503, 494.8116137609387)),
+    "almendares": ((-4965.03406588093, 1762.4950031136038), (-5023.645, 1987.3099999999997)),
+})
+
+
 
 class LightTrace:
     """Observe selected Python code objects and retain main-thread aggregates."""
@@ -193,10 +202,12 @@ class LightTrace:
         _, frame, start_wall, start_cpu, child_cpu = self.stack[index]
         del self.stack[index:]
         name = self.targets[code]
-        if name == "condition_wait" and any(
-            self.targets[parent[0]] == "control_wait" for parent in self.stack
-        ):
-            name = "control_condition_wait"
+        if name in ("condition_wait", "thread_join"):
+            parents = {self.targets[parent[0]] for parent in self.stack}
+            if name == "condition_wait" and "control_wait" in parents:
+                name = "control_condition_wait"
+            elif parents & {"contact_consume", "contact_height", "contact_roof"}:
+                name = f"contact_{name}"
         wall = time.perf_counter_ns() - start_wall
         cpu = time.thread_time_ns() - start_cpu
         if self.stack:
@@ -286,7 +297,7 @@ def replay(args):
         raise RuntimeError("R0 requires the native core")
 
     from manifoldx import Engine, _core_native, streaming
-    from contravia import mapview
+    from contravia import bench as driving, mapview
     from contravia.stream import bench, entry
 
     inputs = {name: sha256(args.pack / name) for name in INPUTS}
@@ -309,6 +320,16 @@ def replay(args):
             return pack_cell(*values, **kwargs)
 
         streaming._pack_native_cell = delayed_cell
+    crossing = args.scenario in CROSSINGS
+    contact_delay = args.contact_delay_ms / 1000
+    if contact_delay and hasattr(entry, "ContactWorker"):
+        build_contact = entry.ContactWorker._build
+
+        def delayed_contact(worker, *key):
+            time.sleep(contact_delay)
+            return build_contact(worker, *key)
+
+        entry.ContactWorker._build = delayed_contact
     setup_start = time.perf_counter_ns()
 
     engine = Engine("Contravia R0 replay", width=1920, height=1080)
@@ -322,6 +343,31 @@ def replay(args):
         engine.system(positive_callback)
     route = (physical_route(app, args.scenario) if args.scenario in ROADS
              else bench._route(app.car.x, app.car.z, 0, 300))
+    route_line = None
+    structure_span = None
+    if crossing:
+        import shapely
+
+        from r1_driver import drive
+
+        if args.scenario == "almendares":
+            from contravia.car import Controls
+
+            def bridge_driver(state, path, index):
+                if app._frame < args.warmup:
+                    return Controls(0.0, 1.0, 0.0, True), index
+                return drive(state, path, index)
+
+            driving.autopilot = bridge_driver
+            app.autopilot = (route, 0)
+        else:
+            driving.autopilot = drive
+        route_line = shapely.LineString(route)
+        curve = app.graph.alignment(CROSSINGS[args.scenario])
+        structure_span = sorted(route_line.project(shapely.Point(curve.position(s)))
+                                for s in (0, curve.length))
+        if structure_span[1] - structure_span[0] < curve.length - 2:
+            raise RuntimeError("route does not traverse the complete structure")
     pool = None
     if args.mode == "light-positive":
         pool = ThreadPoolExecutor(1)
@@ -346,6 +392,26 @@ def replay(args):
             ("future_result", Future.result), ("control_callback", positive_callback),
             ("control_wait", await_control),
         ]
+        from contravia.stream.ctr import Store
+        from contravia.stream.streets import StreetSurface, _HeightTriangles
+        from contravia.stream.structures import Structures
+
+        targets.extend([
+            ("contact_road_build", StreetSurface._build_height_tile),
+            ("contact_triangle_build", _HeightTriangles.__init__),
+            ("contact_roof_candidates", Structures._near_tunnels),
+            ("ground_window", Store.window),
+        ])
+        if hasattr(entry, "ContactWorker"):
+            from contravia.stream.contact import ResidentContact
+
+            targets.extend([
+                ("contact_tile_build", entry.ContactWorker._build),
+                ("contact_snapshot_build", entry.ContactWorker._make_snapshot),
+                ("contact_consume", app._resident),
+                ("contact_height", ResidentContact.height),
+                ("contact_roof", ResidentContact.roof),
+            ])
         for cls in (streaming.QuadStreamer, streaming.Streamer):
             for name in ("_collect_publications", "_retire_held_version", "_destroy", "close"):
                 if fn := getattr(cls, name, None):
@@ -356,22 +422,58 @@ def replay(args):
     samples = []
     first_settled = None
     first_moving = None
+    first_ready = None
+    crossing_trace = []
+    contact_trace = []
 
     @engine.on("frame")
     def replay_frame(event):
-        nonlocal first_settled, first_moving
+        nonlocal first_settled, first_moving, first_ready
         index = event["frame"]
         if args.mode in ("light-positive", "light-negative"):
             await_control()
         drive_start = min(args.warmup, 8) if args.scenario == "backlog" else args.warmup
-        if args.scenario in ("urban", "contact", "bridge", "backlog") and index == drive_start:
+        if (crossing or args.scenario in ("urban", "contact", "bridge", "backlog")) and index == drive_start:
             app.autopilot = (route, 0)
-        if args.scenario == "teleport" and index == args.warmup:
+            if crossing:
+                x, z = route[0]
+                dx, dz = route[1] - route[0]
+                yaw = math.atan2(dz, dx)
+                if getattr(app, "_contact", None) is not None:
+                    surface = app._resident(x, z, yaw)
+                    if surface is None:
+                        raise RuntimeError("contact was unavailable at the crossing launch")
+                    app._finish_place(x, z, yaw, None, surface)
+                else:
+                    app._place_car(x, z, yaw, reset=False)
+                app.driven.fleet._acc = 0.0
+                if args.scenario == "almendares":
+                    app.driven.launch(6.0)
+                    app.car = app.driven.state
+        if args.scenario in ("teleport", "cold-miss") and index == args.warmup:
             engine.emit("teleport", {"lat": 20.02, "lon": -75.83})
         if is_map and index >= args.warmup:
             fraction = (index - args.warmup) / max(1, args.frames - args.warmup - 1)
             height = 300000 * math.exp(math.log(220 / 300000) * (1 - abs(2 * fraction - 1)))
             app.map = mapview.MapCam(app.map.x, app.map.z, height, 0)
+        status = getattr(app, "contact_status", "ready")
+        worker = getattr(app, "_contact", None)
+        if worker is not None:
+            snapshot = worker.snapshot
+            contact_trace.append([index + 1, time.perf_counter_ns(), status, snapshot.generation,
+                                  snapshot.version, snapshot.tile_count, snapshot.error, app.contact_version])
+        if first_ready is None and not is_map and status == "ready":
+            first_ready = index + 1
+        if crossing and app.autopilot is not None and index >= drive_start:
+            car = app.car
+            point = shapely.Point(car.x, car.z)
+            if app.driven is not None and status == "ready":
+                fleet = app.driven.fleet
+                crossing_trace.append([index + 1, route_line.project(point), route_line.distance(point),
+                                       car.x, car.z, car.y, car.speed, app.driven.substeps,
+                                       fleet.ground_y[0].tolist(), app.eye.tolist()])
+            if crossing_trace and crossing_trace[-1][1] >= route_line.length - 4:
+                app.autopilot = None
         if light and first_moving is None and not is_map and abs(app.car.speed) > 0.1:
             first_moving = index + 1
         if light and first_settled is None and not is_map and not app.waiting():
@@ -380,7 +482,7 @@ def replay(args):
             samples.append({
                 "frame": index + 1, "wall_ns": time.perf_counter_ns(), "waiting": app.waiting(),
                 "position": [app.car.x, app.car.z, app.car.y],
-                "substeps": app.driven.substeps,
+                "substeps": app.driven.substeps if app.driven is not None else 0,
                 "speed": app.car.speed,
                 "autopilot_index": app.autopilot[1] if app.autopilot else None,
                 "streams": {name: streamer.stats() for name, streamer in (
@@ -409,6 +511,29 @@ def replay(args):
         raise RuntimeError("replay did not present every frame at 1920×1080")
     if light:
         verify_light(desktop, light, args)
+        if getattr(app, "_contact", None) is not None:
+            contact_builders = ("contact_road_build", "contact_triangle_build", "contact_roof_candidates",
+                                "contact_tile_build", "contact_snapshot_build")
+            contact_waits = ("contact_condition_wait", "contact_thread_join")
+            if not any(row.get("contact_height", [0])[0] for row in light.rows[1:]):
+                raise RuntimeError("replay did not exercise resident wheel height")
+            if args.scenario in ("quinta-east", "quinta-west") and not any(
+                row.get("contact_roof", [0])[0] for row in light.rows[1:]
+            ):
+                raise RuntimeError("tunnel replay did not exercise resident roof lookup")
+            assert not any(row.get(name, [0])[0] for row in light.rows[1:]
+                           for name in (*contact_builders, *contact_waits, "ground_window"))
+    if getattr(app, "_contact", None) is not None and args.scenario in ("cold-miss", "backlog"):
+        latest_generation = contact_trace[-1][3]
+        waiting = [row for row in contact_trace if row[3] == latest_generation and row[2] == "loading contact"]
+        if not waiting or not any(row[3] == latest_generation and row[2] == "ready" and row[0] > waiting[0][0]
+                                  for row in contact_trace):
+            raise RuntimeError("forced contact miss did not gate driving and recover within the capture")
+    if crossing:
+        if not crossing_trace or crossing_trace[-1][1] < max(structure_span[1], route_line.length - 4):
+            raise RuntimeError(f"incomplete crossing: {crossing_trace[-1:]}")
+        if max(row[2] for row in crossing_trace) >= 4:
+            raise RuntimeError("car left the crossing corridor")
     native_metrics = []
     if trace is not None:
         if len(trace.frames) != args.frames or len(trace.native_metrics) != args.frames + 1:
@@ -432,8 +557,18 @@ def replay(args):
     record = {
         "schema": 2, "game_reference": GAME_REFERENCE, "engine_reference": ENGINE_REFERENCE,
         "checkout": git, "engine_binary_sha256": native_hash, "pack_sha256": inputs,
+        "replay_sha256": sha256(Path(__file__)),
+        "driver_sha256": sha256(Path(__file__).with_name("r1_driver.py")) if crossing else None,
         "scenario": args.scenario, "mode": args.mode, "warmup_frames": args.warmup,
         "simulation_hz": 30, "python": sys.version, "main_tid": threading.get_native_id(),
+        "contact_delay_ms": args.contact_delay_ms, "first_ready": first_ready,
+        "contact_trace": contact_trace,
+        "contact_fields": ["frame", "wall_ns", "status", "generation",
+                           "published_version", "tiles", "error", "used_version"],
+        "structure_span": structure_span,
+        "route": route.tolist() if crossing else None, "crossing_trace": crossing_trace,
+        "crossing_fields": ["frame", "progress_m", "lateral_error_m", "x", "z", "y",
+                            "speed_mps", "substeps", "wheel_contact_y", "camera_xyz"],
         "setup_ns": setup_ns, "first_settled": first_settled, "first_moving": first_moving,
         "light_python": light.rows if light else [],
         "light_python_fields": ["calls", "wall_ns", "cpu_ns", "cpu_excluding_tracked_children_ns"],
@@ -454,12 +589,13 @@ def replay(args):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("pack", type=Path)
-    parser.add_argument("scenario", choices=("urban", "zoom", "teleport", "contact", "bridge", "backlog"))
+    parser.add_argument("scenario", choices=("urban", "zoom", "teleport", "contact", "bridge", "backlog", "cold-miss", *CROSSINGS))
     parser.add_argument("mode", choices=("baseline", "gpu", "trace", "control", "light", "light-gpu",
                                          "light-positive", "light-negative"))
     parser.add_argument("output", type=Path)
     parser.add_argument("--frames", type=int, default=720)
     parser.add_argument("--warmup", type=int, default=120)
+    parser.add_argument("--contact-delay-ms", type=float, default=0.0)
     args = parser.parse_args()
     if not 0 < args.warmup < args.frames <= 10000:
         parser.error("require 0 < warmup < frames <= 10000")
