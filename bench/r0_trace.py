@@ -32,6 +32,7 @@ MARKERS = {
         "frame": "game_tick", "_place_camera": "camera", "_publish": "game_publish",
         "_teleport_event": "teleport",
     },
+    "manifoldx.events": {"_invoke_sync": "event_handler"},
     "manifoldx.streaming": {
         "_pack_native_cell": "build", "_upload_native": "upload", "_collect_publications": "publication",
         "_retire_held_version": "retire", "_destroy": "destroy", "_unload": "unload",
@@ -43,6 +44,7 @@ MARKERS = {
 NATIVE_CALLS = {
     "stream_begin", "stream_write", "stream_publish", "stream_result", "stream_retire",
     "stream_poll", "stream_stage_payload", "stream_textures", "stream_cancel",
+    "apply_stream_batch",
 }
 
 
@@ -64,10 +66,16 @@ class FrameTrace:
         name = frame.f_code.co_name
         if event.startswith("c_"):
             reason = getattr(arg, "__name__", "")
-            if reason not in NATIVE_CALLS:
+            if reason == "acquire" and type(getattr(arg, "__self__", None)).__module__ == "_thread":
+                if threading.get_native_id() != self.main:
+                    return
+                name = reason
+                reason = "lock_acquire"
+            elif reason in NATIVE_CALLS:
+                name = reason
+                reason = "native_stream_call"
+            else:
                 return
-            name = reason
-            reason = "native_stream_call"
         else:
             reason = MARKERS.get(module, {}).get(name)
             parent = frame.f_back
@@ -93,8 +101,10 @@ class FrameTrace:
         if event in ("call", "c_call"):
             start = time.perf_counter_ns()
             if reason == "begin":
-                self.frame += 1
+                self.frame = len(self.frames) + 1
                 self.frames.append(start)
+            elif module == "manifoldx._desktop" and name == "close":
+                self.frame = 0
             stack.append((id(frame), name, reason, self.frame, start, time.thread_time_ns()))
         elif stack and stack[-1][:2] == (id(frame), name):
             _, _, reason, sequence, start, cpu = stack.pop()
@@ -213,8 +223,12 @@ def replay(args):
         if len(trace.frames) != args.frames or len(trace.native_metrics) != args.frames + 1:
             raise RuntimeError("native update/present alignment mismatch")
         native_metrics = trace.native_metrics[1:]
-        if any(row is None for row in native_metrics):
-            raise RuntimeError("native update/present metrics missing")
+        for index, (metrics, present) in enumerate(zip(native_metrics, desktop["samples"], strict=True), 1):
+            if (metrics is None or present["sequence"] != index
+                    or metrics["interval_ns"] != (present["wall_interval_ns"] or 0)
+                    or metrics["submit_ns"] != present["submit_ns"]
+                    or metrics["present_ns"] != present["present_ns"]):
+                raise RuntimeError(f"native update/present metrics mismatch at frame {index}")
         controls = [span for thread in trace.buffers.values() for span in thread["spans"]
                     if span[1] == "positive_control"]
         expected = list(range(1, args.frames + 1)) if args.mode == "control" else []
