@@ -139,43 +139,78 @@ def test_the_stream_command_selects_the_native_engine(monkeypatch):
 
 
 def test_native_nature_loads_and_unloads_after_teleport_and_layer_switch(tmp_path, monkeypatch):
+    from manifoldx.components import Layer
+
+    from contravia.rules import trees
     from contravia.stream.entry import StreamApp
+    from contravia.stream.forest import NATURE_LAYER, Forest
 
     mx = native(monkeypatch)
     engine = mx.Engine("nature", width=160, height=90)
+    original_rows = Forest.rows
+
+    def rows(forest, level, a, b, field=None):
+        grown = original_rows(forest, level, a, b, field)
+        x, z, side = forest.terrain.node_box(level, a, b)
+        if x <= 1300.0 < x + side and z <= 1400.0 < z + side:
+            mangle = trees.of_species(np.array([[1300., 1400.]]), np.array([20.]), "mangle")
+            grown = mangle if grown is None else trees.join(grown, mangle)
+        return grown
+
+    monkeypatch.setattr(Forest, "rows", rows)
     app = StreamApp(engine, packed(tmp_path, wood=True), at=(1300.0, 1400.0))
-    try:
-        # This checks residency and cleanup, including on the software Vulkan runner.
-        deadline = monotonic() + 45
+    assert app.forest._native is engine._graphics
+
+    def vegetation():
+        layer = engine.world.query(Layer).read()
+        return {entity for entity, value in zip(layer.entities, layer.numpy().ravel())
+                if value == NATURE_LAYER}
+
+    def settle(visible, seconds=45):
+        deadline = monotonic() + seconds
         while monotonic() < deadline:
             engine.render_frame(dt=1 / 60)
             counts = app.forest.counts()
-            if counts["grass"] and counts["trees"] and not counts["waiting"]:
+            if not counts["waiting"] and bool(counts["trees"]) == visible:
                 break
-        assert counts["grass"] > 0 and counts["trees"] > 0 and counts["waiting"] == 0, counts
-        handles = [batch for plot in app.forest.plots.values() for _, batch in plot.live.values()]
-        assert any(len(batch.indices) > 1 for batch in handles)
-        old = {int(i) for batch in handles for i in batch.indices}
-        assert old & {e.slot for e in engine.world.query("Transform").read().entities}
+        assert counts["waiting"] == 0, counts
+        assert bool(counts["trees"]) == visible, counts
+        assert bool(vegetation()) == visible, counts
+        return counts
+
+    try:
+        counts = settle(True)
+        assert counts["grass"] > 0 and counts["trees"] > counts["mangroves"] > 0
+        assert any(len(ids) > 1 for plot in app.forest.plots.values() for ids, _ in plot.live.values())
+        old = vegetation()
+
+        # Leave one prepared publication queued ahead of the reset. A teleport
+        # must discard it before the native scene consumes the next frame.
+        forest = app.forest
+        node = next(node for node, plot in forest.plots.items() if plot.live)
+        plot = forest.plots[node]
+        key = next(iter(plot.live))
+        plot.live[key] = (np.empty(0, dtype=int), plot.live[key][1])
+        forest._step_native([node])
+        assert key in plot.pending
+        cancelled = engine._graphics.stream_visibility_stats()[-1]
         app._teleport_event({"x": 35_000, "z": 35_000})
-        assert not app.forest.plots
+        assert engine._graphics.stream_visibility_stats()[-1] > cancelled
+        assert not forest.plots
         assert engine.camera.layers == {0}
-        deadline = monotonic() + 10
-        while app.forest.waiting() and monotonic() < deadline:
-            engine.render_frame(dt=1 / 60)
-        assert not app.forest.waiting()
-        assert not old & {e.slot for e in engine.world.query("Transform").read().entities}
-        assert app.forest.counts()["trees"] == app.forest.counts()["grass"] == 0
+        settle(False, seconds=10)
+        assert old.isdisjoint(engine.world.query("Transform").read().entities)
+
         app._teleport_event({"x": 1300, "z": 1400})
-        deadline = monotonic() + 45
-        while monotonic() < deadline:
-            engine.render_frame(dt=1 / 60)
-            if app.forest.counts()["trees"]:
-                break
-        assert app.forest.counts()["trees"] > 0
+        settle(True)
+        assert old.isdisjoint(vegetation())
         app._layers_event({"nature": 0})
-        engine.render_frame(dt=1 / 60)
-        assert app.forest.counts()["trees"] == app.forest.counts()["grass"] == 0
+        assert engine.camera.layers == {0}
+        settle(False, seconds=10)
+        app._layers_event({"nature": 1})
+        settle(True)
+        assert engine.camera.layers is None
+        assert engine._graphics.stream_visibility_stats()[0] == 0
     finally:
         app.close()
         engine.close()
