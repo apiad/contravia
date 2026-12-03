@@ -47,7 +47,7 @@ def main(argv: list[str] | None = None) -> None:
     p.add_argument("--data", default="data/stream", help="the folder holding island.ctr and optional streets.ctg")
     p.add_argument("--at", type=_point, help="exact LAT,LON where the car starts (near the Capitolio by default)")
     p.add_argument("--layers", default="all", help='"all", "none", or a comma-separated list of layers')
-    p.add_argument("--screen", choices=["drive", "map"], default="drive", help="open driving or on the map")
+    p.add_argument("--screen", choices=["main", "drive", "map"], help="start at the menu, driving, or on the map")
     p.add_argument("--height", type=float, help="with --screen map: the camera's height over the island, in metres")
     p.add_argument("--yaw", type=float, default=0.0, help="with --screen map: the map's turn from north, in degrees")
     p.add_argument("--shot", help="render offscreen, save this PNG and exit")
@@ -98,8 +98,9 @@ def main(argv: list[str] | None = None) -> None:
     elif args.command == "play":
         from contravia.stream.entry import main as play
 
+        screen = args.screen or ("drive" if args.shot or args.at else "main")
         play(args.data, at=args.at, layers=args.layers, shot=args.shot, frames=args.frames,
-             screen=args.screen, height=args.height, yaw=args.yaw, size=args.size)
+             screen=screen, height=args.height, yaw=args.yaw, size=args.size)
     else:
         from contravia.stream.bench import main as bench
 

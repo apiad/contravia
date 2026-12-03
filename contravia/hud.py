@@ -128,12 +128,13 @@ def north_offset(yaw: float, side: float, size: float) -> tuple[float, float]:
 class Hud:
     """The HUD's panels, built when the engine starts, shown while driving and updated by the drive."""
 
-    def __init__(self, engine):
+    def __init__(self, engine, *, minimap_image=None):
         from manifoldx.camera import Camera
 
         self.engine = engine
         self.camera = Camera(fov=60, near=10.0, far=MINIMAP_LOW + 200.0)
         self.texture = None
+        self.minimap_image = minimap_image
         self.units, self.minimap_on, self.shown = "kmh", True, False
         self._frame = 0
         self._drawn, self._drawn_frame = None, 0  # the car's pose at the minimap's last render, and its frame
@@ -164,8 +165,9 @@ class Hud:
 
         e = self.engine
         e.gui.design_height = ui.DESIGN_H
-        self.texture = e.render_to_texture(self.camera, (self.minimap_px, self.minimap_px), live=False,
-                                           background="#25331f")
+        if self.minimap_image is None:
+            self.texture = e.render_to_texture(self.camera, (self.minimap_px, self.minimap_px), live=False,
+                                               background="#25331f")
         # Top left: the time, the day and the weather.
         self.weather_icon = Image(ui.icon("sol"), style_overrides={"width": 30, "height": 30})
         self.time_text = Text("10:00", style_overrides={"font": ui.TITLE, "font_size": 34, "fg": ui.PAPER})
@@ -177,7 +179,8 @@ class Hud:
         rim = Panel([Image(ui.ring(side + 2 * RIM, RIM), style_overrides={"width": side + 2 * RIM})],
                     anchor="top-right", offset=(MARGIN - RIM, MARGIN - RIM),
                     style_overrides={**CLEAR, "width": side + 2 * RIM, "height": side + 2 * RIM})
-        disc = Panel([Image(self.texture, style_overrides={"width": side, "radius": side // 2})],
+        self.disc_image = Image(self.texture or self.minimap_image, style_overrides={"width": side, "radius": side // 2})
+        disc = Panel([self.disc_image],
                      anchor="top-right", offset=(MARGIN, MARGIN), style_overrides={**CLEAR, "width": side, "height": side})
         car = Panel([Image(ui.arrow(22), style_overrides={"width": 22})], anchor="top-right",
                      offset=(MARGIN + side // 2 - 11, MARGIN + round(side / 2 * (1 + MINIMAP_CAR)) - 11),
@@ -222,7 +225,7 @@ class Hud:
         self.speed_text = Text("0", style_overrides={"font": ui.TITLE, "font_size": 76, "fg": ui.PAPER})
         self.gear_text = Text("N", style_overrides={"font": ui.TITLE, "font_size": 26, "fg": ui.INK})
         gear = Panel([self.gear_text], style_overrides={"padding": "2 9", "bg": ui.YELLOW})
-        self.units_text = Text("KM/H", style_overrides={"font": ui.BOLD, "font_size": 15, "fg": ui.PAPER})
+        self.units_text = Text("KM/H" if self.units == "kmh" else "MPH", style_overrides={"font": ui.BOLD, "font_size": 15, "fg": ui.PAPER})
         self.revs = Image(ui.revs(0, REV_SEGMENTS), style_overrides={"width": 150, "height": 10})
         self.lamp_texts = [Text(label, style_overrides={"font": ui.BOLD, "font_size": 12, "fg": ui.alpha(ui.PAPER, 0.25)})
                            for _, label in LAMPS]
@@ -477,7 +480,8 @@ class Hud:
         self.camera.up = forward.astype(np.float32)
         self.camera.far = self.height + 200.0
         self.camera.set_pose(position=tuple(centre + (0.0, self.height, 0.0)), target=tuple(centre))
-        self.engine.refresh_texture(self.texture)
+        if self.texture is not None:
+            self.engine.refresh_texture(self.texture)
         self._place_marks(car)
 
     def redraw_minimap(self) -> None:
