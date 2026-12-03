@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
+from collections import deque
 from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass, field
 from functools import lru_cache
 from math import hypot
+from time import perf_counter
 
 import numpy as np
 
@@ -21,7 +23,11 @@ from contravia.stream.shore import surface
 REACH = 520.0  # metres to the nearest point of a node
 SIDE = 400.0  # larger nodes show the distant ground cover alone
 MOVE = 5.0  # metres the camera moves before revisiting a node's LOD
-BATCH = 16  # instance group replacements per frame
+BATCH = 16  # instance group changes per frame
+NATURE_LAYER = 1  # the main scene uses the default layer 0
+CHUNK = 512  # rows in a single spawn or destruction
+INSTANCES = 2048  # rows published or destroyed per frame for each operation
+PUBLISH_SECONDS = 0.002  # stop taking new work after this much submission time
 JOBS = 4  # work admitted at once, including work that has already started for an old cut
 MEADOW = 0.065  # fraction of woodland density in grassland
 GRASS_STEP = 4.0
@@ -128,6 +134,21 @@ def _prepare(plants, eye, old_lod, old_near, old_grass):
     return batches, lod, near, active
 
 
+def _chunked_plan(plants, eye, old_lod, old_near, old_grass):
+    batches, lod, near, active = _prepare(plants, eye, old_lod, old_near, old_grass)
+    chunks = {}
+    for key, batch in batches.items():
+        for start in range(0, len(batch.ids), CHUNK):
+            end = start + CHUNK
+            chunks[key, start // CHUNK] = Batch(
+                batch.ids[start:end], batch.geometry, batch.pos[start:end],
+                *[None if values is None else values[start:end]
+                  for values in (batch.rot, batch.scale, batch.tint)],
+                batch.tile,
+            )
+    return chunks, lod, near, active
+
+
 class Forest:
     """Own the trees, mangroves and grass of the terrain nodes that are close and drawn."""
 
@@ -143,6 +164,9 @@ class Forest:
         self.plots: dict[tuple[int, int, int], Plot] = {}
         self._pool = ThreadPoolExecutor(workers, thread_name_prefix="stream-nature")
         self._jobs: set[Future] = set()
+        self._retirements = deque()
+        self._last_published = None
+        self._restore_layers = None
         self._meshes = {}
         self._tile_materials = {}
 
@@ -220,7 +244,7 @@ class Forest:
         if self.scatter_clear is not None:
             rows, grass = self._clear_streets(rows, grass)
         plants = Stand(rows, self.day) if rows is not None else None, grass
-        return plants, _prepare(plants, eye, None, None, None)
+        return plants, _chunked_plan(plants, eye, None, None, None)
 
     def _clear_streets(self, rows, grass):
         """Filter seed-stable placements before creating or refreshing any LOD batches."""
@@ -247,10 +271,10 @@ class Forest:
         return rows, grass[keep[:len(grass)]]
 
     def _refresh(self, plants, eye, lod, near, grass):
-        return plants, _prepare(plants, eye, lod, near, grass)
+        return plants, _chunked_plan(plants, eye, lod, near, grass)
 
     def update(self, drawn, eye) -> None:
-        """Retire removed nodes immediately and update nearby nodes within the frame's spawn budget."""
+        """Retire obsolete work and publish prepared rows within the frame budget."""
         eye = np.asarray(eye, float)
         ex, _, ez = (float(value) for value in eye)
         wanted = {}
@@ -285,66 +309,108 @@ class Forest:
         self._step(order)
 
     def _step(self, order):
-        from manifoldx.components import Material, Mesh, Tint, Transform
+        from manifoldx.components import Layer, Material, Mesh, Tint, Transform
 
-        spent = 0
+        started = perf_counter()
+        changed = published = retired = 0
+
+        def can_change():
+            return changed < BATCH and (not changed or perf_counter() - started < PUBLISH_SECONDS)
+
+        while self._retirements and can_change():
+            indices = self._retirements[0]
+            if retired + len(indices) > INSTANCES:
+                return
+            self._retirements.popleft()
+            self.engine.destroy(indices)
+            retired += len(indices)
+            changed += 1
+        if self._retirements:
+            return
+        if self._restore_layers is not None:
+            self.engine.camera.layers, = self._restore_layers
+            self._restore_layers = None
+        if self._last_published in order:
+            start = order.index(self._last_published) + 1
+            order = order[start:] + order[:start]
         for node in order:
             plot = self.plots[node]
-            for key in plot.live.keys() - plot.batches.keys():
-                self.engine.destroy(plot.live.pop(key)[1].indices)
+            for key, (_, handle) in tuple(plot.live.items()):
+                if key in plot.batches:
+                    continue
+                if not can_change() or retired + len(handle.indices) > INSTANCES:
+                    return
+                self.engine.destroy(handle.indices)
+                del plot.live[key]
+                retired += len(handle.indices)
+                changed += 1
             for key, batch in plot.batches.items():
                 old = plot.live.get(key)
                 if old is not None and np.array_equal(old[0], batch.ids):
                     continue
-                if spent == BATCH:
+                old_rows = 0 if old is None else len(old[0])
+                if (not can_change() or published + len(batch.ids) > INSTANCES
+                        or retired + old_rows > INSTANCES):
                     return
                 mesh = self._meshes.get(id(batch.geometry))
                 if mesh is None:
                     mesh = self._meshes[id(batch.geometry)] = Mesh(batch.geometry)
                 if batch.tile is None:
-                    material = self.grass_material if key[0] == "grass" else self.material
+                    material = self.grass_material if key[0][0] == "grass" else self.material
                 else:
                     if batch.tile not in self._tile_materials:
                         self._tile_materials[batch.tile] = canopy.material(self.engine, *batch.tile)
                     material = self._tile_materials[batch.tile]
-                components = [mesh, Material(material), Transform(pos=batch.pos, rot=batch.rot, scale=batch.scale)]
+                components = [mesh, Material(material), Layer(layer=NATURE_LAYER),
+                              Transform(pos=batch.pos, rot=batch.rot, scale=batch.scale)]
                 if batch.tint is not None:
                     components.append(Tint(rgb=batch.tint))
                 handle = self.engine.spawn(*components, n=len(batch.pos))
                 if old is not None:
                     self.engine.destroy(old[1].indices)
                 plot.live[key] = (batch.ids, handle)
-                spent += 1
+                published += len(batch.ids)
+                retired += old_rows
+                changed += 1
+                self._last_published = node
 
     def _retire(self, nodes):
-        handles = []
         for node in nodes:
             plot = self.plots.pop(node)
             if plot.future is not None:
                 plot.future.cancel()
-            handles.extend(handle.indices for _, handle in plot.live.values())
-        if handles:
-            self.engine.destroy(np.concatenate(handles))
+            self._retirements.extend(handle.indices for _, handle in plot.live.values())
 
     def reset(self) -> None:
-        """Drop the old cut immediately after a teleport or layer switch."""
+        """Invalidate the old cut and retire it through subsequent frames."""
         self._retire(list(self.plots))
+        if self._retirements and self._restore_layers is None:
+            layers = self.engine.camera.layers
+            self._restore_layers = (layers,)
+            self.engine.camera.layers = {0} if layers is None else layers - {NATURE_LAYER}
+        self._last_published = None
 
     def close(self) -> None:
         self.reset()
+        while self._retirements:
+            self.engine.destroy(self._retirements.popleft())
+        if self._restore_layers is not None:
+            self.engine.camera.layers, = self._restore_layers
+            self._restore_layers = None
         self._pool.shutdown(wait=True, cancel_futures=True)
 
     def waiting(self) -> int:
-        return sum(plot.plants is None or plot.future is not None or any(
-            key not in plot.live or not np.array_equal(batch.ids, plot.live[key][0])
-            for key, batch in plot.batches.items()) for plot in self.plots.values())
+        return len(self._retirements) + sum(
+            plot.plants is None or plot.future is not None or plot.live.keys() != plot.batches.keys() or any(
+                not np.array_equal(batch.ids, plot.live[key][0]) for key, batch in plot.batches.items())
+            for plot in self.plots.values())
 
     def counts(self) -> dict:
         """Count trees and grass currently submitted to the renderer."""
         lod = [0, 0, 0]
         grass = mangles = leaves = 0
         for plot in self.plots.values():
-            for key, (idx, handle) in plot.live.items():
+            for (key, _), (idx, _) in plot.live.items():
                 if key[0] == "grass":
                     grass += len(idx)
                 elif key[0] == "leaf":

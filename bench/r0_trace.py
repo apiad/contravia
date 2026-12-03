@@ -312,12 +312,20 @@ def replay(args):
         os.environ["MANIFOLDX_FRAME_PROBE"] = "1"
     else:
         os.environ.pop("MANIFOLDX_FRAME_PROBE", None)
-    if args.scenario == "backlog":
+    burst_released = threading.Event()
+    if args.scenario == "backlog" or args.burst_frame or args.worker_busy_ms:
         pack_cell = streaming._pack_native_cell
 
         def delayed_cell(*values, **kwargs):
-            time.sleep(0.35)
-            return pack_cell(*values, **kwargs)
+            if args.scenario == "backlog":
+                time.sleep(0.35)
+            until = time.thread_time_ns() + args.worker_busy_ms * 1_000_000
+            while time.thread_time_ns() < until:
+                pass
+            result = pack_cell(*values, **kwargs)
+            if args.burst_frame and not burst_released.wait(10.0):
+                raise RuntimeError("replay did not release its builder burst")
+            return result
 
         streaming._pack_native_cell = delayed_cell
     crossing = args.scenario in CROSSINGS
@@ -430,10 +438,13 @@ def replay(args):
     def replay_frame(event):
         nonlocal first_settled, first_moving, first_ready
         index = event["frame"]
+        if index + 1 == args.burst_frame:
+            burst_released.set()
         if args.mode in ("light-positive", "light-negative"):
             await_control()
         drive_start = min(args.warmup, 8) if args.scenario == "backlog" else args.warmup
-        if (crossing or args.scenario in ("urban", "contact", "bridge", "backlog")) and index == drive_start:
+        if (not args.parked and index == drive_start
+                and (crossing or args.scenario in ("urban", "contact", "bridge", "backlog"))):
             app.autopilot = (route, 0)
             if crossing:
                 x, z = route[0]
@@ -474,11 +485,11 @@ def replay(args):
                                        fleet.ground_y[0].tolist(), app.eye.tolist()])
             if crossing_trace and crossing_trace[-1][1] >= route_line.length - 4:
                 app.autopilot = None
-        if light and first_moving is None and not is_map and abs(app.car.speed) > 0.1:
+        if (light or args.sample_streaming) and first_moving is None and not is_map and abs(app.car.speed) > 0.1:
             first_moving = index + 1
-        if light and first_settled is None and not is_map and not app.waiting():
+        if (light or args.sample_streaming) and first_settled is None and not is_map and not app.waiting():
             first_settled = index + 1
-        if trace is not None or (light and index % 30 == 0):
+        if trace is not None or ((light or args.sample_streaming) and index % 30 == 0):
             samples.append({
                 "frame": index + 1, "wall_ns": time.perf_counter_ns(), "waiting": app.waiting(),
                 "position": [app.car.x, app.car.z, app.car.y],
@@ -487,7 +498,7 @@ def replay(args):
                 "autopilot_index": app.autopilot[1] if app.autopilot else None,
                 "streams": {name: streamer.stats() for name, streamer in (
                     ("terrain", app.streamer), ("street", app.street_streamer),
-                    ("staging", app._street_staging),
+                    ("staging", getattr(app, "_street_staging", None)),
                 ) if streamer is not None},
             })
 
@@ -569,7 +580,10 @@ def replay(args):
         "route": route.tolist() if crossing else None, "crossing_trace": crossing_trace,
         "crossing_fields": ["frame", "progress_m", "lateral_error_m", "x", "z", "y",
                             "speed_mps", "substeps", "wheel_contact_y", "camera_xyz"],
-        "setup_ns": setup_ns, "first_settled": first_settled, "first_moving": first_moving,
+        "setup_ns": setup_ns, "run_started_ns": started,
+        "burst_frame": args.burst_frame, "worker_busy_ms": args.worker_busy_ms,
+        "parked": args.parked, "sample_streaming": args.sample_streaming,
+        "first_settled": first_settled, "first_moving": first_moving,
         "light_python": light.rows if light else [],
         "light_python_fields": ["calls", "wall_ns", "cpu_ns", "cpu_excluding_tracked_children_ns"],
         "light_cpu_ticks_ns": light.cpu_ticks if light else [],
@@ -596,7 +610,15 @@ def main():
     parser.add_argument("--frames", type=int, default=720)
     parser.add_argument("--warmup", type=int, default=120)
     parser.add_argument("--contact-delay-ms", type=float, default=0.0)
+    parser.add_argument("--burst-frame", type=int, default=0)
+    parser.add_argument("--worker-busy-ms", type=int, default=0)
+    parser.add_argument("--parked", action="store_true", help="keep the initial camera at the start")
+    parser.add_argument("--sample-streaming", action="store_true", help="sample streaming in baseline mode")
     args = parser.parse_args()
+    if args.parked and args.scenario not in ("urban", "bridge"):
+        parser.error("--parked requires the urban or bridge replay")
+    if not 0 <= args.burst_frame < args.frames or args.worker_busy_ms < 0:
+        parser.error("invalid worker burst frame or CPU duration")
     if not 0 < args.warmup < args.frames <= 10000:
         parser.error("require 0 < warmup < frames <= 10000")
     replay(args)

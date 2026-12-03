@@ -159,9 +159,12 @@ def test_native_nature_loads_and_unloads_after_teleport_and_layer_switch(tmp_pat
         assert old & {e.slot for e in engine.world.query("Transform").read().entities}
         app._teleport_event({"x": 35_000, "z": 35_000})
         assert not app.forest.plots
-        assert not old & {e.slot for e in engine.world.query("Transform").read().entities}
-        for _ in range(8):
+        assert engine.camera.layers == {0}
+        deadline = monotonic() + 10
+        while app.forest.waiting() and monotonic() < deadline:
             engine.render_frame(dt=1 / 60)
+        assert not app.forest.waiting()
+        assert not old & {e.slot for e in engine.world.query("Transform").read().entities}
         assert app.forest.counts()["trees"] == app.forest.counts()["grass"] == 0
         app._teleport_event({"x": 1300, "z": 1400})
         deadline = monotonic() + 45
