@@ -12,7 +12,7 @@ import numpy as np
 import shapely
 from manifoldx.streaming import MeshData
 
-from contravia.stream import sidewalks
+from contravia.stream import sidewalk_profile, sidewalks
 from contravia.stream.street_section import (
     KERB, MEDIAN, PAVEMENT, REACH, Band, packed_section, section,
 )
@@ -116,7 +116,7 @@ class StreetSurface:
         self._node_layer = lru_cache(maxsize=1024)(self._make_node_layer)
         self._junction = lru_cache(maxsize=512)(self._make_junction)
         self._height_tile = lru_cache(maxsize=64)(self._build_height_tile)
-        self._sidewalk_sides = lru_cache(maxsize=1024)(self._sidewalk_sides)
+        self._walk_profiles = graph.sidewalk_profiles() if self._packed else b""
         self.structures = Structures(self)
 
     def _layer(self, ref):
@@ -235,23 +235,17 @@ class StreetSurface:
     def _sidewalk_sides(self, ref):
         edge = self._edge(ref)
         profile = self.graph.profile(ref)
-        tags = profile["osm"]
         if (self._layer(ref) or profile.get("layer", 0)
                 or self._node_layer(edge["a"]) or self._node_layer(edge["b"])):
             return False, False
-        urban = tags["highway"] in sidewalks.LOCAL
-        if tags["highway"] in sidewalks.ARTERIAL:
-            neighbors = (self.graph.profile(abs(mouth))["osm"]
-                         for node in (edge["a"], edge["b"])
-                         for mouth in self.graph.nodes[node]["mouths"] if abs(mouth) != ref)
-            urban = any(neighbor["highway"] in sidewalks.LOCAL
-                        or (neighbor["highway"] in sidewalks.ARTERIAL and any(sidewalks.sides(neighbor, False)))
-                        for neighbor in neighbors)
-        return sidewalks.sides(tags, urban)
+        selection = self._walk_profiles[ref - 1]
+        return bool(selection & sidewalk_profile.LEFT and selection & sidewalk_profile.URBAN), bool(
+            selection & sidewalk_profile.RIGHT and selection & sidewalk_profile.URBAN)
 
     def _sidewalk_corners(self, nodes):
         """Join eligible mouth endpoints along the normalized exterior ring."""
-        for node in sorted(nodes):
+        owners = {self.graph.nodes[node].get("compound_owner", node) for node in nodes}
+        for node in sorted(owners):
             record = self.graph.nodes[node]
             compound = record.get("compound")
             if compound:

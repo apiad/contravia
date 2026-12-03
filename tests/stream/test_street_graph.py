@@ -87,6 +87,32 @@ def test_packed_graph_keeps_topology_properties_and_original_direction(tmp_path,
     assert len(g.nodes["7"]["mouths"]) == 2  # explicit short link, separate from the adjacent mouth
 
 
+def test_existing_pack_derives_identical_sidewalk_profiles(tmp_path, roads, monkeypatch):
+    from contravia.stream import sidewalk_profile
+
+    pack_streets(roads, tmp_path)
+    path = tmp_path / NAME
+    with closing(StreetGraph(path)) as packed:
+        expected = packed.sidewalk_profiles()
+    cache = tmp_path / f"streets.sidewalk-v{sidewalk_profile.VERSION}"
+    assert not cache.exists()
+    with closing(sqlite3.connect(path)) as db:
+        manifest = json.loads(db.execute("SELECT record FROM manifest").fetchone()[0])
+        del manifest["sidewalks"]
+        db.execute("UPDATE manifest SET record = ?", (json.dumps(manifest),))
+        db.commit()
+    with closing(StreetGraph(path)) as installed:
+        assert installed.sidewalk_profiles() == expected
+    assert cache.read_bytes().endswith(expected)
+
+    def unexpected(*args):
+        pytest.fail("A valid cache must avoid walking the graph")
+
+    monkeypatch.setattr(sidewalk_profile, "resolve", unexpected)
+    with closing(StreetGraph(path)) as reopened:
+        assert reopened.sidewalk_profiles() == expected
+
+
 def test_long_edge_cell_queries_and_station_cuts(tmp_path, roads):
     pack_streets(roads, tmp_path)
     g = StreetGraph(tmp_path / NAME)
