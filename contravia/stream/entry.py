@@ -323,7 +323,8 @@ class StreamApp:
         """A node's mesh: the cover's tones and materials only while that layer is on."""
         return self.terrain.mesh(level, a, b, cover=self.layers.enabled(COVER),
                                  nature=self.layers.enabled(NATURE), scatter_clear=self.scatter_clear,
-                                 structures=getattr(self.street_surface, "structures", None))
+                                 structures=getattr(self.street_surface, "structures", None),
+                                 block_floor=floor)
 
 
     def _show_sea(self, opening=None) -> None:
