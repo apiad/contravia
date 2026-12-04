@@ -1,0 +1,14 @@
+[package]
+name = "contravia-frame"
+version = "0.1.0"
+edition = "2021"
+license = "GPL-3.0-or-later"
+publish = false
+
+[lib]
+name = "_contravia_frame"
+crate-type = ["cdylib"]
+
+[dependencies]
+manifoldx-sdk = { git = "https://github.com/gia-uh/manifoldx", rev = "6f2d60d70c77d4a257c7ebbeb05651ef21c9da5f" }
+pyo3 = { version = "0.30.1", features = ["extension-module"] }
