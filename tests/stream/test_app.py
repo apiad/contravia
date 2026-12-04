@@ -218,6 +218,7 @@ def test_native_nature_loads_and_unloads_after_teleport_and_layer_switch(tmp_pat
 
 def test_player_menu_starts_pauses_and_restarts_the_same_stream(tmp_path, monkeypatch):
     from contravia.stream.free_drive import FreeDriveApp
+    from contravia.stream.native_drive import NativeDrive
 
     mx = native(monkeypatch)
     engine = mx.Engine("stream-menu", width=320, height=180)
@@ -241,6 +242,10 @@ def test_player_menu_starts_pauses_and_restarts_the_same_stream(tmp_path, monkey
             frame()
         assert app.mode == "drive"
         app.drop_curtain()
+        while app.driven is None and monotonic() < deadline:
+            frame()
+        assert isinstance(app.driven, NativeDrive)
+        assert app.driven.runtime.phase == "running"
         frame()
 
     try:
@@ -250,8 +255,10 @@ def test_player_menu_starts_pauses_and_restarts_the_same_stream(tmp_path, monkey
         press("Escape")
         assert app.menu.current == "pause"
         pose = (app.car.x, app.car.z, app.car.yaw)
+        steps = app.driven.runtime.stats()["vehicle_steps"]
         press("w")
         assert (app.car.x, app.car.z, app.car.yaw) == pose
+        assert app.driven.runtime.stats()["vehicle_steps"] == steps
         press("Escape")
         assert app.menu.current is None and app.mode == "drive"
         low = app.eye[1]
@@ -281,6 +288,13 @@ def test_player_menu_starts_pauses_and_restarts_the_same_stream(tmp_path, monkey
         assert app.menu.current == "main"
         start()
         assert app._session == 2 and app.destination is None
+        steps = app.driven.runtime.stats()["vehicle_steps"]
+        engine.input._record_key_down("w", ())
+        for _ in range(24):
+            engine.render_frame(dt=1 / 60)
+        engine.input._record_key_up("w", ())
+        assert app.driven.runtime.stats()["vehicle_steps"] >= steps + 24
+        assert app.car.speed > 0.1
     finally:
         app.close()
         engine.close()
