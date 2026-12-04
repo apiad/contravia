@@ -1,6 +1,6 @@
 """Run the packed game screens and asynchronous preparation around the native desktop policy."""
 
-from math import atan2, pi
+from math import atan2, pi, radians
 from threading import Event, Thread
 from time import perf_counter
 
@@ -11,7 +11,7 @@ from contravia.car import CarState
 from contravia.clock import parse_at
 from contravia.stream.contact import ResidentContact
 from contravia.stream.driving_hud import DRIVING_PAGE, DrivingHud
-from contravia.stream.entry import CONTACT_RADIUS, RECENTRE
+from contravia.stream.entry import CONTACT_RADIUS, MAP_H, RECENTRE
 from contravia.stream.free_drive import PAUSE_PAGE, FreeDriveApp
 from contravia.stream.menu_paint import MAP_PAGE
 from contravia.stream.native_drive import NativeDrive
@@ -25,7 +25,14 @@ PAUSE_VIEW = 2
 class NativeFreeDrive(FreeDriveApp):
     """The existing free-drive screens and world producers with a desktop-owned frame policy."""
 
-    def __init__(self, engine, data, at=None, layers="all"):
+    def __init__(self, engine, data, at=None, layers="all", *, screen="main", height=None, yaw=0.0):
+        if screen not in ("main", "drive", "map"):
+            raise ValueError(f"screen must be main, drive or map, got {screen!r}")
+        self._requested_at = at
+        self._direct_screen = None if screen == "main" else screen
+        self._direct_height = height
+        self._direct_yaw = radians(yaw)
+        self._direct_started = False
         feedback = _core_native._DesktopFeedback()
         super().__init__(engine, data, at=at, layers=layers, desktop_feedback=feedback)
         self._feedback = feedback
@@ -45,6 +52,9 @@ class NativeFreeDrive(FreeDriveApp):
         self._stop = Event()
         self._producer = None
         self._failure = None
+        if self._direct_screen is not None:
+            self.menu._first = None
+            self.menu.show(None)
 
     def _prepare_driving_hud(self, _=None):
         self._driving_hud = DrivingHud(self.engine, self._hud_feed, self.graph, self.hud,
@@ -57,12 +67,44 @@ class NativeFreeDrive(FreeDriveApp):
         self._loading.paint(1.0, *self._size)
         runtime.prepare_page(LOADING_PAGE, self._loading.panels)
         self._presenter.publish(self._size)
+        if self._direct_screen is not None and not self._direct_started:
+            self._direct_started = True
+            self._begin_direct()
         self._producer = Thread(target=self._serve, name="stream-native-session", daemon=True)
         self.engine.manage_stream_producer(self._close_producer)
         self._producer.start()
 
+    def _begin_direct(self):
+        """Start the packed session at once, with the same car setup and contact the menu uses."""
+        at = self._requested_at
+        position = self._position(at)
+        heading = 0.0
+        if at is None and self.navigation is not None:
+            spawn = self.navigation.router.spawn_near(position)
+            if spawn is not None:
+                position, (dx, dz) = spawn
+                heading = atan2(dz, dx)
+        self.menu.chosen = self.menu.default_model
+        self.in_drive = True
+        self.mode = "drive"
+        self.clock.resume()
+        if self._direct_screen == "map":
+            centre = self._position(at) if at is not None else self.terrain.centre
+            height = MAP_H if self._direct_height is None else float(self._direct_height)
+            self.map = mapview.MapCam(*centre, height, self._direct_yaw)
+            self.mode = "map"
+            self.clock.pause()
+        self._start_rig(self.menu.default_model, None, "moderno", position, heading)
+        if self.map is None:
+            self._menu_input.select(None, {}, drive=True)
+        else:
+            self._menu_input.select(None, {}, drive=True,
+                                    map_camera=(self.map.x, self.map.z, self.map.h, self.map.yaw))
+        self._presenter._selection = (None, True)
+
     def run(self):
-        policy = _contravia_frame.frame_policy(driving=False, pages=(DRIVING_PAGE, PAUSE_PAGE, 0, 0),
+        policy = _contravia_frame.frame_policy(driving=self._direct_screen is not None,
+                                              pages=(DRIVING_PAGE, PAUSE_PAGE, 0, 0),
                                               menu=self._menu_input.feed, map_page=MAP_PAGE)
         self.engine.run_native(policy, vehicle_feed=self._vehicle_feed, feedback=self._feedback,
                                gui_feed=self._hud_feed, recenter=RECENTRE)
@@ -186,6 +228,8 @@ class NativeFreeDrive(FreeDriveApp):
         mode, projection = view
         if mode == MAP_VIEW:
             if self.menu.current != "map":
+                # The native policy already owns this camera; showing the screen must not start a Python flight.
+                self.map = mapview.MapCam(*projection[:4])
                 self.menu.show("map")
                 self._presenter._selection = MAP_PAGE, id(self.menu.screens["map"].map_page)
             self.map = mapview.MapCam(*projection[:4])
