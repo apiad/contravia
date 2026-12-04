@@ -101,9 +101,10 @@ class BlockFaces:
         if len(left_xy) < 2 or len(right_xy) < 2:
             return None
         left_line, right_line = _line(left_xy), _line(right_xy)
-        ribbon = shapely.set_precision(
-            shapely.Polygon(np.vstack((left_line.coords, right_line.coords))), SNAP)
-        return (f"e:{ident}:L", left_line, f"e:{ident}:R", right_line, shapely.make_valid(ribbon))
+        # A tight bend can fold its two sides into a self-intersecting ribbon.
+        ribbon = shapely.make_valid(shapely.Polygon(np.vstack((left_line.coords, right_line.coords))))
+        ribbon = shapely.set_precision(ribbon, SNAP)
+        return (f"e:{ident}:L", left_line, f"e:{ident}:R", right_line, ribbon)
 
     def _junction_lines(self, node):
         """The ground ring of one junction or compound, its holes and its plate."""
