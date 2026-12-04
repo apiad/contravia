@@ -223,6 +223,8 @@ class StreetStreamer(QuadStreamer):
             return super()._plan(selected, x, z, height, **options)
         if visible_only:
             visible = self._drawn.keys() - self._results.keys()
+            if self._native_crossfade and self._show_cut and not self._terrain_cut <= visible:
+                return visible - self._fade_staged, [], []
             return (visible & self._terrain_cut if self._show_cut else set()), [], []
         show, wanted = set(), []
         for node in selected:
