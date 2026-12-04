@@ -7,6 +7,7 @@ from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass, field
 from functools import lru_cache
 from math import hypot
+from threading import Event, Thread
 from time import perf_counter
 
 import numpy as np
@@ -521,3 +522,69 @@ class Forest:
                         mangles += len(idx)
         return {"trees": sum(lod), "mangroves": mangles, "lod": lod, "leaves": leaves, "grass": grass,
                 "nodes": len(self.plots), "waiting": self.waiting()}
+
+
+class ForestPublisher:
+    """Publish the latest visible cut without making the desktop wait for vegetation."""
+
+    def __init__(self, forest):
+        self._forest = forest
+        self._request = (0, (), (0.0, 0.0, 0.0))
+        self._result = (0, forest.counts(), 0.0)
+        self._wake = Event()
+        self._stop = False
+        self._failure = None
+        self._thread = Thread(target=self._run, name="stream-vegetation", daemon=True)
+        self._thread.start()
+
+    def update(self, drawn, eye):
+        if self._failure is not None:
+            raise RuntimeError("could not publish streamed vegetation") from self._failure
+        self._request = self._request[0], drawn, tuple(eye)
+        self._wake.set()
+
+    def reset(self):
+        generation, _, eye = self._request
+        self._request = generation + 1, (), eye
+        self._wake.set()
+
+    def _run(self):
+        generation = 0
+        next_summary = 0.0
+        try:
+            while True:
+                self._wake.wait()
+                self._wake.clear()
+                if self._stop:
+                    return
+                requested, drawn, eye = self._request
+                if requested != generation:
+                    self._forest.reset()
+                    generation = requested
+                    next_summary = 0.0
+                started = perf_counter()
+                self._forest.update(drawn, eye)
+                finished = perf_counter()
+                if finished >= next_summary:
+                    self._result = generation, self._forest.counts(), (finished - started) * 1000
+                    next_summary = finished + 0.067
+        except Exception as error:
+            self._failure = error
+        finally:
+            self._forest.close()
+
+    @property
+    def cost(self):
+        return self._result[2]
+
+    def waiting(self):
+        generation, counts, _ = self._result
+        return counts["waiting"] + (generation != self._request[0])
+
+    def counts(self):
+        return self._result[1]
+
+    def close(self):
+        self._stop = True
+        self._wake.set()
+        self._thread.join()

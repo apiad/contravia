@@ -193,6 +193,10 @@ class FreeDriveApp(StreamApp):
         engine.on("startup")(self._prepare_driving_hud)
 
     def _started(self, _=None):
+        if getattr(self.engine, "_desktop_ran", False) and self.forest._native is not None:
+            from contravia.stream.forest import ForestPublisher
+
+            self.forest = ForestPublisher(self.forest)
         from contravia.stream.materials import upload_ground_tiles
 
         upload_ground_tiles(self.engine, self.material.baked)

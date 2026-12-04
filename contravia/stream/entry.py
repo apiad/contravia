@@ -335,7 +335,7 @@ class StreamApp:
         if self.streamer is not None and self.layers.enabled(NATURE):
             started = perf_counter()
             self.forest.update(self.streamer.drawn(), self.eye)
-            self.layers.cost[NATURE] = (perf_counter() - started) * 1000
+            self.layers.cost[NATURE] = getattr(self.forest, "cost", (perf_counter() - started) * 1000)
         else:
             self.forest.update((), self.eye)
             self.layers.cost[NATURE] = 0.0
