@@ -72,6 +72,7 @@ class ContactWorker:
         self._grid = ((terrain.ox, terrain.oz), terrain.step, (terrain.rows, terrain.cols))
         self.snapshot = Snapshot(0, 0, None, 0)
         self._request = None
+        self._ordered_request = None
         self._feedback = feedback
         self._feedback_tick = None
         self._feedback_destination = None
@@ -82,7 +83,20 @@ class ContactWorker:
         self._thread.start()
 
     def focus(self, generation, x, z, yaw, speed, radius):
-        """Order required tiles first, then lead the car in its direction of travel."""
+        """Replace the demand without computing or waiting on the corridor."""
+        self._request = generation, x, z, yaw, speed, radius
+
+    def _corridor(self):
+        request = self._request
+        if request is None:
+            return None
+        if request != self._ordered_request:
+            self._ordered = self._order(*request)
+            self._ordered_request = request
+        return self._ordered
+
+    @staticmethod
+    def _order(generation, x, z, yaw, speed, radius):
         ahead = max(-80.0, min(80.0, speed * 2.0))
         dx, dz = cos(yaw) * ahead, sin(yaw) * ahead
 
@@ -97,7 +111,7 @@ class ContactWorker:
         ordered = tuple(sorted(corridor, key=lambda key: (
             key not in required, distance(key, x, z), distance(key, x + dx, z + dz), key,
         )))
-        self._request = generation, ordered
+        return generation, ordered
 
     def _build(self, a, b):
         terrain = self.terrain
@@ -154,7 +168,7 @@ class ContactWorker:
         failed = None
         while not self._stop.is_set():
             self._follow_desktop()
-            request = self._request
+            request = self._corridor()
             if request is None:
                 self._stop.wait(0.002)
                 continue
@@ -178,7 +192,7 @@ class ContactWorker:
                 failed = str(exc)
                 self._publish(generation, tiles, failed)
                 continue
-            current = self._request
+            current = self._corridor()
             if (current is not None and current[0] == generation
                     and missing in current[1] and not self._stop.is_set()):
                 tiles[missing] = tile

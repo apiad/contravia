@@ -4,7 +4,7 @@ from dataclasses import asdict, replace
 from math import asin, atan2
 
 import numpy as np
-from manifoldx import _core_native
+from manifoldx import Transform, _core_native
 from manifoldx.vehicles.assists import ASSISTS
 from manifoldx.vehicles.body import matrices
 
@@ -33,6 +33,26 @@ class NativeDrive:
         self._steered = [i for i, wheel in enumerate(spec.wheels) if wheel.steered]
         self._rest = [spec.mass * G / len(spec.wheels) / max(wheel.spring, 1.0) for wheel in spec.wheels]
         self._read_placement()
+
+    def desktop_bindings(self, engine, model, handles, contact, feedback, radius):
+        """Declare the game's solid model, wheels and streamed contact to the desktop owner."""
+        def target(handle):
+            return engine.world._handles(handle._entities)
+
+        anchor = engine.spawn(Transform())
+        wheels = iter(range(len(self.spec.wheels)))
+        unit = (1.0, 1.0, 1.0)
+        origin = (0.0, 0.0, 0.0)
+        parts = []
+        for part in model.parts:
+            wheel = (next(wheels), tuple(part.pivot)) if part.kind == "wheel" else None
+            parts.extend((target(handle), origin, wheel, unit) for handle in handles[part.name])
+        return {
+            "vehicle": (self.runtime, target(anchor), ([], [], [], [], []), unit, 6),
+            "vehicle_parts": parts,
+            "vehicle_contact": (contact.feed, radius, 1.0),
+            "feedback": feedback,
+        }
 
     def _read_placement(self):
         snapshot = self.runtime.snapshot()
