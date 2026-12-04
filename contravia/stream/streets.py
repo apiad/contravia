@@ -603,6 +603,11 @@ class StreetSurface(StreetContact):
         if fill:
             embankment = self.structures.embankment(level, a, b)
             support = self.structures.fill(bounds, triangles, *fill) if embankment is None else embankment[1]
+            if len(support):
+                from contravia.stream.structures import weld_fill_top
+
+                ground = None if embankment is None else embankment[0].positions + [x, 0, z]
+                support = weld_fill_top(support, triangles, ground)
         if self._packed and level <= 1:
             pavement, paint = self._sidewalk_triangles((x, z, x + side, z + side))
             if pavement is not None:
@@ -615,7 +620,7 @@ class StreetSurface(StreetContact):
         triangles[flip] = triangles[flip][:, [0, 2, 1]]
         normals[flip] *= -1
         if structures:
-            shell, paint = clip_sections(self.structures, bounds, level)
+            shell, paint = clip_sections(self.structures, bounds, level, (a, b))
             if support is not None and len(support):
                 from contravia.stream.rules.structures import FILL_COLOR
 

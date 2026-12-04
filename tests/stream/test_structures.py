@@ -6,7 +6,9 @@ import shapely
 
 from contravia.stream.probe import wheel_steps
 from contravia.stream.streets import StreetSurface, _hits
-from contravia.stream.structures import _join_terrain_children, _terrain_fill_union, _tunnel_liner, cut_ground
+from contravia.stream.structures import (
+    _join_retaining_rim, _join_terrain_children, _quad, _terrain_fill_union, _tunnel_liner, cut_ground, weld_fill_top,
+)
 from tests.stream.test_streets import Graph, Ground
 
 
@@ -187,6 +189,25 @@ def test_parent_embankment_mesh_drops_only_internal_child_aprons():
     assert len(faces) == 6
     apron = faces[(faces[..., 1] < 0).any(axis=1)]
     assert (apron[..., 0].max(axis=1) > 2).all()
+
+
+def test_portal_retaining_wall_reuses_both_terrain_rim_edges():
+    wall = _quad([0, 0, 0], [4, 0, 0], [4, 4, 0], [0, 4, 0])
+    rim = np.array([[[0, 2, 0], [2, 3, 0]], [[2, 3, 0], [4, 2, 0]]], dtype=float)
+    untouched, joined = _join_retaining_rim(wall, rim)
+    assert not len(untouched)
+    edges = {(tuple(a), tuple(b)) for face in joined for a, b in zip(face, np.roll(face, -1, axis=0))}
+    assert all((tuple(b), tuple(a)) in edges for a, b in rim)
+    assert joined[..., 1].max() == 3
+
+
+def test_fill_top_weld_keeps_the_terrain_vertices():
+    soil = np.array([[0, 0, 0], [4, 0, 0]])
+    road = np.array([[[0, 1, 0], [4, 1, 0], [4, 1, 4]]])
+    walls = _quad(soil[0], soil[1], [4.0002, 1.0004, 0], [0.0002, 1.0004, 0])
+    welded = weld_fill_top(walls, road, soil)
+    np.testing.assert_array_equal(welded[0], [soil[0], soil[1], road[0, 1]])
+    np.testing.assert_array_equal(welded[1], [soil[0], road[0, 1], road[0, 0]])
 
 
 def test_cut_ground_preserves_winding_and_interpolates_attributes():

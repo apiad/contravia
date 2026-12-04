@@ -335,7 +335,7 @@ class Structures:
             (triangles[materials == 2], rules.UNDERSIDE_COLOR, True),
         )
 
-    def draw_parts(self, bounds, level):
+    def draw_parts(self, bounds, level, *, retaining=None):
         """Assemble packed liners before clipping the visible skin to a tile."""
         parts, liners = [], []
         for ref in self.refs(bounds, level):
@@ -344,7 +344,7 @@ class Structures:
                 parts.extend(section)
             else:
                 liners.append(ref)
-                parts.extend(section[2:])
+                _append_open_cut(section[2:], parts, retaining)
         if liners:
             parts.extend(self._join_liners(tuple(sorted(liners))))
         return parts
@@ -638,12 +638,94 @@ class Structures:
                 yield _sweep(low, high), rules.CONCRETE_COLOR
 
 
-def clip_sections(structures, bounds, level):
+def _append_open_cut(section, parts, retaining):
+    for part in section:
+        if not len(part[0]):
+            continue
+        target = retaining if retaining is not None and part[1] == rules.CONCRETE_COLOR else parts
+        target.append(part)
+
+
+def _portal_rim(structures, bounds, level, tile):
+    """Find the emitted terrain edges that define the actual opening rim."""
+    from contravia.stream.streets import _expand
+
+    opening = structures.opening(_expand(bounds, 0.001), level)
+    if opening.is_empty:
+        return np.empty((0, 2, 3))
+    ground = structures.surface.terrain.mesh(level, *tile, structures=structures)
+    if ground is None:
+        return np.empty((0, 2, 3))
+    x, z = bounds[:2]
+    triangles = ground.positions[ground.indices.reshape(-1, 3)] + [x, 0, z]
+    normal = np.cross(triangles[:, 1] - triangles[:, 0], triangles[:, 2] - triangles[:, 0])
+    edges = triangles[normal[:, 1] > 1e-8][:, [[0, 1], [1, 2], [2, 0]]].reshape(-1, 2, 3)
+    plan = edges[..., [0, 2]]
+    outline = opening.boundary
+    inside = ((plan >= np.asarray(bounds[:2]) - 0.0002) &
+              (plan <= np.asarray(bounds[2:]) + 0.0002)).all(axis=(1, 2))
+    on_rim = inside & (shapely.distance(shapely.points(plan), outline) < 0.0002).all(axis=1)
+    on_rim &= shapely.distance(shapely.points(plan.mean(axis=1)), outline) < 0.0002
+    return edges[on_rim & (plan[:, 0] != plan[:, 1]).any(axis=1)]
+
+
+def _join_retaining_rim(walls, rim):
+    """Use the ground's directed rim edge as the top of each matching wall span."""
+    lines = shapely.linestrings(rim[..., [0, 2]])
+    tree = shapely.STRtree(lines)
+    joined, untouched = [], []
+    for pair in walls.reshape(-1, 2, 3, 3):
+        foot_a, foot_b, top_b = pair[0]
+        top_a = pair[1, 2]
+        start, end = foot_a[[0, 2]], foot_b[[0, 2]]
+        along = end - start
+        run = np.linalg.norm(along)
+        if run == 0:
+            untouched.extend(pair)
+            continue
+        candidates = tree.query(shapely.LineString([start, end]), predicate="dwithin", distance=0.0002)
+        controls = {0.: top_a, 1.: top_b}
+        reverse = None
+        for edge in rim[np.sort(candidates)]:
+            xy = edge[:, [0, 2]] - start
+            station = xy @ along / run ** 2
+            if station.min() < -0.0002 / run or station.max() > 1 + 0.0002 / run:
+                continue
+            if np.linalg.norm(xy - station[:, None] * along, axis=1).max() > 0.0002:
+                continue
+            if (edge[:, 1] <= foot_a[1] + station * (foot_b[1] - foot_a[1])).any():
+                continue
+            reverse = station[0] > station[1]
+            for t, point in zip(station, edge):
+                key = round(float(np.clip(t, 0, 1)), 8)
+                controls[key] = point
+        if reverse is None:
+            untouched.extend(pair)
+            continue
+        stations = sorted(controls)
+        for low, high in zip(stations[:-1], stations[1:]):
+            top_a, top_b = controls[low], controls[high]
+            a, b = top_a.copy(), top_b.copy()
+            a[1] = foot_a[1] + low * (foot_b[1] - foot_a[1])
+            b[1] = foot_a[1] + high * (foot_b[1] - foot_a[1])
+            faces = _quad(a, b, top_b, top_a)
+            joined.extend(faces[:, [0, 2, 1]] if reverse else faces)
+    return np.asarray(untouched).reshape(-1, 3, 3), np.asarray(joined).reshape(-1, 3, 3)
+
+
+def clip_sections(structures, bounds, level, tile=None):
     """Clip shell triangles in 3D, including vertical faces on a node boundary."""
     x, z, u, v = bounds
     triangles, colors = [], []
-    parts = structures.draw_parts(bounds, level)
-    parts.extend(part for ref in structures.approaches(bounds, level) for part in structures.approach(ref)[0])
+    retaining = [] if tile is not None and structures.surface._packed and level <= 1 else None
+    parts = structures.draw_parts(bounds, level, retaining=retaining)
+    for ref in structures.approaches(bounds, level):
+        _append_open_cut(structures.approach(ref)[0], parts, retaining)
+    if retaining:
+        rim = _portal_rim(structures, bounds, level, tile)
+        for walls, color in retaining:
+            untouched, joined = _join_retaining_rim(walls, rim)
+            parts.extend(((untouched, color), (joined, color, True)))
     for faces, color, *oriented in parts:
         low, high = faces.min(axis=1), faces.max(axis=1)
         keep = (high[:, 0] >= x) & (high[:, 2] >= z) & (low[:, 0] < u) & (low[:, 2] < v)
@@ -741,6 +823,35 @@ def _terrain_fill_union(ground, side, support):
         facade=extend(ground.facade) if ground.facade is not None else None,
     )
     return mesh, triangles[materials == 1]
+
+
+def weld_fill_top(walls, road, ground):
+    """Share the road's exact vertices where its edge matches an exposed fill edge."""
+    from scipy.spatial import cKDTree
+
+    vertices, wall_ids = np.unique(walls.reshape(-1, 3), axis=0, return_inverse=True)
+    road_points, road_ids = np.unique(road.reshape(-1, 3), axis=0, return_inverse=True)
+    wall_sides = wall_ids.reshape(-1, 3)[:, [[0, 1], [1, 2], [2, 0]]].reshape(-1, 2)
+    road_sides = road_ids.reshape(-1, 3)[:, [[0, 1], [1, 2], [2, 0]]].reshape(-1, 2)
+    sides, incidence = np.unique(np.sort(wall_sides, axis=1), return_counts=True, axis=0)
+    road_edges = {tuple(edge) for edge in np.sort(road_sides, axis=1)}
+    distance, nearest = cKDTree(road_points).query(vertices, distance_upper_bound=rules.FILL_SNAP)
+    movable = np.isfinite(distance)
+    if ground is not None:
+        anchored, _ = cKDTree(ground).query(vertices, distance_upper_bound=rules.FILL_SNAP / 10)
+        movable &= ~np.isfinite(anchored)
+    for a, b in sides[incidence == 1]:
+        if not (movable[a] and movable[b]):
+            continue
+        edge = tuple(sorted((nearest[a], nearest[b])))
+        if edge in road_edges:
+            vertices[[a, b]] = road_points[nearest[[a, b]]]
+    welded = vertices[wall_ids].reshape(walls.shape)
+    before = np.cross(walls[:, 1] - walls[:, 0], walls[:, 2] - walls[:, 0])
+    after = np.cross(welded[:, 1] - welded[:, 0], welded[:, 2] - welded[:, 0])
+    if (np.einsum("ij,ij->i", before, after) < 0).any():
+        return walls
+    return welded[np.linalg.norm(after, axis=1) > 1e-8]
 
 
 def _triangle_weights(original, coords):
