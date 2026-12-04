@@ -135,6 +135,7 @@ impl View {
         chase: camera::Pose,
         output: &mut FrameOutput,
         origin: [f64; 2],
+        ready: bool,
     ) {
         let held = |mask| f64::from(u8::from(input.held & mask != 0));
         if let Some(map) = self.map.as_mut() {
@@ -148,8 +149,28 @@ impl View {
         }
         let destination = self.map.map_or(chase, camera::MapCamera::pose);
         if let Some(flight) = self.flight.as_mut() {
-            let (pose, done) = flight.step(destination, input.dt);
+            let (pose, done) = flight.step(destination, input.dt, ready || self.map.is_some());
             self.pose = pose;
+            if !done {
+                if let Some(query) = input.contact_query {
+                    let [x, _, z] = self.pose.eye;
+                    let mut sample = manifoldx_sdk::ContactSample::default();
+                    // The desktop owner keeps this snapshot pinned for the policy call.
+                    unsafe {
+                        query(
+                            input.contact_context,
+                            x,
+                            z,
+                            f64::NAN,
+                            f64::INFINITY,
+                            &mut sample,
+                        )
+                    };
+                    if sample.flags & 1 != 0 {
+                        self.pose.eye[1] = self.pose.eye[1].max(sample.height + 1.5);
+                    }
+                }
+            }
             if done {
                 self.flight = None;
             }
@@ -306,8 +327,9 @@ impl Policy {
             input.held = 0;
             input.wheel = [0.0; 2];
         }
+        let ready = self.menu.as_ref().is_none_or(menu::MenuLane::scene_ready);
         if let Some(view) = self.view.as_mut() {
-            view.update(&input, chase, &mut output, input.scene_origin);
+            view.update(&input, chase, &mut output, input.scene_origin, ready);
         } else if input.vehicle_present != 0 {
             chase.write(&mut output, input.scene_origin, 1.0, 15_000.0);
         }

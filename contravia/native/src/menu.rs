@@ -1,5 +1,6 @@
 //! Menu declarations shared without waiting on the UI producer.
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use manifoldx_sdk::FrameInput;
@@ -53,13 +54,19 @@ impl MenuPage {
 }
 
 #[pyclass(name = "MenuFeed", frozen)]
-pub(super) struct MenuFeed(Arc<Mutex<MenuPage>>);
+pub(super) struct MenuFeed {
+    page: Arc<Mutex<MenuPage>>,
+    scene_ready: Arc<AtomicBool>,
+}
 
 #[pymethods]
 impl MenuFeed {
     #[new]
     fn new() -> Self {
-        Self(Arc::new(Mutex::new(MenuPage::default())))
+        Self {
+            page: Arc::new(Mutex::new(MenuPage::default())),
+            scene_ready: Arc::new(AtomicBool::new(true)),
+        }
     }
 
     #[pyo3(signature = (revision, page, drive, widgets, map=None))]
@@ -78,7 +85,7 @@ impl MenuFeed {
         {
             return false;
         }
-        let mut current = self.0.lock().unwrap();
+        let mut current = self.page.lock().unwrap();
         if revision <= current.revision {
             return false;
         }
@@ -96,19 +103,29 @@ impl MenuFeed {
         drop(retired);
         true
     }
+
+    fn set_scene_ready(&self, ready: bool) {
+        self.scene_ready.store(ready, Ordering::Release);
+    }
 }
 
 pub(super) struct MenuLane {
     feed: Arc<Mutex<MenuPage>>,
+    scene_ready: Arc<AtomicBool>,
     pub current: MenuPage,
 }
 
 impl MenuLane {
     pub(super) fn new(feed: &MenuFeed) -> Self {
         Self {
-            feed: Arc::clone(&feed.0),
+            feed: Arc::clone(&feed.page),
+            scene_ready: Arc::clone(&feed.scene_ready),
             current: MenuPage::default(),
         }
+    }
+
+    pub(super) fn scene_ready(&self) -> bool {
+        self.scene_ready.load(Ordering::Acquire)
     }
 
     pub(super) fn refresh(&mut self) -> bool {

@@ -208,6 +208,7 @@ pub(super) struct Flight {
     start: Pose,
     duration: f64,
     elapsed: f64,
+    progress: f64,
 }
 
 impl Flight {
@@ -215,17 +216,27 @@ impl Flight {
         let scale = (end.parts().0 / start.parts().0).ln().abs();
         Self {
             start,
-            duration: (1.2 + 0.2 * scale).clamp(1.5, 3.0),
+            duration: (1.5 + 0.2 * scale).clamp(1.5, 3.0),
             elapsed: 0.0,
+            progress: 0.0,
         }
     }
 
-    pub(super) fn step(&mut self, end: Pose, dt: f64) -> (Pose, bool) {
-        self.elapsed += dt.clamp(0.0, 0.05);
-        if self.elapsed >= self.duration {
+    pub(super) fn step(&mut self, end: Pose, dt: f64, ready: bool) -> (Pose, bool) {
+        let dt = dt.clamp(0.0, 0.05);
+        self.elapsed += dt;
+        let short_of_cap =
+            self.elapsed + (1.0 - self.progress) * self.duration < self.duration + 1.5;
+        let pace = if !ready && self.progress >= 0.65 && short_of_cap {
+            0.15
+        } else {
+            1.0
+        };
+        self.progress += pace * dt / self.duration;
+        if self.progress >= 1.0 {
             return (end, true);
         }
-        let u = ease(self.elapsed / self.duration);
+        let u = ease(self.progress);
         let (d0, p0, a0) = self.start.parts();
         let (d1, p1, a1) = end.parts();
         let distance = (d0.ln() + (d1.ln() - d0.ln()) * u).exp();
@@ -259,6 +270,25 @@ impl Flight {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_descent_slows_after_the_coverage_threshold_with_a_bounded_delay() {
+        let start = MapCamera::new([0.0, 0.0]).pose();
+        let end = Pose {
+            eye: [-8.0, 3.0, 0.0],
+            target: [0.0, 1.0, 0.0],
+        };
+        let steps = |ready| {
+            let mut flight = Flight::new(start, end);
+            (1..150).find(|_| flight.step(end, 0.05, ready).1).unwrap()
+        };
+        let normal = steps(true);
+        let delayed = steps(false);
+        assert!(
+            delayed > normal && delayed <= normal + 31,
+            "{normal} to {delayed} steps"
+        );
+    }
 
     #[test]
     fn chase_keeps_the_native_camera_below_the_tunnel_roof() {
@@ -321,7 +351,7 @@ mod tests {
         });
         let end = MapCamera::new([12.0, 3.0]).pose();
         let mut flight = Flight::new(start, end);
-        let (first, done) = flight.step(end, 0.0);
+        let (first, done) = flight.step(end, 0.0, true);
         assert!(!done);
         assert!(first
             .eye
@@ -330,7 +360,7 @@ mod tests {
             .all(|(a, b)| (a - b).abs() < 1e-9));
         let last = (0..100)
             .find_map(|_| {
-                let (pose, done) = flight.step(end, 0.05);
+                let (pose, done) = flight.step(end, 0.05, true);
                 done.then_some(pose)
             })
             .unwrap();

@@ -187,6 +187,11 @@ class NativeFreeDrive(FreeDriveApp):
                 self._read_view()
                 self._advance_start()
                 self._advance_rig()
+                if self._coverage._failure is not None:
+                    raise RuntimeError(f"native coverage producer failed: {self._coverage._failure}")
+                if self._driving_hud.failure is not None:
+                    raise RuntimeError(f"native HUD producer failed: {self._driving_hud.failure}")
+                self._menu_input.feed.set_scene_ready(self._coverage_settled())
                 if self.curtain is None:
                     self._presenter.update(self._size, min(now - last, 0.05),
                                            drive=self.in_drive and self.mode != "paused")
