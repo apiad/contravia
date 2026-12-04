@@ -171,6 +171,7 @@ class FreeDriveApp(StreamApp):
         self._land_car = False
         self._pending_descent = False
         self._driving_hud = None
+        self._hud_elapsed = 0.0
         self._hud_feed = None
         if hasattr(engine, "host_gui_feed"):
             from manifoldx._core_native import _DesktopGuiFeed
@@ -471,7 +472,9 @@ class FreeDriveApp(StreamApp):
         elif self.curtain is None:
             if self._driving_hud.failure is not None:
                 raise RuntimeError("could not publish the driving HUD") from self._driving_hud.failure
-            self._driving_hud.request = (self._session, (self.engine.w, self.engine.h), *sample)
+            self._hud_elapsed += dt
+            self._driving_hud.request = (self._session, (self.engine.w, self.engine.h),
+                                         self._hud_elapsed, *sample)
             session, name = self._driving_hud.result
             if session == self._session:
                 self.area = name

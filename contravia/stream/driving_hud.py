@@ -63,18 +63,23 @@ class DrivingHud:
         session = -1
         pending = False
         viewport = None
+        last_elapsed = None
         while not self._stop.wait(1 / 30):
             request = self.request
             if request is None:
                 continue
             if request is not previous:
-                current, viewport, *sample = request
+                current, viewport, elapsed, *sample = request
                 if session != current:
                     self.hud.set_address("", "", "")
                     self.hud.disc_image.svg = EMPTY_MAP
                     self.name_text.text = ""
                     ui.refit(self.caption)
                     session = current
+                    last_elapsed = None
+                if last_elapsed is not None:
+                    sample[-1] = max(0.0, elapsed - last_elapsed)
+                last_elapsed = elapsed
                 options = self.options
                 if options is not None:
                     self.hud.configure(*options)
