@@ -35,7 +35,7 @@ class NativeDrive:
         self._rest = [spec.mass * G / len(spec.wheels) / max(wheel.spring, 1.0) for wheel in spec.wheels]
         self._read_placement()
 
-    def desktop_bindings(self, engine, model, handles, contact, feedback, radius):
+    def desktop_bindings(self, engine, model, handles, contact, feedback, radius, *, recenter=None):
         """Declare the game's solid model, wheels and streamed contact to the desktop owner."""
         def target(handle):
             return engine.world._handles(handle._entities)
@@ -53,6 +53,7 @@ class NativeDrive:
             "vehicle_parts": parts,
             "vehicle_contact": (contact.feed, radius, 1.0),
             "feedback": feedback,
+            "recenter": recenter,
         }
 
     def _read_placement(self):

@@ -129,7 +129,8 @@ class Navigation:
                     self._draw(lines, points, key)
                 layers = [(name, (1.0, 1.0), rows.tolist()) for name, rows in lines.layers.items()]
                 if request is self._line_request:
-                    self._line_graphics.publish_lines(lines.visible, lines.bias, lines.feather, layers)
+                    origin = None if key is None else key[:2]
+                    self._line_graphics.publish_lines(lines.visible, lines.bias, lines.feather, layers, origin)
                     published = request
         except Exception as error:
             self._line_failure = error
