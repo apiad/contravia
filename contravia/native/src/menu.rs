@@ -18,6 +18,7 @@ pub(super) struct MenuPage {
     pub page: Option<u32>,
     pub drive: bool,
     pub map: Option<[f64; 4]>,
+    pub orbit: Option<[f64; 2]>,
     widgets: Arc<[u64]>,
 }
 
@@ -69,7 +70,7 @@ impl MenuFeed {
         }
     }
 
-    #[pyo3(signature = (revision, page, drive, widgets, map=None))]
+    #[pyo3(signature = (revision, page, drive, widgets, map=None, orbit=None))]
     fn publish(
         &self,
         revision: u32,
@@ -77,10 +78,14 @@ impl MenuFeed {
         drive: bool,
         widgets: Vec<u64>,
         map: Option<[f64; 4]>,
+        orbit: Option<[f64; 2]>,
     ) -> bool {
         if widgets.len() > 128
             || map.is_some_and(|values| {
                 !values.iter().all(|coordinate| coordinate.is_finite()) || values[2] <= 0.0
+            })
+            || orbit.is_some_and(|[pitch, radius]| {
+                !pitch.is_finite() || !radius.is_finite() || radius <= 0.0
             })
         {
             return false;
@@ -96,6 +101,7 @@ impl MenuFeed {
                 page,
                 drive,
                 map,
+                orbit,
                 widgets: widgets.into(),
             },
         );
@@ -147,8 +153,8 @@ mod tests {
     #[test]
     fn menu_actions_name_the_declared_screen_and_widget_index() {
         let feed = MenuFeed::new();
-        assert!(feed.publish(3, Some(1), false, vec![23, 100], None));
-        assert!(!feed.publish(2, Some(2), true, vec![], None));
+        assert!(feed.publish(3, Some(1), false, vec![23, 100], None, None));
+        assert!(!feed.publish(2, Some(2), true, vec![], None, None));
         let mut lane = MenuLane::new(&feed);
         assert!(lane.refresh());
         assert!(!lane.refresh());

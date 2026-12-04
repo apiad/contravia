@@ -16,11 +16,11 @@ class NativeMenuInput:
         self._revision = 0
         self._actions = ()
 
-    def select(self, page, widgets, *, drive=False, map_camera=None):
+    def select(self, page, widgets, *, drive=False, map_camera=None, orbit=None):
         actions = tuple((identifier, widget.on_click) for identifier, widget in widgets.items()
                         if callable(getattr(widget, "on_click", None)))
         revision = self._revision + 1
-        if not self.feed.publish(revision, page, drive, [identifier for identifier, _ in actions], map_camera):
+        if not self.feed.publish(revision, page, drive, [identifier for identifier, _ in actions], map_camera, orbit):
             raise RuntimeError("could not declare native menu actions")
         self._revision = revision
         self._actions = actions
@@ -84,10 +84,13 @@ class NativeMenuPresenter:
                 self._selection = selection
             return
         widgets = self.runtime._native_pages[page][0]
+        orbit = None
+        if name in ("garage", "design") and self.menu.game.photo is not None:
+            orbit = self.menu.game.photo[1:]
         selection = page, tuple(identifier for identifier, widget in widgets.items()
-                                if callable(getattr(widget, "on_click", None)))
+                                if callable(getattr(widget, "on_click", None))), orbit
         if self._selection != selection:
-            self.input.select(page, widgets)
+            self.input.select(page, widgets, orbit=orbit)
             self._selection = selection
 
     def update(self, size, dt, *, drive=False):

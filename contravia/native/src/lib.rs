@@ -218,6 +218,7 @@ struct Policy {
     chase: camera::Chase,
     actions: Actions,
     menu: Option<menu::MenuLane>,
+    orbit_yaw: Option<f64>,
     relocation_serial: u64,
     relocation: Option<[f64; 4]>,
     // Driving page, pause page, pause button, resume button.
@@ -250,9 +251,25 @@ impl Policy {
                     ..FrameOutput::default()
                 };
                 if input.vehicle_present != 0 {
-                    self.chase
-                        .step(input)
-                        .write(&mut output, input.scene_origin, 1.0, 15_000.0);
+                    let pose = if let Some([pitch, radius]) = menu.current.orbit {
+                        let [x, _, z] = input.vehicle_position;
+                        let initial = self.orbit_yaw.unwrap_or_else(|| {
+                            let [qx, qy, qz, qw] = input.vehicle_rotation;
+                            (2.0 * (qx * qz - qw * qy)).atan2(1.0 - 2.0 * (qy * qy + qz * qz))
+                        });
+                        let delta = if input.held & PAN != 0 {
+                            input.pointer_delta[0] * 0.01
+                        } else {
+                            0.35 * input.dt.clamp(0.0, 0.05)
+                        };
+                        let yaw = initial + delta;
+                        self.orbit_yaw = Some(yaw);
+                        camera::Pose::orbit(x, input.vehicle_ground_height, z, yaw, pitch, radius)
+                    } else {
+                        self.orbit_yaw = None;
+                        self.chase.step(input)
+                    };
+                    pose.write(&mut output, input.scene_origin, 1.0, 15_000.0);
                     output.set_terrain_focus = 1;
                     output.terrain_focus = [
                         input.vehicle_position[0],
@@ -446,6 +463,7 @@ fn frame_policy<'py>(
         chase: camera::Chase::default(),
         actions: Actions::default(),
         menu: menu.map(menu::MenuLane::new),
+        orbit_yaw: None,
         relocation_serial: 0,
         relocation: None,
         pages,
@@ -476,6 +494,7 @@ mod tests {
             chase: camera::Chase::default(),
             actions: Actions::default(),
             menu: None,
+            orbit_yaw: None,
             relocation_serial: 0,
             relocation: None,
             pages: Some((1, 2, 10, 20)),
@@ -507,6 +526,7 @@ mod tests {
             chase: camera::Chase::default(),
             actions: Actions::default(),
             menu: None,
+            orbit_yaw: None,
             relocation_serial: 0,
             relocation: None,
             pages: None,
@@ -558,6 +578,7 @@ mod tests {
             chase: camera::Chase::default(),
             actions: Actions::default(),
             menu: None,
+            orbit_yaw: None,
             relocation_serial: 0,
             relocation: None,
             pages: None,
@@ -582,6 +603,7 @@ mod tests {
             chase: camera::Chase::default(),
             actions: Actions::default(),
             menu: None,
+            orbit_yaw: None,
             relocation_serial: 0,
             relocation: None,
             pages: None,

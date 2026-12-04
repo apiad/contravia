@@ -20,6 +20,19 @@ pub(super) fn map_scale(height: f64, viewport: u32) -> f64 {
 }
 
 impl Pose {
+    pub(super) fn orbit(x: f64, y: f64, z: f64, yaw: f64, pitch: f64, radius: f64) -> Self {
+        let target = [x, y + 1.0, z];
+        let horizontal = radius * pitch.cos();
+        Self {
+            eye: [
+                x + horizontal * yaw.cos(),
+                target[1] + radius * pitch.sin(),
+                z + horizontal * yaw.sin(),
+            ],
+            target,
+        }
+    }
+
     pub(super) fn height_above_target(self) -> f64 {
         (self.eye[1] - self.target[1]).max(1.0)
     }
