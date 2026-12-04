@@ -162,7 +162,7 @@ class FreeDriveApp(StreamApp):
     """Player-facing controls and UI around the same car, world and router used by direct drive."""
 
     def __init__(self, engine, data, at=None, layers="all"):
-        super().__init__(engine, data, at=CAPITOLIO if at is None else at, layers=layers)
+        super().__init__(engine, data, at=CAPITOLIO if at is None else at, layers=layers, host_terrain=True)
         self.clock = Clock(at=parse_at("10:00"))
         self.clock.pause()
         self.curtain = self._curtain_panel = self.pending = None

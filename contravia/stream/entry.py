@@ -37,11 +37,12 @@ class StreamApp:
     """The streaming app: the terrain cut, the car on it, the map, and the layer switch."""
 
     def __init__(self, engine, data: str | Path, at: tuple[float, float] | None = None, layers: str = "all",
-                 screen: str = "drive", height: float | None = None, yaw: float = 0.0, *, surface_factory=None):
+                 screen: str = "drive", height: float | None = None, yaw: float = 0.0, *, surface_factory=None, host_terrain=False):
         from manifoldx.modeling.assets.car import CarParams, build_car, spawn_car
         from manifoldx.resources import DirectionalLight
 
         self.engine = engine
+        self._host_terrain = host_terrain and hasattr(engine, "host_terrain_selector")
         # Slice 0 has no atmosphere yet: one sky fill and one sun light the car and the grey ground.
         engine.set_environment("sky")
         engine.set_sun(DirectionalLight(color="#fff3dc", intensity=3.2, direction=(0.4, -0.8, 0.3)))
@@ -162,6 +163,8 @@ class StreamApp:
         self.streamer = None
         self.forest.reset()
         if not self.layers.enabled(TERRAIN):
+            if self._host_terrain:
+                self.engine.host_terrain_selector(None)
             return
         self.streamer = TerrainStreamer(
             self.engine, self.terrain.cell, self.terrain.origin, self.terrain.levels,
@@ -169,6 +172,9 @@ class StreamApp:
             workers="thread", builders=2, material=self.material, crossfade=0.25, focus_radius=600.0,
             native_cut_keys=self.terrain._native_cut_keys,
         )
+
+        if self._host_terrain:
+            self.engine.host_terrain_selector(self.streamer._cut_selector)
 
     def _show_streets(self) -> None:
         visible = self.street_surface is not None and self.layers.enabled(STREETS)
