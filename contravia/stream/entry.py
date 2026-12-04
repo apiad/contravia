@@ -214,11 +214,13 @@ class StreamApp:
     def _new_street_streamer(self, style):
         from contravia.stream.quadtree import StreetStreamer
 
+        crossfade = 0.25 if hasattr(getattr(self.engine, "_graphics", None), "stream_transition") else None
         return StreetStreamer(
             self.engine, self.terrain.cell, self.terrain.origin, self.terrain.levels,
             self.terrain.exists, lambda level, a, b: self._street_node(level, a, b, style=style),
             error=self.terrain.error, tau=TAU, workers="thread", builders=2, cache=64,
-            material=street_material(), focus_radius=600.0, style=style,
+            material=street_material(faded=crossfade is not None), crossfade=crossfade,
+            focus_radius=600.0, style=style,
         )
 
     def _street_node(self, level, a, b, *, style=0):
