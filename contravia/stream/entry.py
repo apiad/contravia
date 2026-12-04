@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import math
+import os
 from functools import lru_cache
 from pathlib import Path
 from time import perf_counter
@@ -812,6 +813,18 @@ class StreamApp:
         self.terrain.close()
 
 
+def _native_session():
+    """The native interactive session, imported only when the packed play actually opens one."""
+    from contravia.stream.native_session import NativeFreeDrive
+
+    return NativeFreeDrive
+
+
+def _reference_core() -> bool:
+    """Whether `CONTRAVIA_CORE=python` asked for the documented reference engine."""
+    return os.environ.get("CONTRAVIA_CORE", "rust").strip().lower() == "python"
+
+
 def main(data: str = "data/stream", at: tuple[float, float] | None = None, layers: str = "all",
          shot: str | None = None, frames: int = 120, screen: str = "drive", height: float | None = None,
          yaw: float = 0.0, size: tuple[int, int] = (1280, 720)) -> None:
@@ -820,10 +833,12 @@ def main(data: str = "data/stream", at: tuple[float, float] | None = None, layer
 
     engine = mx.Engine("contravia", width=size[0], height=size[1])
     engine.background_color = (0.42, 0.62, 0.82)
-    if screen == "main" and shot is None and hasattr(engine, "run_native"):
-        from contravia.stream.native_session import NativeFreeDrive
-
-        app = NativeFreeDrive(engine, data, at=at, layers=layers)
+    if shot is None and screen in ("main", "drive", "map") and not _reference_core():
+        if not hasattr(engine, "run_native"):
+            raise RuntimeError("packed interactive play requires the native manifoldx engine; "
+                               "set CONTRAVIA_CORE=python for the reference path")
+        app = _native_session()(engine, data, at=at, layers=layers, screen=screen,
+                                height=height, yaw=yaw)
         try:
             app.run()
         finally:
