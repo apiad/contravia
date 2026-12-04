@@ -160,3 +160,30 @@ def test_cut_ground_preserves_winding_and_interpolates_attributes():
     remaining = shapely.union_all(shapely.polygons(triangles[..., [0, 2]]))
     assert remaining.area == pytest.approx(49)
     assert remaining.intersection(hole).area == 0
+
+
+def test_cut_ground_removes_vertical_apron_inside_the_opening():
+    positions = np.array([[0, 0, 0], [4, 0, 0], [4, 4, 0]], dtype=np.float32)
+    scalar = np.array([[0], [4], [8]], dtype=np.float32)
+    opening = shapely.box(1, -1, 3, 1)
+    channels, faces = cut_ground(opening, {"positions": positions, "sample": scalar}, np.array([0, 1, 2]))
+    triangles = channels["positions"][faces]
+    x = triangles[..., 0]
+    assert np.all((x <= 1).all(axis=1) | (x >= 3).all(axis=1))
+    edges = triangles[:, 1:] - triangles[:, :1]
+    normal = np.cross(edges[:, 0], edges[:, 1])
+    assert (normal[:, 2] > 0).all()
+    assert normal[:, 2].sum() / 2 == pytest.approx(4)
+    np.testing.assert_allclose(channels["sample"][faces][..., 0], triangles[..., 0] + triangles[..., 1])
+
+
+def test_cut_ground_preserves_the_apron_above_a_covered_tunnel():
+    positions = np.array([[0, 0, 0], [4, 0, 0], [4, 4, 0]], dtype=np.float32)
+    roof = np.array([[[1, 2, -1], [1, 2, 1], [3, 2, 1]], [[3, 2, 1], [3, 2, -1], [1, 2, -1]]])
+    channels, faces = cut_ground(shapely.GeometryCollection(), {"positions": positions},
+                                  np.array([0, 1, 2]), roofs=roof)
+    triangles = channels["positions"][faces]
+    area = shapely.union_all(shapely.polygons(triangles[..., :2]))
+    assert area.area == pytest.approx(4.5)
+    assert area.covers(shapely.Point(2.5, 2.25))
+    assert not area.covers(shapely.Point(2.5, 1.5))

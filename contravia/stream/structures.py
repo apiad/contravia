@@ -528,6 +528,11 @@ class Structures:
         footprints.extend(g for ref in self.approaches(bounds, level) for g in self.approach(ref)[1])
         return shapely.intersection(shapely.union_all(footprints), shapely.box(*bounds))
 
+    def ceiling_faces(self, bounds, level):
+        """Return the nearby bore ceilings, including those beneath intact terrain."""
+        roofs = [self.parts(ref)[2] for ref in self.refs(bounds, level) if self.surface._layer(ref) < 0]
+        return np.concatenate(roofs) if roofs else np.empty((0, 3, 3))
+
     def sea_opening(self, bounds):
         """Cut the sea plane where it crosses a low, open tunnel approach."""
         cuts = []
@@ -615,32 +620,10 @@ def clip_sections(structures, bounds, level):
     return np.asarray(triangles).reshape(-1, 3, 3), np.asarray(colors).reshape(-1, 3)
 
 
-def cut_ground(opening, channels, faces):
-    """Subtract the opening from terrain faces and interpolate their vertex data."""
-    from contravia.stream.streets import _cross, _parts
+def _triangle_weights(original, coords):
+    """Interpolate split faces on a two-dimensional chart of the original triangle."""
+    from contravia.stream.streets import _cross
 
-    faces = faces.reshape(-1, 3)
-    xz = channels['positions'][faces][..., [0, 2]]
-    bounds = np.array(opening.bounds)
-    low, high = xz.min(axis=1), xz.max(axis=1)
-    candidates = np.flatnonzero(((high >= bounds[:2]) & (low <= bounds[2:])).all(axis=1))
-    if not len(candidates):
-        return channels, faces
-    polys = shapely.polygons(xz[candidates])
-    meets = (shapely.area(polys) > 1e-10) & shapely.intersects(polys, opening)
-    cut = candidates[meets]
-    if not len(cut):
-        return channels, faces
-    keep = np.ones(len(faces), dtype=bool)
-    keep[cut] = False
-    difference = shapely.difference(polys[meets], opening)
-    parts, parents = _parts(difference, cut)
-    tris, owners = shapely.get_parts(shapely.constrained_delaunay_triangles(parts), return_index=True)
-    if not len(tris):
-        return channels, faces[keep]
-    coords = shapely.get_coordinates(tris).reshape(-1, 4, 2)[:, :3]
-    source = parents[owners]
-    original = xz[source]
     a, b = original[:, 1] - original[:, 0], original[:, 2] - original[:, 0]
     winding = _cross(a, b)
     flip = _cross(coords[:, 1] - coords[:, 0], coords[:, 2] - coords[:, 0]) * winding < 0
@@ -648,7 +631,95 @@ def cut_ground(opening, channels, faces):
     delta = coords - original[:, :1]
     u = _cross(delta, b[:, None]) / winding[:, None]
     v = _cross(a[:, None], delta) / winding[:, None]
-    weights = np.stack((1 - u - v, u, v), axis=-1)
+    return np.stack((1 - u - v, u, v), axis=-1)
+
+
+def _cut_apron(opening, face, roofs, roof_polys, roof_tree):
+    """Split a vertical terrain face at openings and below covered bore ceilings."""
+    xz = face[:, [0, 2]]
+    starts, ends = xz, np.roll(xz, -1, axis=0)
+    lengths = np.linalg.norm(ends - starts, axis=1)
+    longest = np.argmax(lengths)
+    if lengths[longest] == 0:
+        return [] if opening.covers(shapely.Point(*xz[0])) else None
+    start, end = starts[longest], ends[longest]
+    line = shapely.LineString([start, end])
+    along = (end - start) / lengths[longest]
+    chart = np.column_stack(((xz - start) @ along, face[:, 1]))
+    polygon = shapely.Polygon(chart)
+    low, high = face[:, 1].min() - 1, face[:, 1].max() + 1
+    cuts = []
+    for segment in shapely.get_parts(line.intersection(opening)):
+        stations = (shapely.get_coordinates(segment) - start) @ along
+        if len(stations) >= 2:
+            cuts.append(shapely.box(stations.min(), low, stations.max(), high))
+    for i in roof_tree.query(line, predicate="intersects"):
+        coords = shapely.get_coordinates(line.intersection(roof_polys[i]))
+        if len(coords) == 2:
+            stations = (coords - start) @ along
+            ceiling = _height_on_triangles(
+                np.broadcast_to(roofs[i][:, [0, 2]], (2, 3, 2)),
+                np.broadcast_to(roofs[i, :, 1], (2, 3)),
+                coords,
+            )
+            if ceiling.max() > low + 1:
+                ceiling = np.maximum(ceiling, low)
+                cuts.append(shapely.Polygon([
+                    [stations[0], low], [stations[1], low],
+                    [stations[1], ceiling[1]], [stations[0], ceiling[0]],
+                ]))
+    if not cuts:
+        return None
+    if polygon.area == 0:
+        return []
+    pieces = polygon.difference(shapely.union_all(cuts))
+    tris = shapely.get_parts(shapely.constrained_delaunay_triangles(pieces))
+    coords = shapely.get_coordinates(tris).reshape(-1, 4, 2)[:, :3]
+    return _triangle_weights(np.broadcast_to(chart, coords.shape), coords)
+
+
+def cut_ground(opening, channels, faces, *, roofs=None):
+    """Subtract the opening from terrain faces and interpolate their vertex data."""
+    from contravia.stream.streets import _parts
+
+    faces = faces.reshape(-1, 3)
+    xz = channels['positions'][faces][..., [0, 2]]
+    if roofs is None:
+        roofs = np.empty((0, 3, 3))
+    roof_polys = shapely.polygons(roofs[..., [0, 2]])
+    valid_roof = shapely.area(roof_polys) > 1e-10
+    roofs, roof_polys = roofs[valid_roof], roof_polys[valid_roof]
+    roof_tree = shapely.STRtree(roof_polys)
+    bounds = shapely.total_bounds([opening, *roof_polys])
+    low, high = xz.min(axis=1), xz.max(axis=1)
+    candidates = np.flatnonzero(((high >= bounds[:2]) & (low <= bounds[2:])).all(axis=1))
+    if not len(candidates):
+        return channels, faces
+    polys = shapely.polygons(xz[candidates])
+    planar = shapely.area(polys) > 1e-10
+    meets = planar & shapely.intersects(polys, opening)
+    cut = candidates[meets]
+    keep = np.ones(len(faces), dtype=bool)
+    keep[cut] = False
+    apron_weights, apron_source = [], []
+    for i in candidates[~planar]:
+        weights = _cut_apron(opening, channels['positions'][faces[i]], roofs, roof_polys, roof_tree)
+        if weights is not None:
+            keep[i] = False
+            if len(weights):
+                apron_weights.append(weights)
+                apron_source.extend([i] * len(weights))
+    if keep.all():
+        return channels, faces
+    difference = shapely.difference(polys[meets], opening)
+    parts, parents = _parts(difference, cut)
+    tris, owners = shapely.get_parts(shapely.constrained_delaunay_triangles(parts), return_index=True)
+    coords = shapely.get_coordinates(tris).reshape(-1, 4, 2)[:, :3]
+    source = parents[owners]
+    weights = np.concatenate((_triangle_weights(xz[source], coords), *apron_weights))
+    source = np.concatenate((source, np.asarray(apron_source, dtype=source.dtype)))
+    if not len(source):
+        return channels, faces[keep]
     offset = len(channels['positions'])
     result = {}
     for key, values in channels.items():
@@ -658,4 +729,4 @@ def cut_ground(opening, channels, faces):
         else:
             extra = (weights @ sampled).reshape(-1, values.shape[1])
         result[key] = np.concatenate((values, extra.astype(values.dtype)))
-    return result, np.concatenate((faces[keep], np.arange(offset, offset + coords.size // 2).reshape(-1, 3)))
+    return result, np.concatenate((faces[keep], np.arange(offset, offset + len(source) * 3).reshape(-1, 3)))
