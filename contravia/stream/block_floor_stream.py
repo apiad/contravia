@@ -3,7 +3,7 @@
 from concurrent.futures import ThreadPoolExecutor
 from time import perf_counter
 
-from manifoldx.streaming import QuadStreamer, _pack_native_cell
+from manifoldx.streaming import _NativeDraw, _pack_native_cell
 
 
 class FloorBuilder:
@@ -105,18 +105,7 @@ class FloorUpgrades:
             if not stream._on_gpu(node):
                 stream._upload(node, stream.upload_bytes_per_frame)
             if stream._on_gpu(node) and stream._fade_receipt is None:
-                # The cut and visibility are unchanged. Publish a full-opacity
-                # mesh at the resident key using the streamer's receipt path.
-                stream._held_versions[node] = old_cell, old_upload, old_draw
-                crossfade, stream.crossfade = stream.crossfade, None
-                try:
-                    x, z, _ = stream._box(node)
-                    super(QuadStreamer, stream)._draw(node, (x, 0.0, z))
-                    accepted = stream._drawn.get(node) is not old_draw
-                finally:
-                    stream.crossfade = crossfade
-                if not accepted:
-                    stream._held_versions.pop(node, None)
+                accepted = self._publish(node, old_cell, old_upload, old_draw)
         finally:
             if accepted:
                 self.publishing = node, stream._drawn[node]
@@ -128,6 +117,23 @@ class FloorUpgrades:
                     self.staged = None
                     raise RuntimeError(f"could not stage terrain floor for {node}")
                 self.staged = node, cell, upload
+
+    def _publish(self, node, old_cell, old_upload, old_draw):
+        # The ground has a single mesh, no per-cell baked image, and no contact rows.
+        # A visible replacement must retain Fade so it can leave in a later cut.
+        stream = self.stream
+        mesh, = stream._gpu[node]["ids"]
+        material = stream.engine._material(stream.material)
+        key = stream._native_key(node)
+        version = next(stream.engine._cell_versions)
+        x, z, _ = stream._box(node)
+        if not stream._native.stream_commit(key, version, [(mesh, material, 1.0, -1.0)],
+                                            (x, 0.0, z), (), (), True):
+            return False
+        draw = _NativeDraw(key, version, (), 1)
+        stream._held_versions[node] = old_cell, old_upload, old_draw
+        stream._results[node] = stream._drawn[node] = draw
+        return True
 
     def cancel(self):
         job = self.worker.job
