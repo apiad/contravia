@@ -327,6 +327,7 @@ class StreamApp:
             self.forest.update(self.streamer.drawn(), self.eye)
             self.layers.cost[NATURE] = (perf_counter() - started) * 1000
         else:
+            self.forest.update((), self.eye)
             self.layers.cost[NATURE] = 0.0
         if self._frame % 10 == 0:
             self._publish()
