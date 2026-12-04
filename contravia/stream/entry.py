@@ -94,6 +94,11 @@ class StreamApp:
         self.forest = Forest(engine, self.terrain, scatter_clear=self.scatter_clear)
         self.material = ground_material(engine)
         self.streamer = None
+        self._floor_worker = None
+        if desktop_feedback is not None and hasattr(self.street_surface, "block_floor"):
+            from contravia.stream.block_floor_stream import FloorBuilder
+
+            self._floor_worker = FloorBuilder()
         self.sea = None
         self._native_sea = None
         self._sea_cell = None
@@ -194,6 +199,8 @@ class StreamApp:
             self.terrain.exists, self._node, error=self.terrain.error, tau=TAU,
             workers="thread", builders=2, material=self.material, crossfade=0.25, focus_radius=600.0,
             native_cut_keys=self.terrain._native_cut_keys,
+            floor_worker=self._floor_worker if self.layers.enabled(STREETS) else None,
+            floor_build=self._floor_node,
         )
 
         if self._host_terrain:
@@ -290,7 +297,7 @@ class StreamApp:
             pending.follow(self.streamer, x, z, height, view=view)
 
     def _apply_layers(self, previous):
-        terrain_changed = any(self.layers.enabled(k) != previous[k] for k in (TERRAIN, COVER, NATURE))
+        terrain_changed = any(self.layers.enabled(k) != previous[k] for k in (TERRAIN, COVER, NATURE, STREETS))
         if terrain_changed:
             self.forest.reset()
         if self.layers.enabled(TERRAIN) != previous[TERRAIN]:
@@ -306,7 +313,13 @@ class StreamApp:
             self._show_streamer()
         self._show_streets()
 
-    def _node(self, level: int, a: int, b: int):
+    def _floor_node(self, level, a, b):
+        floor = self.street_surface.block_floor(level, a, b)
+        if not floor.is_empty:
+            return self._node(level, a, b, floor=floor)
+        return None
+
+    def _node(self, level: int, a: int, b: int, *, floor=None):
         """A node's mesh: the cover's tones and materials only while that layer is on."""
         return self.terrain.mesh(level, a, b, cover=self.layers.enabled(COVER),
                                  nature=self.layers.enabled(NATURE), scatter_clear=self.scatter_clear,
@@ -812,6 +825,8 @@ class StreamApp:
             self._sea_warmup.close()
         if self._contact is not None:
             self._contact.close()
+        if self._floor_worker is not None:
+            self._floor_worker.close()
         self.terrain.close()
 
 

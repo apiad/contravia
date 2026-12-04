@@ -16,6 +16,24 @@ class TerrainStreamer(QuadStreamer):
     _street_progress = None
     _street_blocked = False
 
+    def __init__(self, *args, floor_worker=None, floor_build=None, **kwargs):
+        super().__init__(*args, **kwargs)
+        self._floors = None
+        if floor_worker is not None and self._native is not None:
+            from contravia.stream.block_floor_stream import FloorUpgrades
+
+            self._floors = FloorUpgrades(self, floor_worker, floor_build)
+
+    def cancel(self):
+        if self._floors is not None:
+            self._floors.cancel()
+        super().cancel()
+
+    def close(self):
+        if self._floors is not None:
+            self._floors.cancel()
+        super().close()
+
     def _ancestor_set(self, nodes):
         """Find the ancestors of a cut, walking each shared branch only once."""
         ancestors = set()
@@ -35,6 +53,8 @@ class TerrainStreamer(QuadStreamer):
             self._quiet = False
         self._streets, self._street_progress = streets, progress
         super().focus(x, z, height, view=view)
+        if self._floors is not None:
+            self._floors.focus()
 
     def _plan(self, selected, x, z, height, *, visible_only=False):
         # Keep the final local tile warm while the visible cut refines through

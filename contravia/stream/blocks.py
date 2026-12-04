@@ -19,8 +19,12 @@ the street mesh.
 from __future__ import annotations
 
 import hashlib
+import json
+import sqlite3
+from contextlib import closing
 from dataclasses import dataclass
 from functools import lru_cache
+from weakref import WeakValueDictionary
 
 import numpy as np
 import shapely
@@ -32,7 +36,8 @@ MIN_BLOCK = 8.0  # m², below this a closed ring is a road gap rather than a blo
 MAX_BLOCK = 30_000.0  # m², as in contravia.prepare: larger faces are not city blocks
 MAX_MEDIAN = 23.0  # metres: a face narrower than this between opposing carriageways is a median
 TRAFFIC_ISLAND = 120.0  # m²: a small face at a slip lane is an island, not a block
-TILES = 64  # cached tile requests; a neighbouring request usually asks for the same faces
+REGIONS = 32  # recent level-1 regions kept decoded
+CACHE_VERSION = 1
 CACHE = 4096  # cached corridor and junction boundaries
 
 
@@ -78,11 +83,72 @@ class BlockFaces:
         self.computes = 0  # tile face computations, for the checks and the bench
         self._corridor = lru_cache(maxsize=CACHE)(self._corridor_lines)
         self._junction = lru_cache(maxsize=CACHE)(self._junction_lines)
-        self._tile = lru_cache(maxsize=TILES)(self._tile_faces)
+        self._interned = WeakValueDictionary()
+        self._region = lru_cache(maxsize=REGIONS)(self._region_faces)
+        self._disk = None
+        self._disk_checked = False
 
     def at(self, level: int, a: int, b: int) -> tuple[BlockFace, ...]:
-        """The faces of one terrain tile, computed once per tile and level."""
-        return self._tile(level, a, b)
+        """Read the same immutable footprints for a level-1 region and its children."""
+        if level > 1:
+            return self._tile_faces(level, a, b)
+        faces = self._region(a // 2, b // 2) if level == 0 else self._region(a, b)
+        if level == 1:
+            return faces
+        x, z, side = self.surface.terrain.node_box(level, a, b)
+        frame = shapely.box(x, z, x + side, z + side)
+        return tuple(face for face in faces if face.polygon.intersects(frame))
+
+    def _region_faces(self, a, b):
+        if not self._disk_checked:
+            self._disk = self._cache_path()
+            self._disk_checked = True
+        faces = self._cached_region(a, b) if self._disk is not None else self._tile_faces(1, a, b)
+        return tuple(self._interned.setdefault(face.id, face) for face in faces)
+
+    def _cache_path(self):
+        # The installed graph can have been opened before its path was replaced.
+        # Its open-file signature identifies the data actually used by this worker.
+        from contravia.stream import sidewalk_profile
+
+        terrain, graph = self.surface.terrain, self.surface.graph
+        signature = getattr(graph, "_signature", None)
+        if signature is None or not hasattr(terrain, "folder"):
+            return None
+        folder = terrain.folder
+        parts = [CACHE_VERSION, sidewalk_profile.VERSION, terrain.origin, terrain.cell, signature]
+        for name in ("island.ctr", "shore.src", "water.src", "causeways.src"):
+            try:
+                st = (folder / name).stat()
+            except FileNotFoundError:
+                parts.append(None)
+            except OSError:
+                return None
+            else:
+                parts.append((st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns))
+        fingerprint = hashlib.sha256(json.dumps(parts).encode()).hexdigest()
+        return folder / f"blocks-{fingerprint}.sqlite"
+
+    def _cached_region(self, a, b):
+        try:
+            with closing(sqlite3.connect(self._disk, timeout=0)) as db:
+                db.execute("PRAGMA max_page_count=16384")
+                db.execute("CREATE TABLE IF NOT EXISTS faces (a INT, b INT, payload TEXT, PRIMARY KEY (a,b))")
+                row = db.execute("SELECT payload FROM faces WHERE a=? AND b=?", (a, b)).fetchone()
+                if row is not None:
+                    return tuple(BlockFace(ident, shapely.from_wkb(wkb), tuple(sources))
+                                 for ident, wkb, sources in json.loads(row[0]))
+        except (sqlite3.Error, ValueError, shapely.errors.GEOSException):
+            return self._tile_faces(1, a, b)
+        faces = self._tile_faces(1, a, b)
+        payload = json.dumps([(face.id, face.polygon.wkb_hex, face.sources) for face in faces])
+        try:
+            with closing(sqlite3.connect(self._disk, timeout=0)) as db, db:
+                db.execute("PRAGMA max_page_count=16384")
+                db.execute("INSERT OR IGNORE INTO faces VALUES (?,?,?)", (a, b, payload))
+        except sqlite3.Error:
+            pass  # The pack may be read-only or another session may be hydrating it.
+        return faces
 
     def around(self, bounds) -> tuple[BlockFace, ...]:
         """The faces that overlap a world rectangle; uncached, for a probe or an overlay."""
