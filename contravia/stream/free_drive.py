@@ -28,9 +28,9 @@ from contravia.rules import handling
 from contravia.settings import FreeDrive, Options
 from contravia.stream.driving_hud import DRIVING_PAGE, DrivingHud, refresh as refresh_hud
 from contravia.stream.entry import CAPITOLIO, FAR_DRIVE, MAP_TOP, StreamApp
-from contravia.stream.menu_paint import MAIN_PAGE, MainMenuPainter
+from contravia.stream.menu_paint import MAIN_PAGE, MAP_PAGE, MapPage, MenuPainter
 from contravia.stream.native_drive import NativeDrive
-from contravia.stream.street_display import EMPTY_MAP, StreetDisplay, map_pixel, visible_labels
+from contravia.stream.street_display import EMPTY_MAP, StreetDisplay, visible_labels
 
 
 PAUSE_PAGE = 2
@@ -41,7 +41,7 @@ class StreamMain(MainScreen):
         return [item for item in super().items() if item[0] != "Álbum"]
 
     def tick(self, dt):
-        if self.menu._main_painter is None:
+        if self.menu._menu_painter is None:
             super().tick(dt)
         else:
             ListScreen.tick(self, dt)
@@ -73,27 +73,27 @@ class StreamMap(Screen):
     def build(self, width):
         from manifoldx.gui import Image, Panel
 
-        self.width = width
         if self.menu.current_before != "map":
             self.back_to_pause = self.menu.current_before == "pause"
-        self.labels = []
+        labels = []
         for _ in range(10):
             text = _text("", ui.BOLD, 15, ui.PAPER)
             panel = Panel([text], anchor="top-left", offset=(-2000, -2000),
                           style_overrides={"padding": "1 5", "bg": ui.alpha(ui.INK, 0.88)})
-            self.labels.append((panel, text))
-        self.arrow = Image(ui.arrow(22), style_overrides={"width": 22})
-        self.marker = Panel([self.arrow], anchor="top-left", offset=(-2000, -2000), style_overrides=CLEAR)
+            labels.append((panel, text))
+        arrow = Image(ui.arrow(22), style_overrides={"width": 22})
+        marker = Panel([arrow], anchor="top-left", offset=(-2000, -2000), style_overrides=CLEAR)
         cross = Panel([], anchor="center", style_overrides={**CLEAR, "width": 22, "height": 22,
                                                              "border": 3, "border_color": ui.YELLOW})
-        self.notice = _text("", ui.BOLD, 17, ui.PAPER)
-        self.status = Panel([self.notice], anchor="top-left", offset=(24, 24),
+        notice = _text("", ui.BOLD, 17, ui.PAPER)
+        status = Panel([notice], anchor="top-left", offset=(24, 24),
                        style_overrides={"padding": "4 8", "bg": ui.alpha(ui.INK, .88)})
         keys = [("RUEDA", "Zoom"), ("ARRASTRAR", "Mover"), ("Q E", "Girar")]
         if self.menu.game.in_drive and self.menu.game.navigation is not None:
             keys.append(("ENTER", "Trazar ruta"))
         hints = _hints(width, [*keys, ("T", "Teletransportarse"), ("ESC", "Volver")])
-        self.panels = [*(p for p, _ in self.labels), self.marker, cross, self.status, hints]
+        self.panels = [*(p for p, _ in labels), marker, cross, status, hints]
+        self.map_page = MapPage(width, self.panels, labels, arrow, marker, notice, status)
         self.menu.game.open_map()
 
     def key(self, key):
@@ -108,41 +108,29 @@ class StreamMap(Screen):
 
     def tick(self, dt):
         game = self.menu.game
-        cam = game.map
+        camera = game.map
+        if camera is None:
+            return
         status = game.route_status or ("Elige un destino" if game.navigation and game.in_drive else "Mapa de Cuba")
-        if self.notice.text != status:
-            self.notice.text = status
-            ui.refit(self.status)
-        car_pixel = map_pixel(cam, game.car.x, game.car.z, self.width) if game.in_drive else None
-        if car_pixel is None:
-            self.marker.offset = (-2000, -2000)
-        else:
-            x, y = car_pixel
-            self.marker.offset = (round(x - 11), round(y - 11))
-            tip = map_pixel(cam, game.car.x + math.cos(game.car.yaw), game.car.z + math.sin(game.car.yaw), self.width)
-            if tip is not None:
-                angle = round(math.degrees(math.atan2(tip[0] - x, y - tip[1])) / 5) * 5
-                arrow = ui.arrow(22, angle)
-                if self.arrow.svg != arrow:
-                    self.arrow.svg = arrow
-        labels = game.map_labels(self.width)
-        for i, (panel, text) in enumerate(self.labels):
-            if i < len(labels):
-                name, x, y = labels[i]
-                if text.text != name:
-                    text.text = name
-                    ui.refit(panel)
-                panel.offset = (round(x), round(y))
-            else:
-                panel.offset = (-2000, -2000)
+        car = (game.car.x, game.car.z, game.car.yaw) if game.in_drive else None
+        painter = self.menu._menu_painter
+        if painter is None:
+            self.map_page.paint(camera, status, car, game.map_labels(self.map_page.width, camera))
+            return
+        if not self.menu._map_declared:
+            self.menu.engine._gui_runtime.prepare_page(MAP_PAGE, self.panels)
+            self.menu._map_declared = True
+        viewport = self.menu.engine.w, self.menu.engine.h
+        painter.map(self.map_page, viewport, camera, status, car, game.map_labels)
 
 
 class StreamMenu(Menu):
     screen_types: ClassVar = {**Menu.screen_types, "main": StreamMain, "pause": StreamPause,
                     "options": StreamOptions, "free": StreamSetup, "map": StreamMap}
 
-    _main_painter = None
+    _menu_painter = None
     _main_declared = False
+    _map_declared = False
     _main_view = None
     _main_elapsed = 0.0
     _pause_view = None
@@ -150,15 +138,15 @@ class StreamMenu(Menu):
 
     def show(self, name):
         self._main_view = None
-        if self._main_painter is not None:
-            self._main_painter.request = None
+        if self._menu_painter is not None:
+            self._menu_painter.request = None
         super().show(name)
         self._prepare_main_page(0.0)
         self._pause_view = None
         self._prepare_pause_page()
 
     def _prepare_main_page(self, dt):
-        if self.current != "main" or self._main_painter is None:
+        if self.current != "main" or self._menu_painter is None:
             return
         screen = self.screens["main"]
         viewport = self.engine.w, self.engine.h
@@ -172,7 +160,7 @@ class StreamMenu(Menu):
             runtime.prepare_page(MAIN_PAGE, screen.panels)
             self._main_declared = True
         self._main_elapsed += dt
-        self._main_painter.update(screen.backdrop, self._main_foreground, viewport, self._main_elapsed)
+        self._menu_painter.main(screen.backdrop, self._main_foreground, viewport, self._main_elapsed)
 
     def _prepare_pause_page(self):
         if self.current != "pause" or self.game._driving_hud is None:
@@ -284,8 +272,8 @@ class FreeDriveApp(StreamApp):
             return
         self._driving_hud = DrivingHud(self.engine, self._hud_feed, self.graph, self.hud,
                                       self._minimap_name, self._minimap_caption)
-        self.menu._main_painter = MainMenuPainter(self.engine._gui_runtime, self._hud_feed)
-        self.engine.manage_stream_producer(self.menu._main_painter.close)
+        self.menu._menu_painter = MenuPainter(self.engine._gui_runtime, self._hud_feed)
+        self.engine.manage_stream_producer(self.menu._menu_painter.close)
         self.menu._prepare_main_page(0.0)
         if self.menu.current == "main":
             self.engine.select_host_gui_page(MAIN_PAGE)
@@ -294,7 +282,8 @@ class FreeDriveApp(StreamApp):
         if self._driving_hud is None:
             self.hud.show(show)
         else:
-            page = {"main": MAIN_PAGE, "pause": PAUSE_PAGE}.get(self.menu.current)
+            page = {"main": MAIN_PAGE, "pause": PAUSE_PAGE,
+                    "map": MAP_PAGE if self.menu._map_declared else None}.get(self.menu.current)
             self.engine.select_host_gui_page(DRIVING_PAGE if show else page)
             if not show:
                 self._driving_hud.request = None
@@ -556,9 +545,9 @@ class FreeDriveApp(StreamApp):
             if session == self._session:
                 self.area = name
 
-    def map_labels(self, width):
-        cam = self.map
-        if cam.h > 950:
+    def map_labels(self, width, cam=None):
+        cam = self.map if cam is None else cam
+        if cam is None or cam.h > 950:
             return []
         side = 256 if cam.h < 450 else 512
         tile = math.floor(cam.x / side), math.floor(cam.z / side), side
@@ -577,8 +566,8 @@ class FreeDriveApp(StreamApp):
     def close(self, _=None):
         if getattr(self, "_closed", False):
             return
-        if self.menu._main_painter is not None:
-            self.menu._main_painter.close()
+        if self.menu._menu_painter is not None:
+            self.menu._menu_painter.close()
         if self._driving_hud is not None:
             self._driving_hud.close()
         self.display.close()

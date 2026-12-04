@@ -3,6 +3,7 @@
 import math
 from concurrent.futures import ThreadPoolExecutor
 from functools import lru_cache
+from threading import Lock
 
 import numpy as np
 
@@ -107,6 +108,7 @@ class StreetDisplay:
         self.worker = ThreadPoolExecutor(max_workers=1, thread_name_prefix="street-display")
         self.roads = lru_cache(maxsize=24)(self._roads)
         self.job = self.key = None
+        self._request_lock = Lock()
 
     def _roads(self, a, b, side):
         if self.graph is None:
@@ -125,13 +127,14 @@ class StreetDisplay:
 
     def request(self, key, work, *args):
         """Return a finished result and schedule the newest view when the worker is available."""
-        result = None
-        if self.job is not None and self.job.done():
-            result, self.job = (self.key, self.job.result()), None
-        if self.job is None and key != self.key:
-            self.key = key
-            self.job = self.worker.submit(work, *args)
-        return result
+        with self._request_lock:
+            result = None
+            if self.job is not None and self.job.done():
+                result, self.job = (self.key, self.job.result()), None
+            if self.job is None and key != self.key:
+                self.key = key
+                self.job = self.worker.submit(work, *args)
+            return result
 
     def driving(self, x, z, yaw, height, route, destination):
         heading = np.array([math.cos(yaw), math.sin(yaw)])
