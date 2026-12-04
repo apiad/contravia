@@ -134,6 +134,7 @@ class StreamMenu(Menu):
                     "options": StreamOptions, "free": StreamSetup, "map": StreamMap}
 
     _pause_view = None
+    _pause_declared = False
 
     def show(self, name):
         super().show(name)
@@ -145,9 +146,16 @@ class StreamMenu(Menu):
             return
         screen = self.screens["pause"]
         view = (screen.index, screen.note.text)
-        if view != self._pause_view:
-            self.engine._gui_runtime.prepare_page(PAUSE_PAGE, screen.panels)
-            self._pause_view = view
+        if view == self._pause_view:
+            return
+        runtime = self.engine._gui_runtime
+        if not self._pause_declared:
+            runtime.prepare_page(PAUSE_PAGE, screen.panels)
+            self._pause_declared = True
+        elif not runtime.publish_page(self.game._hud_feed, PAUSE_PAGE, screen.panels,
+                                      (self.engine.w, self.engine.h)):
+            return
+        self._pause_view = view
 
     def open_place(self):
         # The packed world has no legacy province to open.
