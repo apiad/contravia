@@ -14,7 +14,7 @@ from contravia.car import G, CarState
 class NativeDrive:
     """The free-drive car's native Runtime and the state consumed by the HUD and camera."""
 
-    def __init__(self, spec, state, ground):
+    def __init__(self, spec, state, ground, *, desktop=False):
         self.spec = spec
         self.substeps = 0
         self._contact_version = ground.snapshot.version
@@ -29,7 +29,8 @@ class NativeDrive:
             columns[name] = np.asarray([row], dtype=np.float32)
         handles = world.spawn(1, columns)["handles"]
         self.runtime = _core_native.NativeVehicleRuntime(world, np.frombuffer(handles, "<u8").reshape(1, 2), sim)
-        self.runtime.begin_frame_steps(6)
+        if not desktop:
+            self.runtime.begin_frame_steps(6)
         self._steered = [i for i, wheel in enumerate(spec.wheels) if wheel.steered]
         self._rest = [spec.mass * G / len(spec.wheels) / max(wheel.spring, 1.0) for wheel in spec.wheels]
         self._read_placement()
