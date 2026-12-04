@@ -13,6 +13,7 @@ import shapely
 from manifoldx.streaming import MeshData
 
 from contravia.stream import sidewalk_profile, sidewalks
+from contravia.stream.blocks import BlockFaces
 from contravia.stream.street_section import (
     KERB, MEDIAN, PAVEMENT, REACH, Band, packed_section, section,
 )
@@ -196,6 +197,7 @@ class StreetSurface(StreetContact):
         self._junction = lru_cache(maxsize=512)(self._make_junction)
         self._height_tile = lru_cache(maxsize=64)(self._build_height_tile)
         self._walk_profiles = graph.sidewalk_profiles() if self._packed else b""
+        self._blocks = None
         self.structures = Structures(self)
 
     def _layer(self, ref):
@@ -573,6 +575,13 @@ class StreetSurface(StreetContact):
             colors.extend([color] * len(xz))
         return (np.concatenate(triangles), np.asarray(colors)) if triangles else (None, None)
 
+    @property
+    def blocks(self) -> BlockFaces:
+        """The cached block-face builder; its work belongs to a tile builder, never to a frame."""
+        if self._blocks is None:
+            self._blocks = BlockFaces(self)
+        return self._blocks
+
     def mesh(self, level, a, b, *, structures=True):
         """Return triangles with node-local x/z and absolute y."""
         x, z, side = self.terrain.node_box(level, a, b)
@@ -676,6 +685,17 @@ class StreetSurface(StreetContact):
         boundaries. Mouths describe where the ring meets another packed piece.
         A compound boundary is emitted only by its owner.
         """
+        return self._junction_boundary(node_id, ground_mouths=True)
+
+    def block_junction_boundary(self, node_id):
+        """Return a ground or tunnel node's ring, never a bridge deck's.
+
+        A tunnel entry cuts the ground, so its ring bounds land; a bridge deck stands over land and
+        must not close or cut it. The ring itself is road either way.
+        """
+        return self._junction_boundary(node_id, ground_mouths=False)
+
+    def _junction_boundary(self, node_id, *, ground_mouths: bool):
         if not self._packed:
             raise ValueError("Junction boundaries require a normalized street pack")
         node = self.graph.nodes[node_id]
@@ -685,6 +705,8 @@ class StreetSurface(StreetContact):
         junction = node.get("junction")
         if not junction:
             return None
+        if not ground_mouths and self._node_layer(node_id) > 0:
+            return None
         compound = node.get("compound")
         if compound:
             exterior = [(ident, row) for ident, ref in compound["external_mouths"]
@@ -693,7 +715,7 @@ class StreetSurface(StreetContact):
         else:
             exterior = [(node_id, mouth) for mouth in junction["mouths"]]
             packed_rings = junction["boundaries"]
-        if any(self._layer(row[0]) for _, row in exterior):
+        if ground_mouths and any(self._layer(row[0]) for _, row in exterior):
             return None
 
         refs = {row[0] for _, row in exterior}
