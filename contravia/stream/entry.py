@@ -37,12 +37,12 @@ class StreamApp:
     """The streaming app: the terrain cut, the car on it, the map, and the layer switch."""
 
     def __init__(self, engine, data: str | Path, at: tuple[float, float] | None = None, layers: str = "all",
-                 screen: str = "drive", height: float | None = None, yaw: float = 0.0, *, surface_factory=None, host_terrain=False):
+                 screen: str = "drive", height: float | None = None, yaw: float = 0.0, *, surface_factory=None, host_terrain=False, desktop_feedback=None):
         from manifoldx.modeling.assets.car import CarParams, build_car, spawn_car
         from manifoldx.resources import DirectionalLight
 
         self.engine = engine
-        self._host_terrain = host_terrain and hasattr(engine, "host_terrain_selector")
+        self._host_terrain = (host_terrain or desktop_feedback is not None) and hasattr(engine, "host_terrain_selector")
         # Slice 0 has no atmosphere yet: one sky fill and one sun light the car and the grey ground.
         engine.set_environment("sky")
         engine.set_sun(DirectionalLight(color="#fff3dc", intensity=3.2, direction=(0.4, -0.8, 0.3)))
@@ -77,9 +77,9 @@ class StreamApp:
             self.street_map = StreetMap(self.terrain, self.graph,
                                         grade_offset=getattr(self.street_surface, "grade_offset", None))
             self.navigation = Navigation(engine, self.terrain, self.graph, self.street_surface,
-                                         host_lines=host_terrain)
+                                         host_lines=self._host_terrain)
         self.surface = self.terrain if self.street_surface is None else self.street_surface
-        self._contact = ContactWorker(self.terrain, self.street_surface) if surface_factory is None else None
+        self._contact = ContactWorker(self.terrain, self.street_surface, feedback=desktop_feedback) if surface_factory is None else None
         self._contact_generation = 0
         self._pending_place = None
         self._pending_descent = False
@@ -138,12 +138,25 @@ class StreamApp:
         # the camera starts where the car is, so the first frame does not look at the origin
         _, self.eye, self.target = chase(None, self.car, 0.0, self.surface if self.driven else None)
         self._place_camera(self.eye, self.target, FAR_DRIVE)
-        engine.on("startup")(self._started)
-        engine.on("teleport")(self._teleport_event)
-        engine.on("layers")(self._layers_event)
+        if desktop_feedback is None:
+            engine.on("startup")(self._started)
+            engine.on("teleport")(self._teleport_event)
+            engine.on("layers")(self._layers_event)
+            engine.system(self.frame)
+        else:
+            engine.on("startup")(lambda _: self._start_native_scene(desktop_feedback))
         engine.on("shutdown")(self.close)
-        engine.system(self.frame)
         self._publish()
+
+    def _start_native_scene(self, feedback):
+        from contravia.stream.coverage import CoverageProducer
+        from contravia.stream.forest import ForestPublisher
+
+        upload_ground_tiles(self.engine, self.material.baked)
+        self.forest = ForestPublisher(self.forest)
+        self._coverage = CoverageProducer(self, feedback)
+        self.engine.manage_stream_producer(self.forest.close)
+        self.engine.manage_stream_producer(self._coverage.close)
 
     def _position(self, at) -> tuple[float, float]:
         """The car's world (x, z): a --at point, else the Malecón."""
@@ -226,7 +239,7 @@ class StreamApp:
         else:
             self._coverage.focus(x, z, height, map_scale)
 
-    def _focus_coverage(self, x, z, height, map_scale):
+    def _focus_coverage(self, x, z, height, map_scale, view=None):
         if self.street_streamer is not None:
             from contravia.stream.street_map import map_style
 
@@ -236,19 +249,19 @@ class StreamApp:
                 active.close()
                 self.street_streamer = self._new_street_streamer(style)
         if self.streamer is not None:
-            self.streamer.focus(x, z, height, streets=self.street_streamer)
+            self.streamer.focus(x, z, height, streets=self.street_streamer, view=view)
         if self.street_streamer is not None:
             started = perf_counter()
-            self.street_streamer.follow(self.streamer, x, z, height)
-            self._update_street_style(style, x, z, height)
+            self.street_streamer.follow(self.streamer, x, z, height, view=view)
+            self._update_street_style(style, x, z, height, view)
             self.layers.cost[STREETS] = (perf_counter() - started) * 1000
 
-    def _update_street_style(self, style, x, z, height):
+    def _update_street_style(self, style, x, z, height, view=None):
         active = self.street_streamer
         pending = self._street_staging
         if pending is not None and pending.style != style:
             # Drop queued work and let running builds finish before creating another pool.
-            pending.stage(set(), x, z, height)
+            pending.stage(set(), x, z, height, view=view)
             if pending.drained:
                 self._clear_street_staging()
                 pending = None
@@ -257,11 +270,11 @@ class StreamApp:
         cut = active.drawn() if self.streamer is None else self.streamer.drawn()
         if pending is None:
             pending = self._street_staging = self._new_street_streamer(style)
-        if pending.stage(cut, x, z, height):
+        if pending.stage(cut, x, z, height, view=view):
             active.close()
             self.street_streamer = pending
             self._street_staging = None
-            pending.follow(self.streamer, x, z, height)
+            pending.follow(self.streamer, x, z, height, view=view)
 
     def _apply_layers(self, previous):
         terrain_changed = any(self.layers.enabled(k) != previous[k] for k in (TERRAIN, COVER, NATURE))

@@ -15,7 +15,15 @@ pub(super) struct Pose {
     target: [f64; 3],
 }
 
+pub(super) fn map_scale(height: f64, viewport: u32) -> f64 {
+    2.0 * height * HALF_FOV.tan() / (PITCH.sin() * f64::from(viewport.max(1)))
+}
+
 impl Pose {
+    pub(super) fn height_above_target(self) -> f64 {
+        (self.eye[1] - self.target[1]).max(1.0)
+    }
+
     fn parts(self) -> (f64, f64, f64) {
         let [dx, dy, dz] = std::array::from_fn(|i| self.target[i] - self.eye[i]);
         let distance = dx.hypot(dy).hypot(dz).max(1e-6);

@@ -3,10 +3,15 @@
 from queue import Empty, SimpleQueue
 from threading import Event, Thread
 
+from contravia.mapview import MapCam
+from contravia.stream.layers import NATURE
+
 
 class CoverageProducer:
-    def __init__(self, app):
+    def __init__(self, app, feedback=None):
         self._app = app
+        self._feedback = feedback
+        self._observed = None
         self._generation = 0
         self._request = None
         self._result = (-1, False, frozenset(), {})
@@ -28,11 +33,28 @@ class CoverageProducer:
         self._changes.put((self._generation, apply))
         self._wake.set()
 
+    def _observe(self, generation):
+        sample = self._feedback.latest_view(self._observed)
+        if sample is None:
+            return None, None
+        self._observed, eye, target, size, origin, focus, application_view = sample
+        navigation = self._app.navigation
+        if navigation is not None:
+            navigation.consume_native_action(self._feedback)
+            view = None if application_view is None or application_view[0] != 3 else MapCam(*application_view[1][:4])
+            navigation.update(view, viewport=(origin, size[1]))
+        if focus is None:
+            return None, eye
+        x, z, height, fov, far = focus
+        scale = 0.0 if application_view is None else application_view[1][-1]
+        forward = tuple(b - a for a, b in zip(eye, target, strict=True))
+        return (generation, (x, z, height, scale, (fov, far, size, forward))), eye
+
     def _run(self):
         generation = 0
         try:
             while True:
-                self._wake.wait()
+                self._wake.wait(None if self._feedback is None else 0.008)
                 self._wake.clear()
                 if self._stop:
                     return
@@ -42,12 +64,18 @@ class CoverageProducer:
                     except Empty:
                         break
                     apply()
-                request = self._request
+                eye = None
+                if self._feedback is None:
+                    request = self._request
+                else:
+                    request, eye = self._observe(generation)
                 if request is not None and request[0] == generation:
                     self._app._focus_coverage(*request[1])
                 settled = self._app._streams_settled()
                 drawn, streets = self._app._stream_snapshot()
                 self._result = generation, settled, frozenset(drawn), streets
+                if eye is not None:
+                    self._app.forest.update(drawn if self._app.layers.enabled(NATURE) else (), eye)
         except Exception as error:
             self._failure = error
 

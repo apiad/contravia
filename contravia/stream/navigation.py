@@ -68,7 +68,7 @@ class Navigation:
             return
         feedback.acknowledge_action(serial)
 
-    def update(self, map_cam):
+    def update(self, map_cam, *, viewport=None):
         if self.job is not None and self.job.done():
             job, self.job = self.job, None
             try:
@@ -81,8 +81,10 @@ class Navigation:
             return
         from contravia.mapview import metres_per_pixel
 
-        ox, oz = self.engine.origin
-        mpp = metres_per_pixel(map_cam, self.engine.h)
+        if viewport is None:
+            viewport = self.engine.origin, self.engine.h
+        (ox, oz), height = viewport
+        mpp = metres_per_pixel(map_cam, height)
         key = ox, oz, round(mpp, 1)
         if self.drawn == key:
             return

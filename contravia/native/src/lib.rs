@@ -45,6 +45,10 @@ const ROUTE: u64 = 0b11 << 15;
 const CLEAR_ROUTE: u64 = 0b11 << 17;
 const REQUEST_ROUTE: u32 = 1;
 const REMOVE_ROUTE: u32 = 2;
+const DRIVE_VIEW: u32 = 1;
+const PAUSE_VIEW: u32 = 2;
+const MAP_VIEW: u32 = 3;
+const FLIGHT_VIEW: u32 = 4;
 const STEER_RISE: f64 = 0.30;
 const STEER_RETURN: f64 = 0.18;
 const PEDAL_RISE: f64 = 0.20;
@@ -268,14 +272,38 @@ impl Policy {
         };
         self.actions.write(input.action_ack, route, &mut output);
         if output.set_camera != 0 {
-            let [x, height, z] = match self.view.as_ref() {
-                Some(view) if view.flight.is_some() => view.pose.eye,
-                Some(view) if view.map.is_some() => {
-                    let map = view.map.unwrap();
-                    [map.centre[0], map.height, map.centre[1]]
-                }
-                _ => input.vehicle_position,
+            output.view_tag = if self.driver.driving {
+                DRIVE_VIEW
+            } else {
+                PAUSE_VIEW
             };
+            let mut focus = [
+                input.vehicle_position[0],
+                input.vehicle_ground_height,
+                input.vehicle_position[2],
+            ];
+            if let Some(view) = self.view.as_ref() {
+                if let Some(map) = view.map {
+                    output.view_tag = MAP_VIEW;
+                    output.view_data = [
+                        map.centre[0],
+                        map.centre[1],
+                        map.height,
+                        map.yaw,
+                        camera::map_scale(map.height, input.size[1]),
+                    ];
+                    focus = [map.centre[0], map.height, map.centre[1]];
+                }
+                if view.flight.is_some() {
+                    if view.map.is_none() {
+                        output.view_tag = FLIGHT_VIEW;
+                    }
+                    output.view_data[4] =
+                        camera::map_scale(view.pose.height_above_target(), input.size[1]);
+                    focus = view.pose.eye;
+                }
+            }
+            let [x, height, z] = focus;
             output.set_terrain_focus = 1;
             output.terrain_focus = [x, z, height, f64::from(output.fov), f64::from(output.far)];
         }

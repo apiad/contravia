@@ -84,6 +84,8 @@ class ContactWorker:
 
     def focus(self, generation, x, z, yaw, speed, radius):
         """Replace the demand without computing or waiting on the corridor."""
+        if self._feedback is not None and self._feedback_tick is None:
+            self._feedback_generation = generation
         self._request = generation, x, z, yaw, speed, radius
 
     def _corridor(self):

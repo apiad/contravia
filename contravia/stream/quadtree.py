@@ -26,7 +26,7 @@ class TerrainStreamer(QuadStreamer):
                 ancestors.add(parent)
         return ancestors
 
-    def focus(self, x, z, height=0.0, *, streets=None):
+    def focus(self, x, z, height=0.0, *, streets=None, view=None):
         now = perf_counter()
         progress = None if streets is None else streets.progress
         if (streets is not self._streets or (self._street_blocked and progress != self._street_progress)
@@ -34,7 +34,7 @@ class TerrainStreamer(QuadStreamer):
             self._shown_for = None
             self._quiet = False
         self._streets, self._street_progress = streets, progress
-        super().focus(x, z, height)
+        super().focus(x, z, height, view=view)
 
     def _plan(self, selected, x, z, height, *, visible_only=False):
         # Keep the final local tile warm while the visible cut refines through
@@ -149,7 +149,8 @@ class TerrainStreamer(QuadStreamer):
             return result, wanted, parked
         wanted = list(dict.fromkeys([*staged, *wanted]))
         if wanted and staged:
-            focal = self.engine.h / (2 * math.tan(math.radians(self.engine.camera.fov) / 2))
+            fov, _, (_, viewport), _ = self._projection()
+            focal = viewport / (2 * math.tan(math.radians(fov) / 2))
             error = np.array([self.error(node[0]) for node in wanted]) * focal
             error /= self._distances(wanted, x, z, height)
             order = np.lexsort((-error, [node not in staged for node in wanted], self._tiers(wanted, x, z, height)))
@@ -171,23 +172,23 @@ class StreetStreamer(QuadStreamer):
         self._street_selection = []
         self._show_cut = True
 
-    def follow(self, terrain, x, z, height):
+    def follow(self, terrain, x, z, height, *, view=None):
         """Follow the resident terrain cut and warm its next nodes before their transition."""
         cut = None if terrain is None else terrain.drawn()
         prefetch = () if terrain is None else terrain.street_prefetch
         priority = None if terrain is None else terrain.street_focus
-        self._follow(cut, prefetch, priority, True, x, z, height)
+        self._follow(cut, prefetch, priority, True, x, z, height, view)
 
-    def stage(self, cut, x, z, height):
+    def stage(self, cut, x, z, height, *, view=None):
         """Upload a complete replacement cut without publishing its entities."""
-        self._follow(cut, (), None, False, x, z, height)
+        self._follow(cut, (), None, False, x, z, height, view)
         return all(self.ready(node) for node in cut)
 
     @property
     def drained(self):
         return not (self._pending or self._abandoned)
 
-    def _follow(self, cut, prefetch, priority, show_cut, x, z, height):
+    def _follow(self, cut, prefetch, priority, show_cut, x, z, height, view):
         if (cut is None) != (self._terrain_cut is None):
             self._cut = self._order = None
             self._pass_at = self._sel = None
@@ -201,7 +202,7 @@ class StreetStreamer(QuadStreamer):
             self._street_selection = [] if cut is None else list(dict.fromkeys([*sorted(cut), *prefetch]))
             self._shown_for = None
             self._quiet = False
-        super().focus(x, z, height)
+        super().focus(x, z, height, view=view)
 
     @property
     def progress(self):

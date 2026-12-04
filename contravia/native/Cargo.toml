@@ -10,5 +10,5 @@ name = "_contravia_frame"
 crate-type = ["cdylib"]
 
 [dependencies]
-manifoldx-sdk = { git = "https://github.com/gia-uh/manifoldx", rev = "de72c37bd3694669019adf1b62fd0636935fc3ad" }
+manifoldx-sdk = { git = "https://github.com/gia-uh/manifoldx", rev = "f0ae2e5259853671863b56b878328c673c26540a" }
 pyo3 = { version = "0.30.1", features = ["extension-module"] }
