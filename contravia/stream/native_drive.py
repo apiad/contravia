@@ -28,7 +28,6 @@ class NativeDrive:
             world.register_component(name, "f32", len(row))
             columns[name] = np.asarray([row], dtype=np.float32)
         handles = world.spawn(1, columns)["handles"]
-        self._world = world
         self.runtime = _core_native.NativeVehicleRuntime(world, np.frombuffer(handles, "<u8").reshape(1, 2), sim)
         self.runtime.begin_frame_steps(6)
         self._steered = [i for i, wheel in enumerate(spec.wheels) if wheel.steered]

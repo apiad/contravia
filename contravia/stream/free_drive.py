@@ -9,7 +9,6 @@ import numpy as np
 
 from contravia import album, collect, curtain, flight, mapview, ui
 from contravia.camera import chase
-from contravia.car import CarState
 from contravia.clock import Clock, parse_at
 from contravia.hud import MARGIN, MINIMAP_LOW, MINIMAP_SHOWN, Hud
 from contravia.input import Driver
