@@ -167,6 +167,7 @@ class StreamApp:
             self.engine, self.terrain.cell, self.terrain.origin, self.terrain.levels,
             self.terrain.exists, self._node, error=self.terrain.error, tau=TAU,
             workers="thread", builders=2, material=self.material, crossfade=0.25, focus_radius=600.0,
+            native_cut_keys=self.terrain._native_cut_keys,
         )
 
     def _show_streets(self) -> None:
