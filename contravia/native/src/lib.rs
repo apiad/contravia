@@ -51,6 +51,7 @@ const ROUTE: u64 = 0b11 << 15;
 const CLEAR_ROUTE: u64 = 0b11 << 17;
 const REQUEST_ROUTE: u32 = 1;
 const REMOVE_ROUTE: u32 = 2;
+const START_FROM_MAP: u32 = 5;
 const DRIVE_VIEW: u32 = 1;
 const PAUSE_VIEW: u32 = 2;
 const MAP_VIEW: u32 = 3;
@@ -200,6 +201,7 @@ struct Policy {
     relocation: Option<[f64; 4]>,
     // Driving page, pause page, pause button, resume button.
     pages: Option<(u32, u32, u64, u64)>,
+    map_page: Option<u32>,
 }
 
 impl Policy {
@@ -207,6 +209,18 @@ impl Policy {
         if let Some(menu) = self.menu.as_mut() {
             if menu.refresh() {
                 self.driver = Driver::new(menu.current.drive);
+                if let Some([x, z, height, yaw]) = menu.current.map {
+                    let map = camera::MapCamera {
+                        centre: [x, z],
+                        height,
+                        yaw,
+                    };
+                    self.view = Some(View {
+                        map: Some(map),
+                        flight: None,
+                        pose: map.pose(),
+                    });
+                }
             }
             if let Some(page) = menu.current.page {
                 let mut output = FrameOutput {
@@ -233,13 +247,19 @@ impl Policy {
                 view.close(chase);
             }
         }
+        let mut start_from_map = None;
         let mut clear_route = input.pressed & CLEAR_ROUTE != 0;
         if input.pressed & TELEPORT != 0 && self.relocation.is_none() {
             if let Some(map) = self.view.as_ref().and_then(|view| view.map) {
-                self.relocation_serial += 1;
-                clear_route = true;
                 let [x, z] = map.centre;
-                self.relocation = Some([x, z, f64::NAN, std::f64::consts::FRAC_PI_2 + map.yaw]);
+                let yaw = std::f64::consts::FRAC_PI_2 + map.yaw;
+                if input.vehicle_present != 0 {
+                    self.relocation_serial += 1;
+                    clear_route = true;
+                    self.relocation = Some([x, z, f64::NAN, yaw]);
+                } else {
+                    start_from_map = Some((START_FROM_MAP, [x, z, yaw, map.height]));
+                }
             }
         }
         let map_open = self.view.as_ref().is_some_and(|view| view.map.is_some());
@@ -292,7 +312,8 @@ impl Policy {
         } else {
             None
         };
-        self.actions.write(input.action_ack, route, &mut output);
+        self.actions
+            .write(input.action_ack, start_from_map.or(route), &mut output);
         if output.set_camera != 0 {
             output.view_tag = if self.driver.driving {
                 DRIVE_VIEW
@@ -329,7 +350,13 @@ impl Policy {
             output.set_terrain_focus = 1;
             output.terrain_focus = [x, z, height, f64::from(output.fov), f64::from(output.far)];
         }
-        if let Some((drive, pause, _, _)) = self.pages {
+        if let Some(page) = self
+            .map_page
+            .filter(|_| self.view.as_ref().is_some_and(|view| view.map.is_some()))
+        {
+            output.set_gui_page = 1;
+            output.gui_page = page;
+        } else if let Some((drive, pause, _, _)) = self.pages {
             output.set_gui_page = 1;
             output.gui_page = if self.driver.driving { drive } else { pause };
         }
@@ -366,12 +393,13 @@ unsafe extern "C" fn release(capsule: *mut pyo3::ffi::PyObject) {
 }
 
 #[pyfunction]
-#[pyo3(signature = (driving=true, pages=None, menu=None))]
+#[pyo3(signature = (driving=true, pages=None, menu=None, map_page=None))]
 fn frame_policy<'py>(
     py: Python<'py>,
     driving: bool,
     pages: Option<(u32, u32, u64, u64)>,
     menu: Option<&menu::MenuFeed>,
+    map_page: Option<u32>,
 ) -> PyResult<(Bound<'py, PyCapsule>, [&'static str; 24])> {
     let pointer = NonNull::new(reduce as *mut c_void).unwrap();
     let capsule = unsafe {
@@ -386,6 +414,7 @@ fn frame_policy<'py>(
         relocation_serial: 0,
         relocation: None,
         pages,
+        map_page,
     })));
     if let Err(error) = capsule.set_context(state.cast()) {
         drop(unsafe { Box::from_raw(state) });
@@ -415,6 +444,7 @@ mod tests {
             relocation_serial: 0,
             relocation: None,
             pages: Some((1, 2, 10, 20)),
+            map_page: None,
         };
         let mut input = FrameInput {
             gui_click_present: 1,
@@ -445,6 +475,7 @@ mod tests {
             relocation_serial: 0,
             relocation: None,
             pages: None,
+            map_page: None,
         };
         let mut input = FrameInput {
             pressed: MAP,
@@ -480,6 +511,35 @@ mod tests {
     }
 
     #[test]
+    fn a_map_opened_before_driving_requests_a_start_instead_of_relocation() {
+        let map = camera::MapCamera::new([12.0, 34.0]);
+        let mut policy = Policy {
+            driver: Driver::new(false),
+            view: Some(View {
+                map: Some(map),
+                flight: None,
+                pose: map.pose(),
+            }),
+            chase: camera::Chase::default(),
+            actions: Actions::default(),
+            menu: None,
+            relocation_serial: 0,
+            relocation: None,
+            pages: None,
+            map_page: Some(4),
+        };
+        let input = FrameInput {
+            pressed: TELEPORT,
+            size: [800, 600],
+            ..FrameInput::default()
+        };
+        let output = policy.step(&input);
+        assert_eq!((output.gui_page, output.drive, output.relocate), (4, 0, 0));
+        assert_eq!((output.action_id, output.action_kind), (1, START_FROM_MAP));
+        assert_eq!(&output.action_data[..2], &[12.0, 34.0]);
+    }
+
+    #[test]
     fn route_actions_repeat_until_acknowledged_and_deliver_a_later_clear() {
         let mut policy = Policy {
             driver: Driver::new(true),
@@ -490,6 +550,7 @@ mod tests {
             relocation_serial: 0,
             relocation: None,
             pages: None,
+            map_page: None,
         };
         let mut input = FrameInput {
             pressed: MAP,

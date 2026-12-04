@@ -16,6 +16,7 @@ pub(super) struct MenuPage {
     pub revision: u32,
     pub page: Option<u32>,
     pub drive: bool,
+    pub map: Option<[f64; 4]>,
     widgets: Arc<[u64]>,
 }
 
@@ -61,8 +62,20 @@ impl MenuFeed {
         Self(Arc::new(Mutex::new(MenuPage::default())))
     }
 
-    fn publish(&self, revision: u32, page: Option<u32>, drive: bool, widgets: Vec<u64>) -> bool {
-        if widgets.len() > 128 {
+    #[pyo3(signature = (revision, page, drive, widgets, map=None))]
+    fn publish(
+        &self,
+        revision: u32,
+        page: Option<u32>,
+        drive: bool,
+        widgets: Vec<u64>,
+        map: Option<[f64; 4]>,
+    ) -> bool {
+        if widgets.len() > 128
+            || map.is_some_and(|values| {
+                !values.iter().all(|coordinate| coordinate.is_finite()) || values[2] <= 0.0
+            })
+        {
             return false;
         }
         let mut current = self.0.lock().unwrap();
@@ -75,6 +88,7 @@ impl MenuFeed {
                 revision,
                 page,
                 drive,
+                map,
                 widgets: widgets.into(),
             },
         );
@@ -116,8 +130,8 @@ mod tests {
     #[test]
     fn menu_actions_name_the_declared_screen_and_widget_index() {
         let feed = MenuFeed::new();
-        assert!(feed.publish(3, Some(1), false, vec![23, 100]));
-        assert!(!feed.publish(2, Some(2), true, vec![]));
+        assert!(feed.publish(3, Some(1), false, vec![23, 100], None));
+        assert!(!feed.publish(2, Some(2), true, vec![], None));
         let mut lane = MenuLane::new(&feed);
         assert!(lane.refresh());
         assert!(!lane.refresh());
