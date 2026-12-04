@@ -52,6 +52,18 @@ def _footprints(left, right, mask):
     return shapely.make_valid(shapely.polygons(rows[mask]))
 
 
+def _height_on_triangles(plan, elevations, xy):
+    """Sample affine heights on triangles, once per point or triangle vertex."""
+    origin, b, c = np.moveaxis(plan, 1, 0)
+    a, b = b - origin, c - origin
+    matrix = np.stack((a, b), axis=-1)
+    if xy.ndim == 3:
+        weights = np.linalg.solve(matrix, np.swapaxes(xy - origin[:, None], 1, 2))
+        return elevations[:, :1] + np.einsum("ni,nij->nj", elevations[:, 1:] - elevations[:, :1], weights)
+    weights = np.linalg.solve(matrix, (xy - origin)[..., None])[..., 0]
+    return elevations[:, 0] + np.sum((elevations[:, 1:] - elevations[:, :1]) * weights, axis=1)
+
+
 class Structures:
     """Share complete profiles between road, shells, openings and contact queries."""
 
@@ -266,6 +278,79 @@ class Structures:
         if stations is None:
             return (), (), ()
         return self.open_cut(ref, stations)
+
+    def fill(self, bounds, triangles, grade, elevation, eligible):
+        """Return exterior fill walls under supported raised road patches.
+
+        The road and terrain keep their own visible top faces. Build the
+        complete fill in indexed coordinates, then emit the exterior walls,
+        omitting caps at the tile boundaries where the neighbor continues it.
+        """
+        from manifoldx._core_native import contour_prism_shell
+
+        selected = np.flatnonzero(eligible & (elevation.min(axis=1) > rules.FILL_MIN_RISE))
+        if not len(selected):
+            return np.empty((0, 3, 3))
+        origin = np.array(bounds[:2])
+        plan = triangles[..., [0, 2]] - origin
+        footprints = shapely.polygons(plan)
+        candidates = footprints[selected]
+        # Never put fill through another deck, including dips and untagged
+        # lower approaches. Intersect projected road patches before comparing
+        # their actual affine grades.
+        near, other = shapely.STRtree(footprints).query(candidates, predicate="intersects")
+        overlap = shapely.intersection(candidates[near], footprints[other])
+        positive = shapely.area(overlap) > 1e-8
+        near, other, overlap = near[positive], other[positive], overlap[positive]
+        probes, owners = shapely.get_coordinates(overlap, return_index=True)
+        above = (_height_on_triangles(plan[selected[near[owners]]], triangles[selected[near[owners]], :, 1], probes)
+                 - _height_on_triangles(plan[other[owners]], triangles[other[owners], :, 1], probes))
+        occluded = np.unique(owners[above > rules.FILL_MIN_RISE])
+        if len(occluded):
+            cuts = {}
+            for i in occluded:
+                cuts.setdefault(near[i], []).append(overlap[i])
+            for i, exclusions in cuts.items():
+                candidates[i] = shapely.difference(
+                    candidates[i], shapely.buffer(shapely.union_all(exclusions), rules.FILL_CLEARANCE))
+        valid = ~shapely.is_empty(candidates)
+        selected, candidates = selected[valid], candidates[valid]
+        if not len(selected):
+            return np.empty((0, 3, 3))
+        # Node all the inherited patch edges together. This keeps intermediate
+        # vertices where a thin road band meets a wider one or a junction.
+        candidates = shapely.set_precision(candidates, rules.FILL_SNAP)
+        edges = shapely.union_all(shapely.boundary(candidates))
+        regions = shapely.get_parts(shapely.polygonize(shapely.get_parts(edges)))
+        region, source = shapely.STRtree(candidates).query(shapely.point_on_surface(regions), predicate="within")
+        if not len(region):
+            return np.empty((0, 3, 3))
+        region, first = np.unique(region, return_index=True)
+        parts, parents = shapely.get_parts(shapely.constrained_delaunay_triangles(regions[region]), return_index=True)
+        coords = shapely.get_coordinates(parts).reshape(-1, 4, 2)[:, :3].astype(np.float32)
+        a, b = np.moveaxis(coords[:, 1:] - coords[:, :1], 1, 0)
+        valid = a[:, 0] * b[:, 1] != a[:, 1] * b[:, 0]
+        if not valid.any():
+            return np.empty((0, 3, 3))
+        coords = coords[valid]
+        refs = selected[source[first][parents[valid]]]
+        locations, indices = np.unique(coords.reshape(-1, 2), axis=0, return_inverse=True)
+        ids = indices.reshape(-1, 3)
+        upper = _height_on_triangles(plan[refs], triangles[refs, :, 1], coords)
+        lower = _height_on_triangles(plan[refs], grade[refs], coords) - rules.FILL_EMBED
+        heights = np.full((len(locations), 2), -np.inf)
+        np.maximum.at(heights[:, 0], indices, lower.ravel())
+        np.maximum.at(heights[:, 1], indices, upper.ravel())
+        vertices, faces, materials = contour_prism_shell(
+            locations.tolist(), ids.tolist(), 2, heights.ravel().tolist(), [[0, 0, 1]] * len(ids))
+        walls = np.asarray(vertices)[np.asarray(faces)[np.asarray(materials) == 1]]
+        dimensions = np.asarray(bounds[2:]) - origin
+        for axis, extent in zip((0, 2), dimensions):
+            side = walls[:, :, axis]
+            seam = (np.abs(side) <= rules.FILL_SNAP).all(axis=1)
+            seam |= (np.abs(side - extent) <= rules.FILL_SNAP).all(axis=1)
+            walls = walls[~seam]
+        return walls + [origin[0], 0, origin[1]]
 
     def open_cut(self, ref, stations, *, water_only=False):
         """Sweep retaining walls along a ramp or the short road in front of a portal."""
