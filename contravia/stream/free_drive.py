@@ -211,8 +211,9 @@ class StreamMenu(Menu):
 class FreeDriveApp(StreamApp):
     """Player-facing controls and UI around the same car, world and router used by direct drive."""
 
-    def __init__(self, engine, data, at=None, layers="all"):
-        super().__init__(engine, data, at=CAPITOLIO if at is None else at, layers=layers, host_terrain=True)
+    def __init__(self, engine, data, at=None, layers="all", *, desktop_feedback=None):
+        super().__init__(engine, data, at=CAPITOLIO if at is None else at, layers=layers,
+                         host_terrain=True, desktop_feedback=desktop_feedback)
         self.clock = Clock(at=parse_at("10:00"))
         self.clock.pause()
         self.curtain = self._curtain_panel = self.pending = None
@@ -239,7 +240,8 @@ class FreeDriveApp(StreamApp):
         self.hud.set_places(self.places, album.Album.load({p.id: p.province for p in self.places}).has)
         engine.on("startup")(self._place_minimap_caption)
         free = FreeDrive.from_flags(at=(0.0, 0.0) if at is None else self._position(at))
-        self.menu = StreamMenu(engine, self, free, Options.load(), register_update=False)
+        self.menu = StreamMenu(engine, self, free, Options.load(), register_update=False,
+                               hosted=desktop_feedback is not None)
         engine.on("startup")(self._prepare_driving_hud)
 
     def _started(self, _=None):

@@ -1,0 +1,215 @@
+"""Run the packed game screens and asynchronous preparation around the native desktop policy."""
+
+from math import atan2, pi
+from threading import Event, Thread
+from time import perf_counter
+
+from manifoldx import _core_native
+
+from contravia import _contravia_frame, curtain, mapview, ui
+from contravia.car import CarState
+from contravia.clock import parse_at
+from contravia.stream.contact import ResidentContact
+from contravia.stream.driving_hud import DRIVING_PAGE, DrivingHud
+from contravia.stream.entry import CONTACT_RADIUS, RECENTRE
+from contravia.stream.free_drive import PAUSE_PAGE, FreeDriveApp
+from contravia.stream.menu_paint import MAP_PAGE
+from contravia.stream.native_drive import NativeDrive
+from contravia.stream.native_menu import NativeMenuInput, NativeMenuPresenter
+
+LOADING_PAGE = 5
+MAP_VIEW = 3
+PAUSE_VIEW = 2
+
+
+class NativeFreeDrive(FreeDriveApp):
+    """The existing free-drive screens and world producers with a desktop-owned frame policy."""
+
+    def __init__(self, engine, data, at=None, layers="all"):
+        feedback = _core_native._DesktopFeedback()
+        super().__init__(engine, data, at=at, layers=layers, desktop_feedback=feedback)
+        self._feedback = feedback
+        self._vehicle_feed = _core_native._DesktopVehicleFeed()
+        self._menu_input = NativeMenuInput(_contravia_frame.MenuFeed(), feedback, self.menu.press, self._start_at)
+        self._presenter = NativeMenuPresenter(self.menu, self._hud_feed, self._menu_input, map_page=MAP_PAGE)
+        self._size = engine.w, engine.h
+        engine.gui.design_height = ui.DESIGN_H
+        self._loading = curtain.Panel(engine)
+        self._pending_start = None
+        self._candidate = None
+        self._active = None
+        self._next_candidate = None
+        self._sequence = 0
+        self._view_tick = None
+        self._motion_tick = None
+        self._stop = Event()
+        self._producer = None
+        self._failure = None
+
+    def _prepare_driving_hud(self, _=None):
+        self._driving_hud = DrivingHud(self.engine, self._hud_feed, self.graph, self.hud,
+                                      self._minimap_name, self._minimap_caption,
+                                      native=(self._feedback, self.spec, self.clock, self.navigation))
+        runtime = self.engine._gui_runtime
+        for page in (PAUSE_PAGE, MAP_PAGE):
+            runtime.prepare_page(page, [])
+        self._presenter._pages.update(pause=PAUSE_PAGE, map=MAP_PAGE)
+        self._loading.paint(1.0, *self._size)
+        runtime.prepare_page(LOADING_PAGE, self._loading.panels)
+        self._presenter.publish(self._size)
+        self._producer = Thread(target=self._serve, name="stream-native-session", daemon=True)
+        self.engine.manage_stream_producer(self._close_producer)
+        self._producer.start()
+
+    def run(self):
+        policy = _contravia_frame.frame_policy(driving=False, pages=(DRIVING_PAGE, PAUSE_PAGE, 0, 0),
+                                              menu=self._menu_input.feed, map_page=MAP_PAGE)
+        self.engine.run_native(policy, vehicle_feed=self._vehicle_feed, feedback=self._feedback,
+                               gui_feed=self._hud_feed, recenter=RECENTRE)
+        if self._failure is not None:
+            raise RuntimeError(f"native free drive failed: {self._failure}") from self._failure
+
+    def start(self, setup, design, *, from_map=False):
+        if from_map and self.map is not None:
+            self._start_at((self.map.x, self.map.z), self.map.yaw + pi / 2)
+            return
+        self._pending_start = setup, design, self.display.worker.submit(self._spawn, setup["at"]), None
+        self._begin_loading()
+
+    def _start_at(self, position, yaw):
+        self.menu.chosen = self.menu.free["vehicle"].value
+        self.menu.show(None)
+        self._pending_start = self.menu.free.start(), self.menu.chosen, None, (position, yaw)
+        self._begin_loading()
+
+    def _begin_loading(self):
+        self.curtain = curtain.Curtain(perf_counter())
+        self._menu_input.select(LOADING_PAGE, {})
+        self._presenter._selection = None
+
+    def _start_rig(self, model, palette, family, position, yaw):
+        if self._candidate is not None:
+            self._next_candidate = model, palette, family, position, yaw
+            return
+        x, z = position
+        self._sequence += 1
+        self._contact_generation = max(self._contact_generation, self._contact.snapshot.generation) + 1
+        self._contact.prepare_placement(self._contact_generation, x, z, yaw, CONTACT_RADIUS)
+        self._candidate = model, palette, family, x, z, yaw, None
+
+    def set_vehicle(self, vehicle, palette=None, family=None):
+        if self._sequence and family is None:
+            family = self.family
+        self._start_rig(vehicle, palette, family or "moderno", (self.car.x, self.car.z), self.car.yaw)
+
+    def _advance_start(self):
+        if self._pending_start is None:
+            return
+        setup, design, spawn, placement = self._pending_start
+        if spawn is not None and not spawn.done():
+            return
+        model = self.menu.default_model if design is None else self.menu.builder.want(design)
+        if model is None:
+            return
+        if placement is None:
+            position, (dx, dz) = spawn.result()
+            placement = position, atan2(dz, dx)
+        self._start_rig(model, None if design is None else design.palette(),
+                        "moderno" if design is None else design.base, *placement)
+        self.clock.set(parse_at(setup["when"]), setup["warp"])
+        self.km = 0.0
+        self._pending_start = None
+
+    def _advance_rig(self):
+        if self._candidate is None:
+            return
+        from contravia.rules import handling
+
+        model, palette, family, x, z, yaw, rig = self._candidate
+        if rig is None:
+            snapshot = self._contact.snapshot
+            if snapshot.error is not None:
+                raise RuntimeError(snapshot.error)
+            if snapshot.generation != self._contact_generation or not snapshot.covers(x, z, CONTACT_RADIUS):
+                return
+            surface = ResidentContact(snapshot)
+            spec = handling.spec_for(model.params, family)
+            state = CarState(x, z, yaw, 0.0, float(surface.height(x, z)))
+            drive = NativeDrive(spec, state, surface, desktop=True)
+            rig = drive.stage_desktop_rig(self.engine, model, palette)
+            self._candidate = model, palette, family, x, z, yaw, rig
+        if rig.install(self._vehicle_feed, self._sequence, (self._contact.feed, CONTACT_RADIUS, 1.0)):
+            if self._active is not None:
+                self._active.close()
+            self._active, self._candidate = rig, None
+            self.model, self.family, self.spec = model, family, rig.drive.spec
+            self._driving_hud._native = self._feedback, self.spec, self.clock, self.navigation
+            self._contact.follow_vehicle()
+            self.contact_status = "ready"
+            if self._next_candidate is not None:
+                next_candidate, self._next_candidate = self._next_candidate, None
+                self._start_rig(*next_candidate)
+
+    def _read_motion(self):
+        observation = self._feedback.latest_vehicle(self._motion_tick)
+        if observation is None:
+            return
+        self._motion_tick, _, _, _, _, _, motion, _ = observation
+        (x, _, z), (qx, qy, qz, qw), (vx, _, vz), gear, rpm, ground = motion
+        fx, fz = 1.0 - 2.0 * (qy * qy + qz * qz), 2.0 * (qx * qz - qw * qy)
+        self.car = CarState(x, z, atan2(fz, fx), vx * fx + vz * fz, ground, gear=gear, rpm=rpm)
+
+    def _read_view(self):
+        observation = self._feedback.latest_view(self._view_tick)
+        if observation is None:
+            return
+        self._view_tick, _, _, self._size, _, _, view = observation
+        self.engine.w, self.engine.h = self._size
+        if view is None or self.curtain is not None:
+            return
+        mode, projection = view
+        if mode == MAP_VIEW:
+            if self.menu.current != "map":
+                self.menu.show("map")
+                self._presenter._selection = MAP_PAGE, id(self.menu.screens["map"].map_page)
+            self.map = mapview.MapCam(*projection[:4])
+        elif mode == PAUSE_VIEW and self.menu.current in (None, "map") and self.in_drive:
+            self.menu.pause()
+        elif self.menu.current == "map" and mode == 1:
+            self.menu.resume() if self.in_drive else self.menu.to_menu()
+
+    def _serve(self):
+        last = perf_counter()
+        try:
+            while not self._stop.wait(1 / 90):
+                now = perf_counter()
+                self._read_motion()
+                self._read_view()
+                self._advance_start()
+                self._advance_rig()
+                if self.curtain is None:
+                    self._presenter.update(self._size, min(now - last, 0.05),
+                                           drive=self.in_drive and self.mode != "paused")
+                elif self._pending_start is None and self._candidate is None and self._active is not None:
+                    alpha = self.curtain.step(now, curtain.Waiting(nodes=int(not self._coverage_settled())))
+                    self._loading.paint(alpha, *self._size)
+                    self.engine._gui_runtime.publish_page(self._hud_feed, LOADING_PAGE, self._loading.panels, self._size)
+                    if not self.curtain.up:
+                        self.curtain = None
+                        self.in_drive = True
+                        self.resume()
+                last = now
+        except Exception as error:
+            self._failure = error
+            self.engine.quit()
+
+    def _close_producer(self):
+        self._stop.set()
+        if self._producer is not None:
+            self._producer.join()
+        if self._active is not None:
+            self._active.close()
+            self._active = None
+        if self._candidate is not None and self._candidate[-1] is not None:
+            self._candidate[-1].close()
+        self._candidate = None

@@ -228,6 +228,19 @@ impl Policy {
                     gui_page: page,
                     ..FrameOutput::default()
                 };
+                if input.vehicle_present != 0 {
+                    self.chase
+                        .step(input)
+                        .write(&mut output, input.scene_origin, 1.0, 15_000.0);
+                    output.set_terrain_focus = 1;
+                    output.terrain_focus = [
+                        input.vehicle_position[0],
+                        input.vehicle_position[2],
+                        input.vehicle_ground_height,
+                        f64::from(output.fov),
+                        f64::from(output.far),
+                    ];
+                }
                 self.actions
                     .write(input.action_ack, menu.current.action(input), &mut output);
                 return output;

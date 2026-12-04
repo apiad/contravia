@@ -72,6 +72,7 @@ class ContactWorker:
         self._grid = ((terrain.ox, terrain.oz), terrain.step, (terrain.rows, terrain.cols))
         self.snapshot = Snapshot(0, 0, None, 0)
         self._request = None
+        self._placement = None
         self._ordered_request = None
         self._feedback = feedback
         self._feedback_tick = None
@@ -88,8 +89,17 @@ class ContactWorker:
             self._feedback_generation = generation
         self._request = generation, x, z, yaw, speed, radius
 
+    def prepare_placement(self, generation, x, z, yaw, radius):
+        self._placement = generation, x, z, yaw, 0.0, radius
+
+    def follow_vehicle(self):
+        if self._placement is not None:
+            self._feedback_generation = self._placement[0]
+            self._request = None
+            self._placement = None
+
     def _corridor(self):
-        request = self._request
+        request = self._placement or self._request
         if request is None:
             return None
         if request != self._ordered_request:
@@ -144,7 +154,7 @@ class ContactWorker:
 
     def _follow_desktop(self):
         """Read the most recent native observation on the producer thread."""
-        if self._feedback is None:
+        if self._feedback is None or self._placement is not None:
             return
         sample = self._feedback.latest(self._feedback_tick)
         if sample is None:
