@@ -820,6 +820,15 @@ def main(data: str = "data/stream", at: tuple[float, float] | None = None, layer
 
     engine = mx.Engine("contravia", width=size[0], height=size[1])
     engine.background_color = (0.42, 0.62, 0.82)
+    if screen == "main" and shot is None and hasattr(engine, "run_native"):
+        from contravia.stream.native_session import NativeFreeDrive
+
+        app = NativeFreeDrive(engine, data, at=at, layers=layers)
+        try:
+            app.run()
+        finally:
+            app.close()
+        return
     if screen == "main":
         from contravia.stream.free_drive import FreeDriveApp
 
