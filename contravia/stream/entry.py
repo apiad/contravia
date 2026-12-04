@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import math
+import os
 from functools import lru_cache
 from pathlib import Path
 from time import perf_counter
@@ -154,10 +155,14 @@ class StreamApp:
         self.forest.reset()
         if not self.layers.enabled(TERRAIN):
             return
+        selection = {}
+        if os.environ.get("CONTRAVIA_NATIVE_TERRAIN_CUT") == "1":
+            selection["native_cut_keys"] = self.terrain._native_cut_keys
         self.streamer = TerrainStreamer(
             self.engine, self.terrain.cell, self.terrain.origin, self.terrain.levels,
             self.terrain.exists, self._node, error=self.terrain.error, tau=TAU,
             workers="thread", builders=2, material=self.material, crossfade=0.25, focus_radius=600.0,
+            **selection,
         )
 
     def _show_streets(self) -> None:
