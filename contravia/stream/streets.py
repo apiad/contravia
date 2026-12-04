@@ -374,6 +374,9 @@ class StreetSurface(StreetContact):
         walk_sides = self._sidewalk_sides(abs(ref)) if sidewalk_edges is not None else (False, False)
         profile = self.structures.profile(ref) if layer else None
         grade = self._grade_ramp(ref, curve.length)
+        # Decks and their ramps keep the detailed section's boundary vertices
+        # at every LOD so that a neighbor can share each edge.
+        merge_bands = not layer and not any(grade[:2])
         split_shoulders = ramp_shoulders is not None and (grade[0] or grade[1])
         half_width = self.graph.profile(ref)["width_m"] / 2 if split_shoulders else 0
 
@@ -395,7 +398,7 @@ class StreetSurface(StreetContact):
             if not detailed:
                 reduced = []
                 for band in bands:
-                    if (not any(band.rise) and reduced and not any(reduced[-1].rise)
+                    if (merge_bands and not any(band.rise) and reduced and not any(reduced[-1].rise)
                             and shoulder(reduced[-1]) == shoulder(band)):
                         reduced[-1] = Band(reduced[-1].left, band.right, road)
                     else:

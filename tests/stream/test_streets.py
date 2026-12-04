@@ -124,6 +124,25 @@ def test_shared_border_at_multiple_lods(fine, coarse, border):
     assert matched > 100
 
 
+@pytest.mark.parametrize("layer", [-1, 1])
+def test_structure_deck_shares_its_indexable_edges_at_mixed_lod(layer):
+    graph = Graph([(5, 12), (100, 12)], [(0, 1, [], {"layer": layer})])
+    surface = StreetSurface(Ground(), graph)
+
+    def edges(mesh):
+        sides = mesh[:, [[0, 1], [1, 2], [2, 0]]].reshape(-1, 2, 3)
+        boundary = sides[np.isclose(sides[:, :, 0], 40).all(axis=1)]
+        return {
+            tuple(sorted(tuple(point) for point in edge))
+            for edge in np.rint(boundary[:, :, 1:] * 1000).astype(int)
+        }
+
+    fine = edges(triangles(surface, 0, 1, 0))
+    coarse = edges(triangles(surface, 1, 1, 0))
+    assert len(fine) > 1
+    assert fine == coarse
+
+
 @pytest.mark.parametrize("angles", [(0, 90, 180), (0, 90, 180, 270), (8, 63, 180, 240),
                                      (11, 34, 141, 230, 327), (8, 15, 73, 176, 230, 300)])
 def test_ordered_intersections_have_one_continuous_top(angles):
