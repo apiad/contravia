@@ -6,7 +6,7 @@ import shapely
 
 from contravia.stream.probe import wheel_steps
 from contravia.stream.streets import StreetSurface, _hits
-from contravia.stream.structures import cut_ground
+from contravia.stream.structures import _tunnel_liner, cut_ground
 from tests.stream.test_streets import Graph, Ground
 
 
@@ -68,6 +68,21 @@ def test_parallel_tunnel_walls_stay_out_of_both_driving_envelopes(separation):
     assert not np.any((wall[:, 2] > 4) & (wall[:, 2] < other + 2))
     assert surface.roof(25, 6, 12.6) == pytest.approx(17.1)
     assert surface.roof(25, other, 12.6) == pytest.approx(17.1)
+
+
+def test_native_liner_leaves_a_shared_cut_open_without_removing_the_roof():
+    stations = np.array([0., 4., 9.])
+    sides = np.array([-3.3, -3., 3., 3.3])
+    contours = np.stack(np.meshgrid(stations, sides, indexing="ij"), axis=-1)
+    floor = np.broadcast_to(stations[:, None] / 10, contours.shape[:2])
+    ceiling = floor[:, 0] + 4
+    wall_spans = np.array([[False, False, True], [False, False, True]])
+    parts, roof = _tunnel_liner(contours, floor, ceiling, wall_spans, True, True)
+    triangles = np.concatenate([part[0] for part in parts])
+    vertical = np.ptp(triangles[:, :, 1], axis=1) > 3
+    assert np.any(vertical & np.isclose(triangles[:, :, 2], 3).all(axis=1))
+    assert not np.any(vertical & np.isclose(triangles[:, :, 2], -3).all(axis=1))
+    assert _hits(roof, (6, 0))[0] == pytest.approx(4.6)
 
 
 def test_shared_ramp_foundation_covers_the_gap_between_road_bands():
