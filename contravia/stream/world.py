@@ -338,6 +338,15 @@ class Terrain:
 
             from contravia.stream.structures import cut_ground
 
+            embankment = structures.embankment(level, a, b)
+            if embankment is not None:
+                mesh, _ = embankment
+                positions, normals, faces = mesh.positions, mesh.normals, mesh.indices
+                if cover:
+                    colors, surf, weights = mesh.colors, mesh.surfaces, mesh.facade
+                else:
+                    colors = shade(np.tile(np.asarray(GROUND, np.float32), (len(positions), 1)), normals, level)
+                    surf, weights = np.zeros(len(positions), np.int32), None
             radius = width + 0.001
             bounds = (x0 - radius, z0 - radius, x0 + side + radius, z0 + side + radius)
             opening = structures.opening(bounds, level)

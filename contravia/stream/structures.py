@@ -120,6 +120,7 @@ class Structures:
         self.profile = lru_cache(maxsize=256)(self.profile)
         self._parts = lru_cache(maxsize=128)(self._parts)
         self._join_liners = lru_cache(maxsize=32)(self._join_liners)
+        self.embankment = lru_cache(maxsize=16)(self.embankment)
         self.approach = lru_cache(maxsize=128)(self.approach)
         self._near_tunnels = lru_cache(maxsize=64)(self._near_tunnels)
 
@@ -393,7 +394,7 @@ class Structures:
             return (), (), ()
         return self.open_cut(ref, stations)
 
-    def fill(self, bounds, triangles, grade, elevation, eligible):
+    def fill(self, bounds, triangles, grade, elevation, eligible, *, solid=False):
         """Return exterior fill walls under supported raised road patches.
 
         The road and terrain keep their own visible top faces. Build the
@@ -402,9 +403,10 @@ class Structures:
         """
         from manifoldx._core_native import contour_prism_shell
 
+        empty = None if solid else np.empty((0, 3, 3))
         selected = np.flatnonzero(eligible & (elevation.max(axis=1) > 1e-8))
         if not len(selected):
-            return np.empty((0, 3, 3))
+            return empty
         origin = np.array(bounds[:2])
         plan = triangles[..., [0, 2]] - origin
         footprints = shapely.polygons(plan)
@@ -442,7 +444,7 @@ class Structures:
         valid = ~shapely.is_empty(candidates)
         selected, candidates = selected[valid], candidates[valid]
         if not len(selected):
-            return np.empty((0, 3, 3))
+            return empty
         # Union the support before triangulation so internal road bands
         # do not contribute boundary walls.
         candidates = shapely.set_precision(candidates, rules.FILL_SNAP)
@@ -450,7 +452,7 @@ class Structures:
         rings = shapely.get_rings(shapely.get_parts(area))
         ring_points = [shapely.get_coordinates(ring)[:-1] for ring in rings]
         if not ring_points:
-            return np.empty((0, 3, 3))
+            return empty
         points, counts = np.unique(np.concatenate(ring_points), axis=0, return_counts=True)
         # A point contact between boundary rings would extrude into an
         # edge shared by four walls. Separate the footprints locally.
@@ -463,7 +465,7 @@ class Structures:
         a, b = np.moveaxis(coords[:, 1:] - coords[:, :1], 1, 0)
         valid = a[:, 0] * b[:, 1] != a[:, 1] * b[:, 0]
         if not valid.any():
-            return np.empty((0, 3, 3))
+            return empty
         locations, indices = np.unique(coords[valid].reshape(-1, 2), axis=0, return_inverse=True)
         ids = indices.reshape(-1, 3)
         samples = shapely.points(locations)
@@ -476,14 +478,44 @@ class Structures:
         heights = np.column_stack((lower, upper))
         vertices, faces, materials = contour_prism_shell(
             locations.tolist(), ids.tolist(), 2, heights.ravel().tolist(), [[0, 0, 1]] * len(ids))
-        walls = np.asarray(vertices)[np.asarray(faces)[np.asarray(materials) == 1]]
+        walls = np.asarray(vertices)[np.asarray(faces)]
+        materials = np.asarray(materials)
         dimensions = np.asarray(bounds[2:]) - origin
         for axis, extent in zip((0, 2), dimensions):
             side = walls[:, :, axis]
             seam = (np.abs(side) <= rules.FILL_SNAP).all(axis=1)
             seam |= (np.abs(side - extent) <= rules.FILL_SNAP).all(axis=1)
-            walls = walls[~seam]
-        return walls + [origin[0], 0, origin[1]]
+            materials[seam & (materials == 1)] = 3
+        if solid:
+            return vertices, faces, materials.tolist()
+        return walls[materials == 1] + [origin[0], 0, origin[1]]
+
+    def embankment(self, level, a, b):
+        """Return the shared terrain surface and exposed fill walls of an inland tile."""
+        from contravia.stream.street_section import REACH
+        from contravia.stream.streets import _expand
+
+        surface = self.surface
+        terrain = surface.terrain
+        if not surface._packed or level > 1:
+            return None
+        x, z, side = terrain.node_box(level, a, b)
+        bounds = (x, z, x + side, z + side)
+        if not any(surface._layer(ref) > 0 for ref in surface.graph.query(_expand(bounds, REACH + 45), 0)):
+            return None
+        fill = []
+        triangles, _ = surface._triangles(bounds, level, fill=fill)
+        support = self.fill(bounds, triangles, *fill, solid=True) if fill else None
+        if support is None:
+            return None
+        ground = terrain.mesh(level, a, b)
+        if ground is None:
+            return None
+        union = _terrain_fill_union(ground, side, support)
+        if union is None:
+            return None
+        terrain_mesh, walls = union
+        return terrain_mesh, walls + [x, 0, z]
 
     def open_cut(self, ref, stations, *, water_only=False):
         """Sweep retaining walls along a ramp or the short road in front of a portal."""
@@ -618,6 +650,53 @@ def clip_sections(structures, bounds, level):
                         triangles.append((a, c, b))
                         colors.append(color)
     return np.asarray(triangles).reshape(-1, 3, 3), np.asarray(colors).reshape(-1, 3)
+
+
+def _terrain_fill_union(ground, side, support):
+    """Keep the original terrain attributes on the native union's exposed faces."""
+    from manifoldx._core_native import contour_prism_shell, contour_solid_union
+    from manifoldx.resources import SURFACE_TERRAIN
+    from manifoldx.streaming import MeshData
+
+    from contravia.stream.world import NEAR_QUADS
+
+    indices = ground.indices.reshape(-1, 3)
+    points = ground.positions[indices]
+    plans = points[..., [0, 2]]
+    inside = ((plans >= 0) & (plans <= side)).all(axis=(1, 2))
+    top = indices[inside]
+    if len(top) != 2 * NEAR_QUADS ** 2 or not (ground.surfaces[top] == SURFACE_TERRAIN).all():
+        return None  # shoreline and water tiles have their own split terrain surface
+    plan, first, ids = np.unique(plans[inside].reshape(-1, 2), axis=0, return_index=True, return_inverse=True)
+    if len(plan) != (NEAR_QUADS + 1) ** 2:
+        return None
+    top_y = points[inside, :, 1].ravel()[first]
+    base = min(top_y.min(), min(p[1] for p in support[0])) - 1
+    elevations = np.column_stack((np.full(len(plan), base), top_y))
+    materials = [[3, i + 4, 3] for i in range(len(top))]
+    soil = contour_prism_shell(plan.tolist(), ids.reshape(-1, 3).tolist(), 2,
+                               elevations.ravel().tolist(), materials)
+    positions, faces, materials = contour_solid_union([soil, support])
+    triangles = np.asarray(positions)[np.asarray(faces)]
+    materials = np.asarray(materials)
+    terrain_faces = triangles[materials >= 4]
+    source = top[materials[materials >= 4] - 4]
+    weights = _triangle_weights(ground.positions[source][..., [0, 2]], terrain_faces[..., [0, 2]])
+
+    def extend(values):
+        extra = (weights @ values[source]).reshape(-1, values.shape[1])
+        return np.concatenate((values, extra.astype(values.dtype)))
+
+    offset = len(ground.positions)
+    mesh = MeshData(
+        positions=np.concatenate((ground.positions, terrain_faces.reshape(-1, 3).astype(np.float32))),
+        normals=extend(ground.normals),
+        colors=extend(ground.colors),
+        indices=np.concatenate((indices[~inside].ravel(), np.arange(offset, offset + len(source) * 3, dtype=np.uint32))),
+        surfaces=np.concatenate((ground.surfaces, np.full(len(source) * 3, SURFACE_TERRAIN, dtype=np.int32))),
+        facade=extend(ground.facade) if ground.facade is not None else None,
+    )
+    return mesh, triangles[materials == 1]
 
 
 def _triangle_weights(original, coords):

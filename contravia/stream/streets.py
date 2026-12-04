@@ -599,7 +599,10 @@ class StreetSurface(StreetContact):
         bounds = (x, z, x + side, z + side)
         fill = [] if structures and self._packed else None
         triangles, colors = self._triangles(bounds, level, fill=fill)
-        support = self.structures.fill(bounds, triangles, *fill) if fill else None
+        support = None
+        if fill:
+            embankment = self.structures.embankment(level, a, b)
+            support = self.structures.fill(bounds, triangles, *fill) if embankment is None else embankment[1]
         if self._packed and level <= 1:
             pavement, paint = self._sidewalk_triangles((x, z, x + side, z + side))
             if pavement is not None:

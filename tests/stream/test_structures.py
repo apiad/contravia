@@ -6,7 +6,7 @@ import shapely
 
 from contravia.stream.probe import wheel_steps
 from contravia.stream.streets import StreetSurface, _hits
-from contravia.stream.structures import _tunnel_liner, cut_ground
+from contravia.stream.structures import _terrain_fill_union, _tunnel_liner, cut_ground
 from tests.stream.test_streets import Graph, Ground
 
 
@@ -148,6 +148,31 @@ def test_approach_fill_tapers_to_the_grade_without_a_vertical_end_cap(start):
     assert fill[..., 0].min() == pytest.approx(0)
     np.testing.assert_allclose(fill[..., 1][at_grade], 20)
     assert not at_grade.all(axis=1).any()
+
+
+def test_approach_union_shares_ground_and_fill_boundary_edges():
+    from manifoldx._core_native import contour_prism_shell
+    from manifoldx.resources import SURFACE_TERRAIN
+    from manifoldx.streaming import MeshData
+
+    xx, zz = np.meshgrid(np.arange(21), np.arange(21))
+    positions = np.column_stack((xx.ravel(), np.zeros(xx.size), zz.ravel())).astype(np.float32)
+    nw = (np.arange(20)[:, None] * 21 + np.arange(20)).ravel()
+    faces = np.stack((nw, nw + 21, nw + 1, nw + 1, nw + 21, nw + 22), axis=1)
+    ground = MeshData(positions, np.tile((0., 1., 0.), (len(positions), 1)).astype(np.float32),
+                      np.ones_like(positions), faces.astype(np.uint32).ravel(),
+                      surfaces=np.full(len(positions), SURFACE_TERRAIN, dtype=np.int32))
+    support = contour_prism_shell([[2.25, 2.25], [2.25, 3.75], [3.75, 2.25], [3.75, 3.75]],
+                                  [[0, 1, 2], [1, 3, 2]], 2, [-0.5, 1.] * 4, [[0, 0, 1]] * 2)
+    joined, walls = _terrain_fill_union(ground, 20, support)
+    assert walls[..., 1].min() == pytest.approx(0)
+
+    def edges(triangles):
+        return {(tuple(a), tuple(b)) for face in triangles for a, b in zip(face, np.roll(face, -1, axis=0))}
+
+    soil = edges(joined.positions[joined.indices].reshape(-1, 3, 3))
+    footing = {(b, a) for a, b in edges(walls.astype(np.float32)) if a[1] == b[1] == 0}
+    assert footing and footing <= soil
 
 
 def test_cut_ground_preserves_winding_and_interpolates_attributes():
