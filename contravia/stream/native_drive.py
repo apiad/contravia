@@ -5,6 +5,7 @@ from math import asin, atan2
 
 import numpy as np
 from manifoldx import Transform, _core_native
+from manifoldx.modeling.assets.car import car_drawables
 from manifoldx.vehicles.assists import ASSISTS
 from manifoldx.vehicles.body import matrices
 
@@ -34,6 +35,10 @@ class NativeDrive:
         self._steered = [i for i, wheel in enumerate(spec.wheels) if wheel.steered]
         self._rest = [spec.mass * G / len(spec.wheels) / max(wheel.spring, 1.0) for wheel in spec.wheels]
         self._read_placement()
+
+    def stage_desktop_rig(self, engine, model, palette=None):
+        """Prepare scene resources without spawning anything on the desktop owner."""
+        return DesktopRig(self, engine, model, palette)
 
     def desktop_bindings(self, engine, model, handles, contact, feedback, radius, *, recenter=None):
         """Declare the game's solid model, wheels and streamed contact to the desktop owner."""
@@ -115,3 +120,59 @@ class NativeDrive:
 
     def close(self):
         self.runtime.close()
+
+
+class DesktopRig:
+    """Upload a car, then let the native owner install it once its cell is resident."""
+
+    def __init__(self, drive, engine, model, palette):
+        self.drive = drive
+        self.engine = engine
+        self._graphics = engine._graphics
+        self._key = (id(self), 0, 0, 0)
+        self._version = None
+        self._resident = False
+        self._submitted = False
+        self._parts = []
+        self._meshes = []
+        self._resources = []
+        wheels = {part.name: (index, tuple(part.pivot)) for index, part in enumerate(
+            part for part in model.parts if part.kind == "wheel")}
+        for part, geometry, material in car_drawables(engine, model, palette):
+            mesh, material_id = engine._mesh(geometry), engine._material(material)
+            self._meshes.append((mesh, material_id, None, None))
+            self._resources.append((geometry, material))
+            self._parts.append(((0.0, 0.0, 0.0), wheels.get(part.name), (1.0, 1.0, 1.0)))
+        anchor = Transform().get_data(1).ravel().tolist()
+        self._anchor = [(1, [("Transform", anchor, None)])]
+
+    def install(self, feed, sequence, contact):
+        if self._version is None:
+            version = next(self.engine._cell_versions)
+            if not self._graphics.stream_commit(self._key, version, self._meshes,
+                                                (0.0, -1_000_000.0, 0.0), self._anchor, [], True):
+                return False
+            self._version = version
+        if not self._resident:
+            if self._graphics.stream_result(self._version) is None:
+                return False
+            self._resident = True
+        if not self._submitted:
+            self._submitted = feed.publish(sequence, self.drive.runtime, (self._key, self._version),
+                                           self._parts, 6, contact)
+        return self._submitted and feed.installed() == sequence
+
+    def close(self):
+        if not self._resources:
+            return
+        if self._version is not None:
+            self._graphics.stream_hide(self._key, self._version)
+            self._graphics.stream_discard_results([self._version])
+        mesh_ids, material_ids = [], []
+        for (mesh, material_id, _, _), (geometry, material) in zip(self._meshes, self._resources, strict=True):
+            self.engine._registries["Mesh"].pop(id(geometry), None)
+            self.engine._registries["Material"].pop(id(material), None)
+            mesh_ids.append(mesh)
+            material_ids.append(material_id)
+        self._resources.clear()
+        self._graphics.retire_scene(mesh_ids, material_ids)
