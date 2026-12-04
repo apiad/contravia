@@ -317,30 +317,34 @@ class Structures:
         selected, candidates = selected[valid], candidates[valid]
         if not len(selected):
             return np.empty((0, 3, 3))
-        # Node all the inherited patch edges together. This keeps intermediate
-        # vertices where a thin road band meets a wider one or a junction.
+        # Union the support before triangulation so internal road bands
+        # do not contribute boundary walls.
         candidates = shapely.set_precision(candidates, rules.FILL_SNAP)
-        edges = shapely.union_all(shapely.boundary(candidates))
-        regions = shapely.get_parts(shapely.polygonize(shapely.get_parts(edges)))
-        region, source = shapely.STRtree(candidates).query(shapely.point_on_surface(regions), predicate="within")
-        if not len(region):
+        area = shapely.union_all(candidates)
+        rings = shapely.get_rings(shapely.get_parts(area))
+        ring_points = [shapely.get_coordinates(ring)[:-1] for ring in rings]
+        if not ring_points:
             return np.empty((0, 3, 3))
-        region, first = np.unique(region, return_index=True)
-        parts, parents = shapely.get_parts(shapely.constrained_delaunay_triangles(regions[region]), return_index=True)
+        points, counts = np.unique(np.concatenate(ring_points), axis=0, return_counts=True)
+        # A point contact between boundary rings would extrude into an
+        # edge shared by four walls. Separate the footprints locally.
+        if (counts > 1).any():
+            contacts = shapely.points(points[counts > 1])
+            gap = shapely.union_all(shapely.buffer(contacts, rules.FILL_POINT_GAP, quad_segs=4))
+            area = shapely.difference(shapely.set_precision(area, 0), gap)
+        parts = shapely.get_parts(shapely.constrained_delaunay_triangles(area))
         coords = shapely.get_coordinates(parts).reshape(-1, 4, 2)[:, :3].astype(np.float32)
         a, b = np.moveaxis(coords[:, 1:] - coords[:, :1], 1, 0)
         valid = a[:, 0] * b[:, 1] != a[:, 1] * b[:, 0]
         if not valid.any():
             return np.empty((0, 3, 3))
-        coords = coords[valid]
-        refs = selected[source[first][parents[valid]]]
-        locations, indices = np.unique(coords.reshape(-1, 2), axis=0, return_inverse=True)
+        locations, indices = np.unique(coords[valid].reshape(-1, 2), axis=0, return_inverse=True)
         ids = indices.reshape(-1, 3)
-        upper = _height_on_triangles(plan[refs], triangles[refs, :, 1], coords)
-        lower = _height_on_triangles(plan[refs], grade[refs], coords) - rules.FILL_EMBED
-        heights = np.full((len(locations), 2), -np.inf)
-        np.maximum.at(heights[:, 0], indices, lower.ravel())
-        np.maximum.at(heights[:, 1], indices, upper.ravel())
+        samples = shapely.points(locations)
+        refs = selected[shapely.STRtree(candidates).nearest(samples)]
+        upper = _height_on_triangles(plan[refs], triangles[refs, :, 1], locations)
+        lower = _height_on_triangles(plan[refs], grade[refs], locations) - rules.FILL_EMBED
+        heights = np.column_stack((lower, upper))
         vertices, faces, materials = contour_prism_shell(
             locations.tolist(), ids.tolist(), 2, heights.ravel().tolist(), [[0, 0, 1]] * len(ids))
         walls = np.asarray(vertices)[np.asarray(faces)[np.asarray(materials) == 1]]
