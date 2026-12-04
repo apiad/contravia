@@ -31,6 +31,9 @@ from contravia.stream.native_drive import NativeDrive
 from contravia.stream.street_display import EMPTY_MAP, StreetDisplay, map_pixel, visible_labels
 
 
+PAUSE_PAGE = 2
+
+
 class StreamMain(MainScreen):
     def items(self):
         return [item for item in super().items() if item[0] != "Álbum"]
@@ -130,6 +133,22 @@ class StreamMenu(Menu):
     screen_types: ClassVar = {**Menu.screen_types, "main": StreamMain, "pause": StreamPause,
                     "options": StreamOptions, "free": StreamSetup, "map": StreamMap}
 
+    _pause_view = None
+
+    def show(self, name):
+        super().show(name)
+        self._pause_view = None
+        self._prepare_pause_page()
+
+    def _prepare_pause_page(self):
+        if self.current != "pause" or self.game._driving_hud is None:
+            return
+        screen = self.screens["pause"]
+        view = (screen.index, screen.note.text)
+        if view != self._pause_view:
+            self.engine._gui_runtime.prepare_page(PAUSE_PAGE, screen.panels)
+            self._pause_view = view
+
     def open_place(self):
         # The packed world has no legacy province to open.
         pass
@@ -156,6 +175,7 @@ class StreamMenu(Menu):
             self.press("m")
             return
         super().update(query, dt)
+        self._prepare_pause_page()
 
 
 class FreeDriveApp(StreamApp):
@@ -222,7 +242,8 @@ class FreeDriveApp(StreamApp):
         if self._driving_hud is None:
             self.hud.show(show)
         else:
-            self.engine.select_host_gui_page(DRIVING_PAGE if show else None)
+            page = PAUSE_PAGE if self.menu.current == "pause" else None
+            self.engine.select_host_gui_page(DRIVING_PAGE if show else page)
             if not show:
                 self._driving_hud.request = None
 
