@@ -64,8 +64,9 @@ class ContactWorker:
     def __init__(self, terrain, streets):
         self.terrain = terrain
         self.streets = streets
-        from manifoldx._core_native import _ContactSnapshot, _ContactTile
+        from manifoldx._core_native import _ContactFeed, _ContactSnapshot, _ContactTile
 
+        self.feed = _ContactFeed()
         self._native_snapshot = _ContactSnapshot
         self._native_tile = _ContactTile
         self._grid = ((terrain.ox, terrain.oz), terrain.step, (terrain.rows, terrain.cols))
@@ -115,8 +116,10 @@ class ContactWorker:
         return self._native_snapshot(self._grid, (HEIGHT_TILE, EPS, CLEARANCE, ROOF), tiles)
 
     def _publish(self, generation, tiles, error=None):
-        self.snapshot = Snapshot(self.snapshot.version + 1, generation,
-                                 self._make_snapshot(tiles), len(tiles), error)
+        version = self.snapshot.version + 1
+        native = self._make_snapshot(tiles)
+        self.feed.publish(version, native)
+        self.snapshot = Snapshot(version, generation, native, len(tiles), error)
 
     def _run(self):
         tiles = {}
