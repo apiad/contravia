@@ -82,6 +82,22 @@ class NativeFreeDrive(FreeDriveApp):
         self._pending_start = self.menu.free.start(), self.menu.chosen, None, (position, yaw)
         self._begin_loading()
 
+    def drop_curtain(self):
+        pending = getattr(self, "_pending_start", None)
+        if pending is not None and pending[2] is not None:
+            pending[2].cancel()
+        self._pending_start = None
+        self._next_candidate = None
+        candidate = getattr(self, "_candidate", None)
+        if candidate is not None:
+            staged = candidate[-1]
+            if staged is None or not staged._submitted:
+                if staged is not None:
+                    staged.close()
+                self._candidate = None
+                self._contact.follow_vehicle()
+        super().drop_curtain()
+
     def _begin_loading(self):
         self.curtain = curtain.Curtain(perf_counter())
         self._menu_input.select(LOADING_PAGE, {})
@@ -183,6 +199,7 @@ class NativeFreeDrive(FreeDriveApp):
         try:
             while not self._stop.wait(1 / 90):
                 now = perf_counter()
+                self._menu_input.consume()
                 self._read_motion()
                 self._read_view()
                 self._advance_start()
@@ -203,6 +220,7 @@ class NativeFreeDrive(FreeDriveApp):
                         self.curtain = None
                         self.in_drive = True
                         self.resume()
+                        self._presenter.publish(self._size, drive=True)
                 last = now
         except Exception as error:
             self._failure = error

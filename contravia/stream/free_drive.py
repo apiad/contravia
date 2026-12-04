@@ -163,7 +163,7 @@ class StreamMenu(Menu):
         self._menu_painter.main(screen.backdrop, self._main_foreground, viewport, self._main_elapsed)
 
     def _prepare_pause_page(self):
-        if self.current != "pause" or self.game._driving_hud is None:
+        if self.hosted or self.current != "pause" or self.game._driving_hud is None:
             return
         screen = self.screens["pause"]
         view = (screen.index, screen.note.text)

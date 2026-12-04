@@ -91,7 +91,6 @@ class NativeMenuPresenter:
             self._selection = selection
 
     def update(self, size, dt, *, drive=False):
-        self.input.consume()
         if self.menu.current is not None:
             self.menu.screens[self.menu.current].tick(min(dt, 0.1))
         self.publish(size, drive=drive)

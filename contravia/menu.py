@@ -1436,6 +1436,7 @@ class Menu:
                  *, register_update: bool = True, hosted: bool = False):
         self.engine, self.game, self.free, self.options = engine, game, free, options
         self.screens, self.current, self.current_before, self._size = {}, None, None, None
+        self.hosted = hosted
         self.presentation_panels = [] if hosted else engine.gui
         self.presentation_size = None
         # The Garaje: what is driven (None: the sedan the game starts with), what the Taller edits, what the
