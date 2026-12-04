@@ -64,7 +64,7 @@ def _height_on_triangles(plan, elevations, xy):
     return elevations[:, 0] + np.sum((elevations[:, 1:] - elevations[:, :1]) * weights, axis=1)
 
 
-def _tunnel_liner(contours, floor, ceiling, portal_a, portal_b):
+def _tunnel_liner(contours, floor, ceiling, wall_spans, portal_a, portal_b):
     """Use one occupied section around an empty bore on the packed contours."""
     from manifoldx._core_native import contour_prism_shell
 
@@ -81,8 +81,9 @@ def _tunnel_liner(contours, floor, ceiling, portal_a, portal_b):
             triangles.extend(([a, a + 4, a + 5], [a, a + 5, a + 1]))
             # Surface 0 is the visible road deck, drawn by the street mesh.
             # Surface 2 is the ceiling used by camera and contact queries.
-            floor_cell = [1, 0 if strip == 1 else 1, 1]
-            wall_cell = None if strip == 1 else [1, 1, 1]
+            retain_wall = wall_spans[station, strip]
+            floor_cell = [1, int(retain_wall), 1]
+            wall_cell = [1, 1, 1] if retain_wall else None
             roof_cell = [2 if strip == 1 else 1, 1, 1]
             cells.extend((floor_cell, wall_cell, roof_cell) * 2)
     vertices, faces, materials = contour_prism_shell(
@@ -237,28 +238,32 @@ class Structures:
         roof_l, roof_r = _xyz(left, roof_y), _xyz(right, roof_y)
         top_l, top_r = _xyz(outer_l, roof_y + rules.WALL), _xyz(outer_r, roof_y + rules.WALL)
         roof = _sweep(roof_l, roof_r)
-        native = surface._packed
-        if native:
+        sides_retained = []
+        side_parts = []
+        for side, bottom, ceiling, outer, top in ((left, bottom_l, roof_l, outer_l, top_l),
+                                                   (right, bottom_r, roof_r, outer_r, top_r)):
+            outer_bottom = _xyz(outer, bottom[:, 1])
+            keep = (self._clear_side(ref, side, bottom[:, 1], ceiling[:, 1], open_cut=True)
+                    & self._clear_side(ref, outer, bottom[:, 1], top[:, 1], open_cut=True))
+            sides_retained.append(keep)
+            if not surface._packed:
+                for a, b in ((bottom, ceiling), (top, outer_bottom)):
+                    side_parts.append(
+                        (_sweep(a, b).reshape(-1, 2, 3, 3)[keep].reshape(-1, 3, 3), rules.CONCRETE_COLOR))
+        if surface._packed:
+            left_wall, right_wall = sides_retained
             liner, roof = _tunnel_liner(
                 np.stack((outer_l, left, right, outer_r), axis=1),
                 np.stack((ly, ly, ry, ry), axis=1),
                 roof_y,
+                np.column_stack((left_wall, np.zeros(len(left_wall), dtype=bool), right_wall)),
                 portal_a,
                 portal_b,
             )
             parts = list(liner)
         else:
             parts.extend(((roof, rules.UNDERSIDE_COLOR), (_sweep(top_l, top_r), rules.CONCRETE_COLOR)))
-        sides_retained = []
-        if not native:
-            for side, bottom, ceiling, outer, top in ((left, bottom_l, roof_l, outer_l, top_l),
-                                                       (right, bottom_r, roof_r, outer_r, top_r)):
-                outer_bottom = _xyz(outer, bottom[:, 1])
-                keep = (self._clear_side(ref, side, bottom[:, 1], ceiling[:, 1], open_cut=True)
-                        & self._clear_side(ref, outer, bottom[:, 1], top[:, 1], open_cut=True))
-                sides_retained.append(keep)
-                for a, b in ((bottom, ceiling), (top, outer_bottom)):
-                    parts.append((_sweep(a, b).reshape(-1, 2, 3, 3)[keep].reshape(-1, 3, 3), rules.CONCRETE_COLOR))
+            parts.extend(side_parts)
         gl, gr = surface.grade_at(outer_l), surface.grade_at(outer_r)
         cuts, water_cuts = [], []
         portals = [(i, a, b) for present, i, a, b in ((portal_a, 0, 0, transition_a),
@@ -269,7 +274,7 @@ class Structures:
                 parts.extend(faces)
                 cuts.extend(opening)
                 water_cuts.extend(water)
-            if native:
+            if surface._packed:
                 continue  # the liner already closes its thickness around the opening
             # The façade closes the wall and roof thickness around the opening.
             l, r = top_l[i].copy(), top_r[i].copy()
