@@ -11,7 +11,7 @@ import numpy as np
 
 from contravia import flight, mapview
 from contravia.camera import chase
-from contravia.car import CarState, Driven, SurfaceGround
+from contravia.car import CarState, Driven
 from contravia.geo import to_local
 from contravia.input import Driver
 from contravia.rules import handling
@@ -357,7 +357,7 @@ class StreamApp:
 
         if not self._complete_pending_place():
             return
-        velocity = self.driven.fleet.velocity[0]
+        velocity = self.driven.velocity
         travel = math.hypot(float(velocity[0]), float(velocity[2])) * dt + 1.0
         surface = self._resident(self.car.x, self.car.z, self.car.yaw, self.car.speed, travel)
         if surface is None:
@@ -365,7 +365,7 @@ class StreamApp:
             self._focus(self.car.x, self.car.z, self.car.y)
             return
         if self._contact is not None:
-            self.driven.ground = SurfaceGround(surface)
+            self.driven.set_ground(surface)
         inp = self.engine.input
         if self.autopilot is not None:
             from contravia.bench import autopilot
@@ -556,16 +556,20 @@ class StreamApp:
         self.contact_version = snapshot.version
         return ResidentContact(snapshot)
 
+    def _new_drive(self, state, surface):
+        return Driven(self.spec, state, surface)
+
     def _finish_place(self, x, z, yaw, near, surface):
         from manifoldx.modeling.assets.car import place_car, spawn_car
 
         y = float(surface.height(x, z, near=near))
         if self.driven is None:
-            self.driven = Driven(self.spec, CarState(x, z, yaw, 0.0, y), surface)
-            self.handles = spawn_car(self.engine, self.model)
+            self.driven = self._new_drive(CarState(x, z, yaw, 0.0, y), surface)
+            if self.handles is None:
+                self.handles = spawn_car(self.engine, self.model)
         else:
             if self._contact is not None:
-                self.driven.ground = SurfaceGround(surface)
+                self.driven.set_ground(surface)
             self.driven.place(x, z, yaw, y)
         self.car = self.driven.state
         place_car(self.handles, self.model, **self.driven.pose())

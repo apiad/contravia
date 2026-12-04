@@ -9,7 +9,7 @@ import numpy as np
 
 from contravia import album, collect, curtain, flight, mapview, ui
 from contravia.camera import chase
-from contravia.car import CarState, Driven
+from contravia.car import CarState
 from contravia.clock import Clock, parse_at
 from contravia.hud import MARGIN, MINIMAP_LOW, MINIMAP_SHOWN, Hud
 from contravia.input import Driver
@@ -27,6 +27,7 @@ from contravia.menu import (
 from contravia.rules import handling
 from contravia.settings import FreeDrive, Options
 from contravia.stream.entry import CAPITOLIO, FAR_DRIVE, MAP_TOP, StreamApp
+from contravia.stream.native_drive import NativeDrive
 from contravia.stream.street_display import EMPTY_MAP, StreetDisplay, map_pixel, visible_labels
 
 
@@ -329,8 +330,13 @@ class FreeDriveApp(StreamApp):
         self.handles = spawn_car(self.engine, vehicle, palette=palette)
         car = self.car
         self.spec = handling.spec_for(vehicle.params, self.family)
-        self.driven = Driven(self.spec, CarState(car.x, car.z, car.yaw, 0.0, car.y), self.surface)
+        if self.driven is not None:
+            self.driven.close()
+        self.driven = None
         self._place_car(car.x, car.z, car.yaw, car.y, reset=False)
+
+    def _new_drive(self, state, surface):
+        return NativeDrive(self.spec, state, surface)
 
     def _finish_start(self):
         setup, design, spawn = self.pending
@@ -468,4 +474,6 @@ class FreeDriveApp(StreamApp):
         if getattr(self, "_closed", False):
             return
         self.display.close()
+        if self.driven is not None:
+            self.driven.close()
         super().close()

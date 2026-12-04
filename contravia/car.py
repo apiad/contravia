@@ -135,6 +135,13 @@ class Driven:
         return {"at": tuple(at), "rotation": tuple(rotation), "wheel_turn": float(f.wheel_turn[0].mean()),
                 "steer": -float(f.steer_angle[0][f.p.steered[0]].mean()), "travel": f.travel(0).tolist()}
 
+    @property
+    def velocity(self):
+        return self.fleet.velocity[0]
+
+    def set_ground(self, surface):
+        self.ground = SurfaceGround(surface)
+
     def seen(self) -> CarState:
         """The state where the car is drawn, between the last two steps: what the camera follows. The last step's
         own state is up to a step ahead of the model, by a share that changes every frame, so a camera aimed at it
