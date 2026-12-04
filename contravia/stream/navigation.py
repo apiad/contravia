@@ -12,6 +12,8 @@ CASING = "stream-route-casing"
 MARK = "stream-route-mark"
 INK = (0.03, 0.06, 0.10, 1.0)
 BLUE = (0.04, 0.57, 1.0, 1.0)
+REQUEST_ROUTE = 1
+REMOVE_ROUTE = 2
 
 
 class Navigation:
@@ -51,6 +53,20 @@ class Navigation:
         self.destination, self.status = destination, "searching"
         self.cancelled = Event()
         self.job = self.worker.submit(self._route, start, destination, self.cancelled)
+
+    def consume_native_action(self, feedback):
+        """Consume a policy request from the asynchronous scene producer."""
+        action = feedback.pending_action()
+        if action is None:
+            return
+        serial, kind, (x, z, target_x, target_z) = action
+        if kind == REQUEST_ROUTE:
+            self.request((x, z), (target_x, target_z))
+        elif kind == REMOVE_ROUTE:
+            self.clear()
+        else:
+            return
+        feedback.acknowledge_action(serial)
 
     def update(self, map_cam):
         if self.job is not None and self.job.done():

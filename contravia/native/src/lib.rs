@@ -9,7 +9,7 @@ use manifoldx_sdk::{FrameInput, FrameOutput, FRAME_POLICY_NAME};
 use pyo3::prelude::*;
 use pyo3::types::{PyCapsule, PyCapsuleMethods};
 
-const BUTTONS: [&str; 15] = [
+const BUTTONS: [&str; 19] = [
     "ArrowLeft",
     "a",
     "ArrowRight",
@@ -25,6 +25,10 @@ const BUTTONS: [&str; 15] = [
     "q",
     "e",
     "t",
+    "Enter",
+    "p",
+    "Delete",
+    "Backspace",
 ];
 const LEFT: u64 = 0b11;
 const RIGHT: u64 = 0b11 << 2;
@@ -37,6 +41,10 @@ const PAN: u64 = 1 << 11;
 const TURN_LEFT: u64 = 1 << 12;
 const TURN_RIGHT: u64 = 1 << 13;
 const TELEPORT: u64 = 1 << 14;
+const ROUTE: u64 = 0b11 << 15;
+const CLEAR_ROUTE: u64 = 0b11 << 17;
+const REQUEST_ROUTE: u32 = 1;
+const REMOVE_ROUTE: u32 = 2;
 const STEER_RISE: f64 = 0.30;
 const STEER_RETURN: f64 = 0.18;
 const PEDAL_RISE: f64 = 0.20;
@@ -143,10 +151,40 @@ impl View {
     }
 }
 
+#[derive(Default)]
+struct Actions {
+    serial: u64,
+    pending: Option<(u32, [f64; 4])>,
+    queued: Option<(u32, [f64; 4])>,
+}
+
+impl Actions {
+    fn write(&mut self, ack: u64, next: Option<(u32, [f64; 4])>, output: &mut FrameOutput) {
+        if ack >= self.serial {
+            self.pending = None;
+        }
+        if next.is_some() {
+            self.queued = next;
+        }
+        if self.pending.is_none() {
+            if let Some(request) = self.queued.take() {
+                self.pending = Some(request);
+                self.serial += 1;
+            }
+        }
+        if let Some((kind, data)) = self.pending {
+            output.action_id = self.serial;
+            output.action_kind = kind;
+            output.action_data = data;
+        }
+    }
+}
+
 struct Policy {
     driver: Driver,
     view: Option<View>,
     chase: camera::Chase,
+    actions: Actions,
     relocation_serial: u64,
     relocation: Option<[f64; 4]>,
     // Driving page, pause page, pause button, resume button.
@@ -169,9 +207,11 @@ impl Policy {
                 view.close(chase);
             }
         }
+        let mut clear_route = input.pressed & CLEAR_ROUTE != 0;
         if input.pressed & TELEPORT != 0 && self.relocation.is_none() {
             if let Some(map) = self.view.as_ref().and_then(|view| view.map) {
                 self.relocation_serial += 1;
+                clear_route = true;
                 let [x, z] = map.centre;
                 self.relocation = Some([x, z, f64::NAN, std::f64::consts::FRAC_PI_2 + map.yaw]);
             }
@@ -212,6 +252,21 @@ impl Policy {
         } else if input.vehicle_present != 0 {
             chase.write(&mut output, input.scene_origin, 1.0, 15_000.0);
         }
+        let route = if input.vehicle_present != 0 {
+            if clear_route {
+                Some((REMOVE_ROUTE, [0.0; 4]))
+            } else if self.relocation.is_none() && input.pressed & ROUTE != 0 {
+                self.view.as_ref().and_then(|view| view.map).map(|map| {
+                    let [x, _, z] = input.vehicle_position;
+                    (REQUEST_ROUTE, [x, z, map.centre[0], map.centre[1]])
+                })
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        self.actions.write(input.action_ack, route, &mut output);
         if output.set_camera != 0 {
             let [x, height, z] = match self.view.as_ref() {
                 Some(view) if view.flight.is_some() => view.pose.eye,
@@ -266,7 +321,7 @@ fn frame_policy(
     py: Python<'_>,
     driving: bool,
     pages: Option<(u32, u32, u64, u64)>,
-) -> PyResult<(Bound<'_, PyCapsule>, [&'static str; 15])> {
+) -> PyResult<(Bound<'_, PyCapsule>, [&'static str; 19])> {
     let pointer = NonNull::new(reduce as *mut c_void).unwrap();
     let capsule = unsafe {
         PyCapsule::new_with_pointer_and_destructor(py, pointer, FRAME_POLICY_NAME, Some(release))?
@@ -275,6 +330,7 @@ fn frame_policy(
         driver: Driver::new(driving),
         view: None,
         chase: camera::Chase::default(),
+        actions: Actions::default(),
         relocation_serial: 0,
         relocation: None,
         pages,
@@ -301,6 +357,7 @@ mod tests {
             driver: Driver::new(true),
             view: None,
             chase: camera::Chase::default(),
+            actions: Actions::default(),
             relocation_serial: 0,
             relocation: None,
             pages: Some((1, 2, 10, 20)),
@@ -329,6 +386,7 @@ mod tests {
             driver: Driver::new(true),
             view: None,
             chase: camera::Chase::default(),
+            actions: Actions::default(),
             relocation_serial: 0,
             relocation: None,
             pages: None,
@@ -364,6 +422,38 @@ mod tests {
             (descending.relocate, descending.drive, descending.set_camera),
             (0, 0, 1)
         );
+    }
+
+    #[test]
+    fn route_actions_repeat_until_acknowledged_and_deliver_a_later_clear() {
+        let mut policy = Policy {
+            driver: Driver::new(true),
+            view: None,
+            chase: camera::Chase::default(),
+            actions: Actions::default(),
+            relocation_serial: 0,
+            relocation: None,
+            pages: None,
+        };
+        let mut input = FrameInput {
+            pressed: MAP,
+            vehicle_present: 1,
+            vehicle_position: [120.0, 0.0, 230.0],
+            ..FrameInput::default()
+        };
+        policy.step(&input);
+        input.pressed = ROUTE;
+        let route = policy.step(&input);
+        assert_eq!((route.action_id, route.action_kind), (1, REQUEST_ROUTE));
+        assert_eq!(route.action_data, [120.0, 230.0, 120.0, 230.0]);
+        input.pressed = CLEAR_ROUTE;
+        assert_eq!(policy.step(&input).action_kind, REQUEST_ROUTE);
+        input.pressed = 0;
+        input.action_ack = 1;
+        let clear = policy.step(&input);
+        assert_eq!((clear.action_id, clear.action_kind), (2, REMOVE_ROUTE));
+        input.action_ack = 2;
+        assert_eq!(policy.step(&input).action_id, 0);
     }
 
     #[test]

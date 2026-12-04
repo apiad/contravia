@@ -25,7 +25,7 @@ checksum = "65cd87c9a6d60536580b316ad985726104730a5151c99845f2490428ef91240a"
 [[package]]
 name = "manifoldx-sdk"
 version = "0.0.0"
-source = "git+https://github.com/gia-uh/manifoldx?rev=7e6a3e269b6f7373a08e4424f062ec59bdd006e8#7e6a3e269b6f7373a08e4424f062ec59bdd006e8"
+source = "git+https://github.com/gia-uh/manifoldx?rev=450880fbdc7031420819468bda2ae4f9791453d1#450880fbdc7031420819468bda2ae4f9791453d1"
 
 [[package]]
 name = "once_cell"
