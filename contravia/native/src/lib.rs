@@ -1,5 +1,6 @@
 //! Game-owned input policy for the streaming free-drive desktop window.
 mod camera;
+mod menu;
 
 use std::ffi::c_void;
 use std::ptr::NonNull;
@@ -9,7 +10,7 @@ use manifoldx_sdk::{FrameInput, FrameOutput, FRAME_POLICY_NAME};
 use pyo3::prelude::*;
 use pyo3::types::{PyCapsule, PyCapsuleMethods};
 
-const BUTTONS: [&str; 19] = [
+const BUTTONS: [&str; 24] = [
     "ArrowLeft",
     "a",
     "ArrowRight",
@@ -29,6 +30,11 @@ const BUTTONS: [&str; 19] = [
     "p",
     "Delete",
     "Backspace",
+    "Tab",
+    "g",
+    "r",
+    "z",
+    "f",
 ];
 const LEFT: u64 = 0b11;
 const RIGHT: u64 = 0b11 << 2;
@@ -189,6 +195,7 @@ struct Policy {
     view: Option<View>,
     chase: camera::Chase,
     actions: Actions,
+    menu: Option<menu::MenuLane>,
     relocation_serial: u64,
     relocation: Option<[f64; 4]>,
     // Driving page, pause page, pause button, resume button.
@@ -197,6 +204,21 @@ struct Policy {
 
 impl Policy {
     fn step(&mut self, input: &FrameInput) -> FrameOutput {
+        if let Some(menu) = self.menu.as_mut() {
+            if menu.refresh() {
+                self.driver = Driver::new(menu.current.drive);
+            }
+            if let Some(page) = menu.current.page {
+                let mut output = FrameOutput {
+                    set_gui_page: 1,
+                    gui_page: page,
+                    ..FrameOutput::default()
+                };
+                self.actions
+                    .write(input.action_ack, menu.current.action(input), &mut output);
+                return output;
+            }
+        }
         let mut input = *input;
         if let Some((_, _, pause, resume)) = self.pages {
             let action = if self.driver.driving { pause } else { resume };
@@ -344,12 +366,13 @@ unsafe extern "C" fn release(capsule: *mut pyo3::ffi::PyObject) {
 }
 
 #[pyfunction]
-#[pyo3(signature = (driving=true, pages=None))]
+#[pyo3(signature = (driving=true, pages=None, menu=None))]
 fn frame_policy(
     py: Python<'_>,
     driving: bool,
     pages: Option<(u32, u32, u64, u64)>,
-) -> PyResult<(Bound<'_, PyCapsule>, [&'static str; 19])> {
+    menu: Option<&menu::MenuFeed>,
+) -> PyResult<(Bound<'_, PyCapsule>, [&'static str; 24])> {
     let pointer = NonNull::new(reduce as *mut c_void).unwrap();
     let capsule = unsafe {
         PyCapsule::new_with_pointer_and_destructor(py, pointer, FRAME_POLICY_NAME, Some(release))?
@@ -359,6 +382,7 @@ fn frame_policy(
         view: None,
         chase: camera::Chase::default(),
         actions: Actions::default(),
+        menu: menu.map(menu::MenuLane::new),
         relocation_serial: 0,
         relocation: None,
         pages,
@@ -372,6 +396,7 @@ fn frame_policy(
 
 #[pymodule(gil_used = false)]
 fn _contravia_frame(module: &Bound<'_, PyModule>) -> PyResult<()> {
+    module.add_class::<menu::MenuFeed>()?;
     module.add_function(wrap_pyfunction!(frame_policy, module)?)
 }
 
@@ -386,6 +411,7 @@ mod tests {
             view: None,
             chase: camera::Chase::default(),
             actions: Actions::default(),
+            menu: None,
             relocation_serial: 0,
             relocation: None,
             pages: Some((1, 2, 10, 20)),
@@ -415,6 +441,7 @@ mod tests {
             view: None,
             chase: camera::Chase::default(),
             actions: Actions::default(),
+            menu: None,
             relocation_serial: 0,
             relocation: None,
             pages: None,
@@ -459,6 +486,7 @@ mod tests {
             view: None,
             chase: camera::Chase::default(),
             actions: Actions::default(),
+            menu: None,
             relocation_serial: 0,
             relocation: None,
             pages: None,
