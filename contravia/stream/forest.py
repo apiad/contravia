@@ -24,6 +24,7 @@ from contravia.stream.shore import surface
 REACH = 520.0  # metres to the nearest point of a node
 SIDE = 400.0  # larger nodes show the distant ground cover alone
 MOVE = 5.0  # metres the camera moves before revisiting a node's LOD
+FADE_SECONDS = 0.25
 BATCH = 16  # instance group changes per frame
 NATURE_LAYER = 1  # the main scene uses the default layer 0
 CHUNK = 512  # rows in a single spawn or destruction
@@ -65,6 +66,9 @@ class Plot:
     batches: dict = field(default_factory=dict)
     live: dict = field(default_factory=dict)
     pending: dict = field(default_factory=dict)
+    staged: dict = field(default_factory=dict)
+    transition: tuple | None = None
+    wanted: bool = True
 
 
 def _groups(stand, idx, variant, lod):
@@ -169,14 +173,18 @@ class Forest:
         self.engine, self.terrain = engine, terrain
         self.day = day or trees.today()
         self.scatter_clear = scatter_clear
-        base = dict(roughness=0.9, vertex_colors=True)
+        native = getattr(engine, "_graphics", None)
+        self._native = native if hasattr(native, "stream_transition") else None
+        if self._native is not None:
+            from manifoldx.components import Fade
+
+            engine._register_component(Fade)
+        base = dict(roughness=0.9, vertex_colors=True, faded=self._native is not None)
         self.material = StandardMaterial("#ffffff", tinted=True, **base)
         self.grass_material = StandardMaterial("#ffffff", sway=0.08, sway_reach=0.8, **base)
         self.plots: dict[tuple[int, int, int], Plot] = {}
         self._pool = ThreadPoolExecutor(workers, thread_name_prefix="stream-nature")
         self._jobs: set[Future] = set()
-        native = getattr(engine, "_graphics", None)
-        self._native = native if hasattr(native, "stream_instances") else None
         self._retirements = deque()
         self._hiding = set()
         self._last_published = None
@@ -299,7 +307,14 @@ class Forest:
                                  max(z0 - ez, ez - z0 - side, 0))
                 if distance <= REACH:
                     wanted[node] = distance
-        self._retire(self.plots.keys() - wanted.keys())
+        if self._native is None:
+            self._retire(self.plots.keys() - wanted.keys())
+        else:
+            for node, plot in self.plots.items():
+                plot.wanted = node in wanted
+                if not plot.wanted and plot.future is not None and plot.future.cancel():
+                    plot.future = None
+                    plot.eye = None
         self._jobs = {job for job in self._jobs if not job.done()}
         order = sorted(wanted, key=lambda node: (wanted[node], node))
         for node in order:
@@ -323,7 +338,7 @@ class Forest:
         if self._native is None:
             self._step(order)
         else:
-            self._step_native(order)
+            self._step_native([*order, *(self.plots.keys() - wanted.keys())])
 
     def _step(self, order):
         from manifoldx.components import Layer, Material, Mesh, Tint, Transform
@@ -390,18 +405,33 @@ class Forest:
         if batch.tile is None:
             return self.grass_material if key[0][0] == "grass" else self.material
         if batch.tile not in self._tile_materials:
-            self._tile_materials[batch.tile] = canopy.material(self.engine, *batch.tile)
+            self._tile_materials[batch.tile] = canopy.material(self.engine, *batch.tile, faded=self._native is not None)
         return self._tile_materials[batch.tile]
 
+    @staticmethod
+    def _matches(batch, ids):
+        return batch is not None and np.array_equal(ids, batch.ids)
+
     def _collect_native(self, plot, *, retiring=False):
+        desired = plot.batches if plot.wanted and not retiring else {}
         for key, (ids, identity, version) in tuple(plot.pending.items()):
-            batch = plot.batches.get(key)
-            obsolete = retiring or batch is None or not np.array_equal(ids, batch.ids)
+            obsolete = not self._matches(desired.get(key), ids)
             if obsolete and self._native.stream_cancel(identity, version):
                 del plot.pending[key]
             elif self._native.stream_result(version):
-                plot.live[key] = (ids, (identity, version))
+                plot.staged[key] = (ids, (identity, version))
                 del plot.pending[key]
+        for key, (ids, handle) in tuple(plot.staged.items()):
+            if not self._matches(desired.get(key), ids):
+                self._retirements.append(handle)
+                del plot.staged[key]
+        if plot.transition is not None:
+            receipt, outgoing = plot.transition
+            if retiring:
+                self._native.stream_discard_results([receipt])
+            if retiring or self._native.stream_result(receipt):
+                self._retirements.extend(outgoing)
+                plot.transition = None
 
     def _step_native(self, order):
         started = perf_counter()
@@ -436,33 +466,48 @@ class Forest:
             order = order[start:] + order[:start]
         for node in order:
             plot = self.plots[node]
-            for key, (_, (identity, version)) in tuple(plot.live.items()):
-                if key in plot.batches:
-                    continue
-                if not can_submit() or not self._native.stream_remove(identity, version):
-                    return
-                self._hiding.add(version)
-                del plot.live[key]
-                submitted += 1
-            for key, batch in plot.batches.items():
-                if key in plot.pending:
+            if plot.transition is not None:
+                continue
+            desired = plot.batches if plot.wanted else {}
+            for key, batch in desired.items():
+                if key in plot.pending or key in plot.staged:
                     continue
                 old = plot.live.get(key)
-                if old is not None and np.array_equal(old[0], batch.ids):
+                if old is not None and self._matches(batch, old[0]):
                     continue
                 if not can_submit():
                     return
                 version = next(self.engine._cell_versions)
-                identity = (id(self), 0, version, 0) if old is None else old[1][0]
+                identity = (id(self), 0, version, 0)
                 mesh = self.engine._mesh(batch.geometry)
                 material = self.engine._material(self._material(key, batch))
                 anchor, transforms, tint = batch.native_rows
                 if not self._native.stream_instances(identity, version, mesh, material, anchor,
-                                                     transforms, NATURE_LAYER, tint):
+                                                     transforms, NATURE_LAYER, tint, initial_fade=0.0):
                     return
                 plot.pending[key] = (batch.ids, identity, version)
                 submitted += 1
                 self._last_published = node
+            if plot.pending:
+                continue
+            outgoing = [
+                handle for key, (ids, handle) in plot.live.items()
+                if not self._matches(desired.get(key), ids)
+            ]
+            incoming = [handle for _, handle in plot.staged.values()]
+            if incoming or outgoing:
+                if not can_submit():
+                    return
+                receipt = next(self.engine._cell_versions)
+                if not self._native.stream_transition(receipt, incoming, outgoing, FADE_SECONDS):
+                    return
+                plot.transition = receipt, outgoing
+                plot.live = {key: item for key, item in plot.live.items() if key in desired}
+                plot.live.update(plot.staged)
+                plot.staged.clear()
+                submitted += 1
+            if not plot.wanted and not plot.live and not plot.transition:
+                del self.plots[node]
 
     def _retire(self, nodes):
         for node in nodes:
@@ -501,6 +546,7 @@ class Forest:
 
     def waiting(self) -> int:
         return len(self._retirements) + len(self._hiding) + sum(
+            not plot.wanted or plot.transition is not None or bool(plot.staged) or
             plot.plants is None or plot.future is not None or bool(plot.pending) or plot.live.keys() != plot.batches.keys() or any(
                 not np.array_equal(batch.ids, plot.live[key][0]) for key, batch in plot.batches.items())
             for plot in self.plots.values())
