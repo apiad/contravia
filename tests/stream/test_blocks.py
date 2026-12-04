@@ -185,3 +185,14 @@ def test_block_floor_replaces_terrain_on_the_same_slope_and_leaves_water():
     painted = (mesh["colors"][faces[:, 0]] == color).all(axis=1)
     assert sum(shapely.area(polys[painted])) == pytest.approx(8)
     np.testing.assert_array_equal(faces[mesh["surfaces"][faces[:, 0]] == SURFACE_WATER], [[3, 4, 5]])
+
+
+def test_folded_corridor_is_repaired_before_precision_reduction(monkeypatch):
+    surface = square()
+    # The corridor sides cross at a tight bend. Snap the repaired ribbon, not the bow tie.
+    left = np.array([[0, 0, 0], [4, 0, 4], [8, 0, 0]])
+    right = np.array([[8, 0, 4], [4, 0, 0], [0, 0, 4]])
+    monkeypatch.setattr(surface, "ground_corridor_boundary", lambda ref: (ref, (left, right)))
+    *_, ribbon = surface.blocks._corridor(1)
+    assert ribbon.is_valid
+    assert ribbon.area == pytest.approx(16)
