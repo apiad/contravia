@@ -539,7 +539,7 @@ class ForestPublisher:
 
     def update(self, drawn, eye):
         if self._failure is not None:
-            raise RuntimeError("could not publish streamed vegetation") from self._failure
+            raise RuntimeError(f"could not publish streamed vegetation: {self._failure}") from self._failure
         self._request = self._request[0], drawn, tuple(eye)
         self._wake.set()
 
