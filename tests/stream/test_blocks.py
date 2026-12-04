@@ -224,3 +224,24 @@ def test_folded_corridor_is_repaired_before_precision_reduction(monkeypatch):
     *_, ribbon = surface.blocks._corridor(1)
     assert ribbon.is_valid
     assert ribbon.area == pytest.approx(16)
+
+
+def test_native_floor_builder_passes_the_footprint_to_the_terrain():
+    from types import SimpleNamespace
+    from unittest.mock import Mock
+
+    from contravia.stream.entry import StreamApp
+    from contravia.stream.layers import Layers
+
+    app = StreamApp.__new__(StreamApp)
+    footprint = shapely.box(1, 2, 10, 20)
+    structures = object()
+    app.street_surface = SimpleNamespace(block_floor=Mock(return_value=footprint), structures=structures)
+    app.terrain = SimpleNamespace(mesh=Mock())
+    app.layers = Layers()
+    app.scatter_clear = None
+
+    assert app._floor_node(0, 3, 5) is app.terrain.mesh.return_value
+    app.street_surface.block_floor.assert_called_once_with(0, 3, 5)
+    app.terrain.mesh.assert_called_once_with(0, 3, 5, cover=True, nature=True, scatter_clear=None,
+                                            structures=structures, block_floor=footprint)
