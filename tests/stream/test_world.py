@@ -91,3 +91,19 @@ def test_the_tree_exists_inside_the_island_and_not_outside(tmp_path):
         assert 0 <= t.centre[0] <= 80 * 90
     finally:
         t.close()
+
+
+def test_native_cut_keys_match_exists_on_every_level(tmp_path):
+    t = terrain(tmp_path)
+    try:
+        # A clipped root and fractional cell size exercise both edges of the rectangle.
+        t.cell, t.levels, t.origin = 211.25, 6, (-4, -7)
+        keys, offsets = t._native_cut_keys()
+        assert keys.dtype == np.uint64
+        assert offsets[0] == 0 and offsets[-1] == len(keys)
+        for level in range(t.levels + 1):
+            side = 1 << (t.levels - level)
+            expected = [(a << 32) | b for a in range(side) for b in range(side) if t.exists(level, a, b)]
+            assert keys[offsets[level]:offsets[level + 1]].tolist() == expected
+    finally:
+        t.close()

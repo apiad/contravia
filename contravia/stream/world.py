@@ -144,6 +144,25 @@ class Terrain:
         return (x0 <= self.x1 + self.step and x0 + side >= self.ox - self.step
                 and z0 <= self.z1 + self.step and z0 + side >= self.oz - self.step)
 
+    def _native_cut_keys(self) -> tuple[np.ndarray, list[int]]:
+        """Pack the same rectangles as exists(), clipped to the root, in level order."""
+        axes, offsets = [], [0]
+        for level in range(self.levels + 1):
+            span = 1 << level
+            side = self.cell * span
+            indices = np.arange(1 << (self.levels - level))
+            x0 = (self.origin[0] + indices * span) * self.cell
+            z0 = (self.origin[1] + indices * span) * self.cell
+            a = indices[(x0 <= self.x1 + self.step) & (x0 + side >= self.ox - self.step)].astype(np.uint64)
+            b = indices[(z0 <= self.z1 + self.step) & (z0 + side >= self.oz - self.step)].astype(np.uint64)
+            axes.append((a << 32, b))
+            offsets.append(offsets[-1] + a.size * b.size)
+        keys = np.empty(offsets[-1], np.uint64)
+        for level, (a, b) in enumerate(axes):
+            nodes = keys[offsets[level]:offsets[level + 1]].reshape(a.size, b.size)
+            np.bitwise_or(a[:, None], b, out=nodes)
+        return keys, offsets
+
     def _classes(self, x, z):
         """The class and minority byte of the level-0 cell nearest each point."""
         x = np.asarray(x, float)
