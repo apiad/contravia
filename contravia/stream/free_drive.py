@@ -15,6 +15,7 @@ from contravia.input import Driver
 from contravia.menu import (
     CLEAR,
     FreeScreen,
+    ListScreen,
     MainScreen,
     Menu,
     OptionsScreen,
@@ -27,6 +28,7 @@ from contravia.rules import handling
 from contravia.settings import FreeDrive, Options
 from contravia.stream.driving_hud import DRIVING_PAGE, DrivingHud, refresh as refresh_hud
 from contravia.stream.entry import CAPITOLIO, FAR_DRIVE, MAP_TOP, StreamApp
+from contravia.stream.menu_paint import MAIN_PAGE, MainMenuPainter
 from contravia.stream.native_drive import NativeDrive
 from contravia.stream.street_display import EMPTY_MAP, StreetDisplay, map_pixel, visible_labels
 
@@ -37,6 +39,12 @@ PAUSE_PAGE = 2
 class StreamMain(MainScreen):
     def items(self):
         return [item for item in super().items() if item[0] != "Álbum"]
+
+    def tick(self, dt):
+        if self.menu._main_painter is None:
+            super().tick(dt)
+        else:
+            ListScreen.tick(self, dt)
 
 
 class StreamPause(PauseScreen):
@@ -133,13 +141,38 @@ class StreamMenu(Menu):
     screen_types: ClassVar = {**Menu.screen_types, "main": StreamMain, "pause": StreamPause,
                     "options": StreamOptions, "free": StreamSetup, "map": StreamMap}
 
+    _main_painter = None
+    _main_declared = False
+    _main_view = None
+    _main_elapsed = 0.0
     _pause_view = None
     _pause_declared = False
 
     def show(self, name):
+        self._main_view = None
+        if self._main_painter is not None:
+            self._main_painter.request = None
         super().show(name)
+        self._prepare_main_page(0.0)
         self._pause_view = None
         self._prepare_pause_page()
+
+    def _prepare_main_page(self, dt):
+        if self.current != "main" or self._main_painter is None:
+            return
+        screen = self.screens["main"]
+        viewport = self.engine.w, self.engine.h
+        view = (viewport, screen.index, screen.note.text)
+        runtime = self.engine._gui_runtime
+        if view != self._main_view:
+            foreground = screen.panels[len(screen.backdrop.panels):]
+            self._main_foreground = runtime.page_fragment(foreground, viewport)
+            self._main_view = view
+        if not self._main_declared:
+            runtime.prepare_page(MAIN_PAGE, screen.panels)
+            self._main_declared = True
+        self._main_elapsed += dt
+        self._main_painter.update(screen.backdrop, self._main_foreground, viewport, self._main_elapsed)
 
     def _prepare_pause_page(self):
         if self.current != "pause" or self.game._driving_hud is None:
@@ -183,6 +216,7 @@ class StreamMenu(Menu):
             self.press("m")
             return
         super().update(query, dt)
+        self._prepare_main_page(dt)
         self._prepare_pause_page()
 
 
@@ -250,12 +284,17 @@ class FreeDriveApp(StreamApp):
             return
         self._driving_hud = DrivingHud(self.engine, self._hud_feed, self.graph, self.hud,
                                       self._minimap_name, self._minimap_caption)
+        self.menu._main_painter = MainMenuPainter(self.engine._gui_runtime, self._hud_feed)
+        self.engine.manage_stream_producer(self.menu._main_painter.close)
+        self.menu._prepare_main_page(0.0)
+        if self.menu.current == "main":
+            self.engine.select_host_gui_page(MAIN_PAGE)
 
     def _show_driving_hud(self, show):
         if self._driving_hud is None:
             self.hud.show(show)
         else:
-            page = PAUSE_PAGE if self.menu.current == "pause" else None
+            page = {"main": MAIN_PAGE, "pause": PAUSE_PAGE}.get(self.menu.current)
             self.engine.select_host_gui_page(DRIVING_PAGE if show else page)
             if not show:
                 self._driving_hud.request = None
@@ -538,6 +577,8 @@ class FreeDriveApp(StreamApp):
     def close(self, _=None):
         if getattr(self, "_closed", False):
             return
+        if self.menu._main_painter is not None:
+            self.menu._main_painter.close()
         if self._driving_hud is not None:
             self._driving_hud.close()
         self.display.close()
