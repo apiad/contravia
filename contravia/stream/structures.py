@@ -64,7 +64,7 @@ def _height_on_triangles(plan, elevations, xy):
     return elevations[:, 0] + np.sum((elevations[:, 1:] - elevations[:, :1]) * weights, axis=1)
 
 
-def _tunnel_liner(contours, floor, ceiling, wall_spans, portal_a, portal_b):
+def _tunnel_liner(contours, floor, ceiling, wall_spans, portal_a, portal_b, *, solid=False):
     """Use one occupied section around an empty bore on the packed contours."""
     from manifoldx._core_native import contour_prism_shell
 
@@ -97,12 +97,19 @@ def _tunnel_liner(contours, floor, ceiling, wall_spans, portal_a, portal_b):
         keep &= ~(stations_of_vertices == 0).all(axis=1)
     if not portal_b:
         keep &= ~(stations_of_vertices == stations - 1).all(axis=1)
-    face_points = np.asarray(vertices)[ids[keep]] + [origin[0], 0, origin[1]]
+    points = np.asarray(vertices) + [origin[0], 0, origin[1]]
+    face_points = points[ids[keep]]
     ceiling_faces = face_points[materials[keep] == 2]
-    return (
+    parts = (
         (face_points[materials[keep] == 1], rules.CONCRETE_COLOR, True),
         (ceiling_faces, rules.UNDERSIDE_COLOR, True),
-    ), ceiling_faces
+    )
+    if solid:
+        # A continuation face closes the Boolean operand only. It never
+        # becomes visible at a connection between alignments.
+        materials[~keep & (materials != 0)] = 3
+        return parts, ceiling_faces, (points, ids, materials)
+    return parts, ceiling_faces
 
 
 class Structures:
@@ -111,7 +118,8 @@ class Structures:
     def __init__(self, surface):
         self.surface = surface
         self.profile = lru_cache(maxsize=256)(self.profile)
-        self.parts = lru_cache(maxsize=128)(self.parts)
+        self._parts = lru_cache(maxsize=128)(self._parts)
+        self._join_liners = lru_cache(maxsize=32)(self._join_liners)
         self.approach = lru_cache(maxsize=128)(self.approach)
         self._near_tunnels = lru_cache(maxsize=64)(self._near_tunnels)
 
@@ -206,10 +214,13 @@ class Structures:
         return sorted(set(curve.stations(STEP, start, end)).union(s for s in anchors if start < s < end))
 
     def parts(self, ref):
+        return self._parts(ref)[:4]
+
+    def _parts(self, ref):
         """Sweep the undersides, walls, roofs and portal faces over a single section."""
         profile = self.profile(ref)
         if profile is None:
-            return (), (), np.empty((0, 3, 3)), ()
+            return (), (), np.empty((0, 3, 3)), (), None
         surface = self.surface
         curve = surface._alignment(ref)
         starts, ends, portal_a, portal_b = self._structure_ends(ref)
@@ -243,7 +254,7 @@ class Structures:
                 if not any(m != signed_ref and surface._layer(m) > 0 for m in mouths):
                     parts.append((_quad(inner_l[i], inner_r[i], bottom_r[i], bottom_l[i]), rules.CONCRETE_COLOR))
             parts.extend(self.piers(ref, profile))
-            return tuple(parts), (), np.empty((0, 3, 3)), ()
+            return tuple(parts), (), np.empty((0, 3, 3)), (), None
         roof_y = np.maximum(ly, ry) + rules.ROOF
         roof_l, roof_r = _xyz(left, roof_y), _xyz(right, roof_y)
         top_l, top_r = _xyz(outer_l, roof_y + rules.WALL), _xyz(outer_r, roof_y + rules.WALL)
@@ -260,15 +271,17 @@ class Structures:
                 for a, b in ((bottom, ceiling), (top, outer_bottom)):
                     side_parts.append(
                         (_sweep(a, b).reshape(-1, 2, 3, 3)[keep].reshape(-1, 3, 3), rules.CONCRETE_COLOR))
+        solid = None
         if surface._packed:
             left_wall, right_wall = sides_retained
-            liner, roof = _tunnel_liner(
+            liner, roof, solid = _tunnel_liner(
                 np.stack((outer_l, left, right, outer_r), axis=1),
                 np.stack((ly, ly, ry, ry), axis=1),
                 roof_y,
                 np.column_stack((left_wall, np.zeros(len(left_wall), dtype=bool), right_wall)),
                 portal_a,
                 portal_b,
+                solid=True,
             )
             parts = list(liner)
         else:
@@ -300,7 +313,40 @@ class Structures:
         # of the terrain, the complete footprint removes any intersecting ground.
         exposed = roof_y + rules.WALL > np.minimum(gl, gr)
         cuts.extend(_footprints(outer_l, outer_r, exposed[:-1] | exposed[1:]))
-        return tuple(parts), tuple(cuts), roof, tuple(water_cuts)
+        return tuple(parts), tuple(cuts), roof, tuple(water_cuts), solid
+
+    def _join_liners(self, refs):
+        """Emit the exterior of neighboring liner volumes with source materials."""
+        solids = [self._parts(ref)[4] for ref in refs]
+        low = [points.min(axis=0) for points, _, _ in solids]
+        high = [points.max(axis=0) for points, _, _ in solids]
+        if not any((low[a] <= high[b]).all() and (low[b] <= high[a]).all()
+                   for a in range(len(refs)) for b in range(a)):
+            return tuple(part for ref in refs for part in self._parts(ref)[0][:2])
+        from manifoldx._core_native import contour_solid_union
+
+        points, faces, materials = contour_solid_union(
+            [(positions.tolist(), indices.tolist(), surfaces.tolist()) for positions, indices, surfaces in solids])
+        triangles = np.asarray(points)[np.asarray(faces)]
+        materials = np.asarray(materials)
+        return (
+            (triangles[materials == 1], rules.CONCRETE_COLOR, True),
+            (triangles[materials == 2], rules.UNDERSIDE_COLOR, True),
+        )
+
+    def draw_parts(self, bounds, level):
+        """Assemble packed liners before clipping the visible skin to a tile."""
+        parts, liners = [], []
+        for ref in self.refs(bounds, level):
+            section, _, _, _, solid = self._parts(ref)
+            if solid is None:
+                parts.extend(section)
+            else:
+                liners.append(ref)
+                parts.extend(section[2:])
+        if liners:
+            parts.extend(self._join_liners(tuple(sorted(liners))))
+        return parts
 
     def _near_tunnels(self, a, b):
         x, z = a * 25, b * 25
@@ -542,7 +588,7 @@ def clip_sections(structures, bounds, level):
     """Clip shell triangles in 3D, including vertical faces on a node boundary."""
     x, z, u, v = bounds
     triangles, colors = [], []
-    parts = [part for ref in structures.refs(bounds, level) for part in structures.parts(ref)[0]]
+    parts = structures.draw_parts(bounds, level)
     parts.extend(part for ref in structures.approaches(bounds, level) for part in structures.approach(ref)[0])
     for faces, color, *oriented in parts:
         low, high = faces.min(axis=1), faces.max(axis=1)

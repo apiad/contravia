@@ -98,6 +98,22 @@ def test_native_liner_leaves_a_shared_cut_open_without_removing_the_roof():
     assert len(_hits(roof, (6, 3.2))) == 0
 
 
+def test_overlapping_liners_emit_only_the_exposed_ceiling(monkeypatch):
+    surface = StreetSurface(Flat(), Graph([(0, 0), (10, 0)], [(0, 1, [], {})]))
+    contours = np.stack(np.meshgrid([0., 4.], [-3.3, -3., 3., 3.3], indexing="ij"), axis=-1)
+    floor = np.zeros(contours.shape[:2])
+    walls = np.zeros((1, 3), dtype=bool)
+    parts = {}
+    for ref, shift in ((1, 0.), (2, 0.1)):
+        liner, roof, solid = _tunnel_liner(
+            contours + [0, shift], floor, np.full(2, 4 + shift), walls, True, True, solid=True)
+        parts[ref] = liner, (), roof, (), solid
+    monkeypatch.setattr(surface.structures, "_parts", parts.__getitem__)
+    concrete, ceiling = surface.structures._join_liners((1, 2))
+    np.testing.assert_allclose(_hits(ceiling[0], (1, 0)), [4])
+    assert not np.isclose(_hits(concrete[0], (1, 0)), 4.1).any()
+
+
 def test_shared_ramp_foundation_covers_the_gap_between_road_bands():
     graph = Graph([(5, 6), (77, 6), (147, 6), (5, 15), (77, 15), (147, 15)],
                   [(0, 1, [], {}), (1, 2, [], {"layer": -1}),
