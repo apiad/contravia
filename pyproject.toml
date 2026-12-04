@@ -24,7 +24,7 @@ docs = [
 ]
 
 [tool.uv.sources]
-manifold-gfx = { git = "https://github.com/gia-uh/manifoldx", rev = "9eb5191e725a876edf3e44dc71fa5ae0b8970d7c" }
+manifold-gfx = { git = "https://github.com/gia-uh/manifoldx", rev = "3cc4e70f0683e7ac90a4de142415bc3ec03389a0" }
 euterpe = { git = "https://github.com/gia-uh/euterpe", rev = "8c9b8f39428aa4d0e6fe2b1ab6641257ab70c512" }
 scriptorium = { git = "https://github.com/apiad/scriptorium", rev = "v0.14.0" }
 

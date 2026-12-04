@@ -1,4 +1,6 @@
 //! Game-owned input policy for the streaming free-drive desktop window.
+mod camera;
+
 use std::ffi::c_void;
 use std::ptr::NonNull;
 use std::sync::Mutex;
@@ -7,7 +9,7 @@ use manifoldx_sdk::{FrameInput, FrameOutput, FRAME_POLICY_NAME};
 use pyo3::prelude::*;
 use pyo3::types::{PyCapsule, PyCapsuleMethods};
 
-const BUTTONS: [&str; 10] = [
+const BUTTONS: [&str; 14] = [
     "ArrowLeft",
     "a",
     "ArrowRight",
@@ -18,6 +20,10 @@ const BUTTONS: [&str; 10] = [
     "s",
     "Space",
     "Escape",
+    "m",
+    "Mouse1",
+    "q",
+    "e",
 ];
 const LEFT: u64 = 0b11;
 const RIGHT: u64 = 0b11 << 2;
@@ -25,6 +31,10 @@ const THROTTLE: u64 = 0b11 << 4;
 const BRAKE: u64 = 0b11 << 6;
 const HANDBRAKE: u64 = 1 << 8;
 const PAUSE: u64 = 1 << 9;
+const MAP: u64 = 1 << 10;
+const PAN: u64 = 1 << 11;
+const TURN_LEFT: u64 = 1 << 12;
+const TURN_RIGHT: u64 = 1 << 13;
 const STEER_RISE: f64 = 0.30;
 const STEER_RETURN: f64 = 0.18;
 const PEDAL_RISE: f64 = 0.20;
@@ -80,8 +90,61 @@ impl Driver {
     }
 }
 
+struct View {
+    map: Option<camera::MapCamera>,
+    flight: Option<camera::Flight>,
+    pose: camera::Pose,
+}
+
+impl View {
+    fn open(&mut self, centre: [f64; 2]) {
+        let map = camera::MapCamera::new(centre);
+        self.flight = Some(camera::Flight::new(self.pose, map.pose()));
+        self.map = Some(map);
+    }
+
+    fn close(&mut self, chase: camera::Pose) {
+        self.map = None;
+        self.flight = Some(camera::Flight::new(self.pose, chase));
+    }
+
+    fn update(
+        &mut self,
+        input: &FrameInput,
+        chase: camera::Pose,
+        output: &mut FrameOutput,
+        origin: [f64; 2],
+    ) {
+        let held = |mask| f64::from(u8::from(input.held & mask != 0));
+        if let Some(map) = self.map.as_mut() {
+            let motion = [held(RIGHT) - held(LEFT), held(THROTTLE) - held(BRAKE)];
+            map.update(
+                input,
+                held(PAN) != 0.0,
+                motion,
+                held(TURN_RIGHT) - held(TURN_LEFT),
+            );
+        }
+        let destination = self.map.map_or(chase, camera::MapCamera::pose);
+        if let Some(flight) = self.flight.as_mut() {
+            let (pose, done) = flight.step(destination, input.dt);
+            self.pose = pose;
+            if done {
+                self.flight = None;
+            }
+        } else {
+            self.pose = destination;
+        }
+        let stretch = self.map.map_or(1.0, camera::MapCamera::stretch);
+        let far = self.map.map_or(15_000.0, camera::MapCamera::far);
+        self.pose.write(output, origin, stretch, far);
+    }
+}
+
 struct Policy {
     driver: Driver,
+    view: Option<View>,
+    origin: [f64; 2],
     // Driving page, pause page, pause button, resume button.
     pages: Option<(u32, u32, u64, u64)>,
 }
@@ -95,7 +158,35 @@ impl Policy {
                 input.pressed |= PAUSE;
             }
         }
-        let mut output = self.driver.step(&input);
+        let chase = camera::chase(input.vehicle_position, input.vehicle_rotation);
+        let map_open = self.view.as_ref().is_some_and(|view| view.map.is_some());
+        let map_action = input.vehicle_present != 0 && input.pressed & MAP != 0;
+        if map_open && (map_action || input.pressed & PAUSE != 0) {
+            self.view.as_mut().unwrap().close(chase);
+            input.pressed &= !PAUSE;
+        } else if map_action {
+            let [x, _, z] = input.vehicle_position;
+            self.view
+                .get_or_insert(View {
+                    map: None,
+                    flight: None,
+                    pose: chase,
+                })
+                .open([x, z]);
+            self.driver = Driver::new(self.driver.driving);
+        }
+        let suspended = self
+            .view
+            .as_ref()
+            .is_some_and(|view| view.map.is_some() || view.flight.is_some());
+        let mut output = if suspended {
+            FrameOutput::default()
+        } else {
+            self.driver.step(&input)
+        };
+        if let Some(view) = self.view.as_mut() {
+            view.update(&input, chase, &mut output, self.origin);
+        }
         if let Some((drive, pause, _, _)) = self.pages {
             output.set_gui_page = 1;
             output.gui_page = if self.driver.driving { drive } else { pause };
@@ -133,18 +224,21 @@ unsafe extern "C" fn release(capsule: *mut pyo3::ffi::PyObject) {
 }
 
 #[pyfunction]
-#[pyo3(signature = (driving=true, pages=None))]
+#[pyo3(signature = (driving=true, pages=None, origin=[0.0, 0.0]))]
 fn frame_policy(
     py: Python<'_>,
     driving: bool,
     pages: Option<(u32, u32, u64, u64)>,
-) -> PyResult<(Bound<'_, PyCapsule>, [&'static str; 10])> {
+    origin: [f64; 2],
+) -> PyResult<(Bound<'_, PyCapsule>, [&'static str; 14])> {
     let pointer = NonNull::new(reduce as *mut c_void).unwrap();
     let capsule = unsafe {
         PyCapsule::new_with_pointer_and_destructor(py, pointer, FRAME_POLICY_NAME, Some(release))?
     };
     let state = Box::into_raw(Box::new(Mutex::new(Policy {
         driver: Driver::new(driving),
+        view: None,
+        origin,
         pages,
     })));
     if let Err(error) = capsule.set_context(state.cast()) {
@@ -167,6 +261,8 @@ mod tests {
     fn pause_and_resume_select_the_game_pages_on_click() {
         let mut policy = Policy {
             driver: Driver::new(true),
+            view: None,
+            origin: [0.0; 2],
             pages: Some((1, 2, 10, 20)),
         };
         let mut input = FrameInput {
