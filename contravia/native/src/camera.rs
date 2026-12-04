@@ -11,7 +11,7 @@ const TURN_DISTANCE: f64 = 80.0;
 
 #[derive(Clone, Copy)]
 pub(super) struct Pose {
-    eye: [f64; 3],
+    pub(super) eye: [f64; 3],
     target: [f64; 3],
 }
 
