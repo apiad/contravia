@@ -36,6 +36,13 @@ build-backend = "maturin"
 python-source = "."
 module-name = "contravia._contravia_frame"
 manifest-path = "contravia/native/Cargo.toml"
+include = [
+    { path = "assets/palette.json", format = ["sdist", "wheel"] },
+    { path = "assets/fonts/*.ttf", format = ["sdist", "wheel"] },
+    { path = "assets/icons/**/*.svg", format = ["sdist", "wheel"] },
+    { path = "assets/logo/*.svg", format = ["sdist", "wheel"] },
+    { path = "branding/poster/panels/*.jpg", format = ["sdist", "wheel"] },
+]
 
 [tool.ruff]
 line-length = 110
