@@ -212,6 +212,18 @@ impl Policy {
         } else if input.vehicle_present != 0 {
             chase.write(&mut output, input.scene_origin, 1.0, 15_000.0);
         }
+        if output.set_camera != 0 {
+            let [x, height, z] = match self.view.as_ref() {
+                Some(view) if view.flight.is_some() => view.pose.eye,
+                Some(view) if view.map.is_some() => {
+                    let map = view.map.unwrap();
+                    [map.centre[0], map.height, map.centre[1]]
+                }
+                _ => input.vehicle_position,
+            };
+            output.set_terrain_focus = 1;
+            output.terrain_focus = [x, z, height, f64::from(output.fov), f64::from(output.far)];
+        }
         if let Some((drive, pause, _, _)) = self.pages {
             output.set_gui_page = 1;
             output.gui_page = if self.driver.driving { drive } else { pause };
@@ -328,7 +340,18 @@ mod tests {
             vehicle_rotation: [0.0, 0.0, 0.0, 1.0],
             ..FrameInput::default()
         };
-        assert_eq!(policy.step(&input).drive, 0);
+        let opening = policy.step(&input);
+        assert_eq!(opening.drive, 0);
+        assert_eq!(opening.set_terrain_focus, 1);
+        let [x, y, z] = policy.view.as_ref().unwrap().pose.eye;
+        assert_eq!(&opening.terrain_focus[..3], &[x, z, y]);
+        input.pressed = 0;
+        input.dt = 0.05;
+        let mapped = (0..80).map(|_| policy.step(&input)).last().unwrap();
+        assert_eq!(
+            &mapped.terrain_focus[..3],
+            &[1.0, 2.0, camera::MapCamera::new([1.0, 2.0]).height]
+        );
         input.pressed = TELEPORT;
         let requested = policy.step(&input);
         assert_eq!(requested.relocate, 1);

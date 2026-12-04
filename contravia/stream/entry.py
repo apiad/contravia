@@ -174,7 +174,10 @@ class StreamApp:
         )
 
         if self._host_terrain:
-            self.engine.host_terrain_selector(self.streamer._cut_selector)
+            self.engine.host_terrain_selector(
+                self.streamer._cut_selector,
+                native_rules=(self.streamer.tau, self.streamer.merge, self.streamer.refine_ms),
+            )
 
     def _show_streets(self) -> None:
         visible = self.street_surface is not None and self.layers.enabled(STREETS)
