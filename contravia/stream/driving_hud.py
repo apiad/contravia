@@ -1,15 +1,21 @@
 """Prepare the free-drive HUD away from the desktop frame owner."""
 
+from math import atan2
 from threading import Event, Thread
 
+import numpy as np
+
 from manifoldx.gui._native import _NativeGui
+from manifoldx.vehicles.assists import ASSISTS
 
 from contravia import ui
+from contravia.car import CarState
 from contravia.hud import MINIMAP_LOW
 from contravia.stream.street_display import EMPTY_MAP, StreetDisplay
 
 
 DRIVING_PAGE = 1
+DRIVE_VIEW = 1
 
 
 def refresh(hud, display, name_text, caption, session, car, origin, rpm, route, destination, time, weather, dt):
@@ -33,7 +39,7 @@ def refresh(hud, display, name_text, caption, session, car, origin, rpm, route, 
 
 
 class DrivingHud:
-    def __init__(self, engine, feed, graph, hud, name_text, caption):
+    def __init__(self, engine, feed, graph, hud, name_text, caption, *, native=None):
         self.engine = engine
         self.feed = feed
         self.hud = hud
@@ -43,6 +49,8 @@ class DrivingHud:
         self.gui.prepare_page(DRIVING_PAGE, self._panels())
         self.result = (-1, "")
         self.request = None
+        self._native = native
+        self._native_tick = None
         self.options = None
         self.failure = None
         self._stop = Event()
@@ -58,6 +66,25 @@ class DrivingHud:
         except Exception as error:
             self.failure = error
 
+    def _native_request(self):
+        feedback, spec, clock, navigation = self._native
+        snapshot = feedback.latest_vehicle(self._native_tick)
+        if snapshot is None:
+            return None
+        self._native_tick, elapsed, origin, viewport, tag, session, motion, lamps = snapshot
+        if tag != DRIVE_VIEW:
+            return None
+        (x, _, z), (qx, qy, qz, qw), (vx, _, vz), gear, rpm, ground = motion
+        fx, fz = 1.0 - 2.0 * (qy * qy + qz * qz), 2.0 * (qx * qz - qw * qy)
+        car = CarState(x, z, atan2(fz, fx), vx * fx + vz * fz, ground, gear=gear, rpm=rpm,
+                       telemetry={"lit": dict(zip(ASSISTS, lamps, strict=True))})
+        limits = (spec.engine.idle_rpm, spec.engine.peak_power_rpm * 1.15)
+        route = navigation.points if navigation is not None else None
+        destination = navigation.destination if navigation is not None else None
+        ox, oz = origin
+        return (session, viewport, elapsed, car, np.array([ox, 0.0, oz]), limits,
+                route, destination, clock.now(), None, 0.0)
+
     def _run(self):
         previous = None
         session = -1
@@ -65,7 +92,7 @@ class DrivingHud:
         viewport = None
         last_elapsed = None
         while not self._stop.wait(1 / 30):
-            request = self.request
+            request = self.request if self._native is None else self._native_request()
             if request is None:
                 continue
             if request is not previous:
