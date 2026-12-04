@@ -367,12 +367,12 @@ unsafe extern "C" fn release(capsule: *mut pyo3::ffi::PyObject) {
 
 #[pyfunction]
 #[pyo3(signature = (driving=true, pages=None, menu=None))]
-fn frame_policy(
-    py: Python<'_>,
+fn frame_policy<'py>(
+    py: Python<'py>,
     driving: bool,
     pages: Option<(u32, u32, u64, u64)>,
     menu: Option<&menu::MenuFeed>,
-) -> PyResult<(Bound<'_, PyCapsule>, [&'static str; 24])> {
+) -> PyResult<(Bound<'py, PyCapsule>, [&'static str; 24])> {
     let pointer = NonNull::new(reduce as *mut c_void).unwrap();
     let capsule = unsafe {
         PyCapsule::new_with_pointer_and_destructor(py, pointer, FRAME_POLICY_NAME, Some(release))?
