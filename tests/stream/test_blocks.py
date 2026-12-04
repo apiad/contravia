@@ -4,10 +4,12 @@ from math import cos, sin, tau
 
 import numpy as np
 import pytest
+import shapely
 
-from contravia.stream.blocks import BlockFaces
+from contravia.stream.blocks import BlockFace, BlockFaces
 from contravia.stream.road_network import normalize
 from contravia.stream.streets import StreetSurface
+from contravia.stream.structures import cut_ground
 from tests.stream.test_streets import Graph, Ground
 
 
@@ -138,3 +140,48 @@ def test_tile_faces_are_computed_once_and_cached():
     second = surface.blocks.at(0, 2, 2)
     assert surface.blocks.computes == 1
     assert first is second and first
+
+
+def test_block_floor_trims_the_rendered_top_across_tiles(monkeypatch):
+    surface = square()
+    # Deliberately overrun the road with the input face to exercise the final trim.
+    block = BlockFace(1, shapely.box(75, 35, 105, 45), ())
+    monkeypatch.setattr(surface.blocks, "at", lambda *_: (block,))
+    floors = []
+    for a in (3, 4, 5):
+        x, z, side = surface.terrain.node_box(0, a, 2)
+        floor = shapely.transform(surface.block_floor(0, a, 2), lambda xz: xz + [x, z])
+        road, _ = surface._top(0, a, 2)
+        road = shapely.union_all(shapely.polygons(road[..., [0, 2]]))
+        expected = block.polygon.intersection(shapely.box(x, z, x + side, z + side)).difference(road)
+        assert floor.symmetric_difference(expected).area < 1e-8
+        assert floor.intersection(road).area < 1e-8
+        floors.append(floor)
+    assert floors[0].intersection(floors[1]).length == pytest.approx(5)
+    assert floors[0].intersection(floors[1]).area == 0
+    assert 0 < sum(floor.area for floor in floors) < 150
+
+
+def test_block_floor_replaces_terrain_on_the_same_slope_and_leaves_water():
+    from manifoldx.resources import SURFACE_WATER
+
+    points = np.array([[0, 2, 0], [0, 5, 6], [6, 8, 0],
+                       [6, 8, 0], [0, 5, 6], [6, 11, 6]], dtype=np.float32)
+    channels = {
+        "positions": points,
+        "normals": np.tile([-1, 1, -0.5], (6, 1)),
+        "colors": np.ones((6, 3)),
+        "surfaces": np.array([0] * 3 + [SURFACE_WATER] * 3),
+    }
+    floor = shapely.box(1, 1, 5, 5)
+    color = (0.44, 0.41, 0.36)
+    mesh, faces = cut_ground(floor, channels, np.arange(6), floor_color=color)
+    tris = mesh["positions"][faces]
+    x, y, z = np.moveaxis(tris, -1, 0)
+    np.testing.assert_allclose(y, 2 + x + 0.5 * z, atol=1e-6)
+    polys = shapely.polygons(tris[..., [0, 2]])
+    assert sum(shapely.area(polys)) == pytest.approx(36)
+    assert shapely.union_all(polys).area == pytest.approx(36)
+    painted = (mesh["colors"][faces[:, 0]] == color).all(axis=1)
+    assert sum(shapely.area(polys[painted])) == pytest.approx(8)
+    np.testing.assert_array_equal(faces[mesh["surfaces"][faces[:, 0]] == SURFACE_WATER], [[3, 4, 5]])
