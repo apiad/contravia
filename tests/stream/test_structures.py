@@ -118,6 +118,22 @@ def test_piers_clear_the_width_of_every_crossing_road():
     assert piers[0][0][..., 0].mean() == pytest.approx(36.0)
 
 
+@pytest.mark.parametrize("start", [0.0, -2.0])
+def test_approach_fill_tapers_to_the_grade_without_a_vertical_end_cap(start):
+    surface = StreetSurface(Flat(), Graph([(0, 0), (10, 0)], [(0, 1, [], {})]))
+    y = 20 + start / 4
+    corners = np.array([[start, y, 0], [start, y, 4], [4, 21, 0], [4, 21, 4]])
+    triangles = corners[[[0, 1, 2], [1, 3, 2]]]
+    base = np.full((2, 3), 20.0)
+    fill = surface.structures.fill((-3, -1, 5, 5), triangles, base, triangles[..., 1] - base,
+                                   np.ones(2, dtype=bool))
+    at_grade = np.isclose(fill[..., 0], 0)
+    assert at_grade.any()
+    assert fill[..., 0].min() == pytest.approx(0)
+    np.testing.assert_allclose(fill[..., 1][at_grade], 20)
+    assert not at_grade.all(axis=1).any()
+
+
 def test_cut_ground_preserves_winding_and_interpolates_attributes():
     positions = np.array([[0, 0, 0], [0, 0, 10], [10, 10, 0]], dtype=np.float32)
     hole = shapely.box(1, 1, 2, 2)

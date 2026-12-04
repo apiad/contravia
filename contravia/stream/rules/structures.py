@@ -8,7 +8,7 @@ PROFILE_GRADE = 0.18
 CLEAR_PIER = 1.5
 WALL = 0.30
 
-# Ground-supported approaches merge back into the road's ordinary ground cover.
+# The footing tapers to zero below this rise so it can meet the road grade.
 FILL_MIN_RISE = 0.30
 FILL_CLEARANCE = 0.50
 FILL_EMBED = 0.50

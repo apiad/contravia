@@ -356,13 +356,25 @@ class Structures:
         """
         from manifoldx._core_native import contour_prism_shell
 
-        selected = np.flatnonzero(eligible & (elevation.min(axis=1) > rules.FILL_MIN_RISE))
+        selected = np.flatnonzero(eligible & (elevation.max(axis=1) > 1e-8))
         if not len(selected):
             return np.empty((0, 3, 3))
         origin = np.array(bounds[:2])
         plan = triangles[..., [0, 2]] - origin
         footprints = shapely.polygons(plan)
         candidates = footprints[selected]
+        # Keep the positive part of each affine ramp patch, ending precisely
+        # on the line where its rise disappears.
+        for i in np.flatnonzero((elevation[selected] < 0).any(axis=1)):
+            ref = selected[i]
+            row, offsets = plan[ref], elevation[ref]
+            ring = []
+            for a, b, low, high in zip(row, np.roll(row, -1, axis=0), offsets, np.roll(offsets, -1)):
+                if low >= 0:
+                    ring.append(a)
+                if low * high < 0:
+                    ring.append(a + (b - a) * (low / (low - high)))
+            candidates[i] = shapely.Polygon(ring)
         # Never put fill through another deck, including dips and untagged
         # lower approaches. Intersect projected road patches before comparing
         # their actual affine grades.
@@ -411,7 +423,10 @@ class Structures:
         samples = shapely.points(locations)
         refs = selected[shapely.STRtree(candidates).nearest(samples)]
         upper = _height_on_triangles(plan[refs], triangles[refs, :, 1], locations)
-        lower = _height_on_triangles(plan[refs], grade[refs], locations) - rules.FILL_EMBED
+        base = _height_on_triangles(plan[refs], grade[refs], locations)
+        rise = np.maximum(upper - base, 0)
+        upper = base + rise
+        lower = base - rules.FILL_EMBED * np.minimum(rise / rules.FILL_MIN_RISE, 1)
         heights = np.column_stack((lower, upper))
         vertices, faces, materials = contour_prism_shell(
             locations.tolist(), ids.tolist(), 2, heights.ravel().tolist(), [[0, 0, 1]] * len(ids))
