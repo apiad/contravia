@@ -1,7 +1,7 @@
 """Publish prepared driving contact from a worker to the frame consumer."""
 
 from dataclasses import dataclass
-from math import ceil, cos, floor, sin
+from math import atan2, ceil, cos, floor, sin
 from threading import Event, Thread
 
 import numpy as np
@@ -61,7 +61,7 @@ def triangle_rows(triangles):
 class ContactWorker:
     """Keep only the latest corridor request and publish complete tiles incrementally."""
 
-    def __init__(self, terrain, streets):
+    def __init__(self, terrain, streets, *, feedback=None, radius=12.0):
         self.terrain = terrain
         self.streets = streets
         from manifoldx._core_native import _ContactFeed, _ContactSnapshot, _ContactTile
@@ -72,6 +72,11 @@ class ContactWorker:
         self._grid = ((terrain.ox, terrain.oz), terrain.step, (terrain.rows, terrain.cols))
         self.snapshot = Snapshot(0, 0, None, 0)
         self._request = None
+        self._feedback = feedback
+        self._feedback_tick = None
+        self._feedback_destination = None
+        self._feedback_generation = 0
+        self._feedback_radius = radius
         self._stop = Event()
         self._thread = Thread(target=self._run, name="driving-contact", daemon=True)
         self._thread.start()
@@ -121,11 +126,34 @@ class ContactWorker:
         self.feed.publish(version, native)
         self.snapshot = Snapshot(version, generation, native, len(tiles), error)
 
+    def _follow_desktop(self):
+        """Read the most recent native observation on the producer thread."""
+        if self._feedback is None:
+            return
+        sample = self._feedback.latest(self._feedback_tick)
+        if sample is None:
+            return
+        self._feedback_tick, _, _, _, vehicle, relocation = sample
+        if relocation is not None:
+            serial, (x, z) = relocation
+            if serial != self._feedback_destination:
+                self._feedback_destination = serial
+                self._feedback_generation += 1
+            self.focus(self._feedback_generation, x, z, 0.0, 0.0, self._feedback_radius)
+        elif vehicle is not None:
+            (x, _, z), (qx, qy, qz, qw), (vx, _, vz), _, _, _ = vehicle
+            forward_x = 1.0 - 2.0 * (qy * qy + qz * qz)
+            forward_z = 2.0 * (qx * qz - qw * qy)
+            yaw = atan2(forward_z, forward_x)
+            self.focus(self._feedback_generation, x, z, yaw, vx * forward_x + vz * forward_z,
+                       self._feedback_radius)
+
     def _run(self):
         tiles = {}
         active = None
         failed = None
         while not self._stop.is_set():
+            self._follow_desktop()
             request = self._request
             if request is None:
                 self._stop.wait(0.002)

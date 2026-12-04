@@ -9,7 +9,7 @@ use manifoldx_sdk::{FrameInput, FrameOutput, FRAME_POLICY_NAME};
 use pyo3::prelude::*;
 use pyo3::types::{PyCapsule, PyCapsuleMethods};
 
-const BUTTONS: [&str; 14] = [
+const BUTTONS: [&str; 15] = [
     "ArrowLeft",
     "a",
     "ArrowRight",
@@ -24,6 +24,7 @@ const BUTTONS: [&str; 14] = [
     "Mouse1",
     "q",
     "e",
+    "t",
 ];
 const LEFT: u64 = 0b11;
 const RIGHT: u64 = 0b11 << 2;
@@ -35,6 +36,7 @@ const MAP: u64 = 1 << 10;
 const PAN: u64 = 1 << 11;
 const TURN_LEFT: u64 = 1 << 12;
 const TURN_RIGHT: u64 = 1 << 13;
+const TELEPORT: u64 = 1 << 14;
 const STEER_RISE: f64 = 0.30;
 const STEER_RETURN: f64 = 0.18;
 const PEDAL_RISE: f64 = 0.20;
@@ -145,6 +147,8 @@ struct Policy {
     driver: Driver,
     view: Option<View>,
     origin: [f64; 2],
+    relocation_serial: u64,
+    relocation: Option<[f64; 4]>,
     // Driving page, pause page, pause button, resume button.
     pages: Option<(u32, u32, u64, u64)>,
 }
@@ -159,12 +163,25 @@ impl Policy {
             }
         }
         let chase = camera::chase(input.vehicle_position, input.vehicle_rotation);
+        if self.relocation.is_some() && input.relocation_complete == self.relocation_serial {
+            self.relocation = None;
+            if let Some(view) = self.view.as_mut() {
+                view.close(chase);
+            }
+        }
+        if input.pressed & TELEPORT != 0 && self.relocation.is_none() {
+            if let Some(map) = self.view.as_ref().and_then(|view| view.map) {
+                self.relocation_serial += 1;
+                let [x, z] = map.centre;
+                self.relocation = Some([x, z, f64::NAN, std::f64::consts::FRAC_PI_2 + map.yaw]);
+            }
+        }
         let map_open = self.view.as_ref().is_some_and(|view| view.map.is_some());
         let map_action = input.vehicle_present != 0 && input.pressed & MAP != 0;
-        if map_open && (map_action || input.pressed & PAUSE != 0) {
+        if self.relocation.is_none() && map_open && (map_action || input.pressed & PAUSE != 0) {
             self.view.as_mut().unwrap().close(chase);
             input.pressed &= !PAUSE;
-        } else if map_action {
+        } else if self.relocation.is_none() && map_action {
             let [x, _, z] = input.vehicle_position;
             self.view
                 .get_or_insert(View {
@@ -184,6 +201,12 @@ impl Policy {
         } else {
             self.driver.step(&input)
         };
+        if let Some(relocation) = self.relocation {
+            output.relocate = self.relocation_serial;
+            output.relocation = relocation;
+            input.held = 0;
+            input.wheel = [0.0; 2];
+        }
         if let Some(view) = self.view.as_mut() {
             view.update(&input, chase, &mut output, self.origin);
         }
@@ -230,7 +253,7 @@ fn frame_policy(
     driving: bool,
     pages: Option<(u32, u32, u64, u64)>,
     origin: [f64; 2],
-) -> PyResult<(Bound<'_, PyCapsule>, [&'static str; 14])> {
+) -> PyResult<(Bound<'_, PyCapsule>, [&'static str; 15])> {
     let pointer = NonNull::new(reduce as *mut c_void).unwrap();
     let capsule = unsafe {
         PyCapsule::new_with_pointer_and_destructor(py, pointer, FRAME_POLICY_NAME, Some(release))?
@@ -239,6 +262,8 @@ fn frame_policy(
         driver: Driver::new(driving),
         view: None,
         origin,
+        relocation_serial: 0,
+        relocation: None,
         pages,
     })));
     if let Err(error) = capsule.set_context(state.cast()) {
@@ -263,6 +288,8 @@ mod tests {
             driver: Driver::new(true),
             view: None,
             origin: [0.0; 2],
+            relocation_serial: 0,
+            relocation: None,
             pages: Some((1, 2, 10, 20)),
         };
         let mut input = FrameInput {
@@ -280,6 +307,38 @@ mod tests {
         assert_eq!(
             (resumed.drive, resumed.set_gui_page, resumed.gui_page),
             (1, 1, 1)
+        );
+    }
+
+    #[test]
+    fn map_teleport_keeps_a_stable_request_until_contact_acknowledges_it() {
+        let mut policy = Policy {
+            driver: Driver::new(true),
+            view: None,
+            origin: [0.0; 2],
+            relocation_serial: 0,
+            relocation: None,
+            pages: None,
+        };
+        let mut input = FrameInput {
+            pressed: MAP,
+            vehicle_present: 1,
+            vehicle_position: [1.0, 0.0, 2.0],
+            vehicle_rotation: [0.0, 0.0, 0.0, 1.0],
+            ..FrameInput::default()
+        };
+        assert_eq!(policy.step(&input).drive, 0);
+        input.pressed = TELEPORT;
+        let requested = policy.step(&input);
+        assert_eq!(requested.relocate, 1);
+        assert_eq!(&requested.relocation[..2], &[1.0, 2.0]);
+        input.pressed = 0;
+        assert_eq!(policy.step(&input).relocate, 1);
+        input.relocation_complete = 1;
+        let descending = policy.step(&input);
+        assert_eq!(
+            (descending.relocate, descending.drive, descending.set_camera),
+            (0, 0, 1)
         );
     }
 
