@@ -1,7 +1,7 @@
 //! Camera arithmetic for the native free-drive policy.
 use std::f64::consts::{PI, TAU};
 
-use manifoldx_sdk::{FrameInput, FrameOutput};
+use manifoldx_sdk::{ContactSample, FrameInput, FrameOutput};
 
 const PITCH: f64 = 55.0 * PI / 180.0;
 const HALF_FOV: f64 = PI / 6.0;
@@ -137,13 +137,57 @@ impl MapCamera {
     }
 }
 
-pub(super) fn chase([x, y, z]: [f64; 3], [qx, qy, qz, qw]: [f64; 4]) -> Pose {
-    let forward_x = 1.0 - 2.0 * (qy * qy + qz * qz);
-    let forward_z = 2.0 * (qx * qz - qw * qy);
-    let heading = forward_z.atan2(forward_x);
-    Pose {
-        eye: [x - heading.cos() * 7.0, y + 2.6, z - heading.sin() * 7.0],
-        target: [x, y + 1.0, z],
+#[derive(Default)]
+pub(super) struct Chase {
+    rig: Option<(f64, f64, f64)>,
+}
+
+impl Chase {
+    pub(super) fn step(&mut self, input: &FrameInput) -> Pose {
+        let [x, _, z] = input.vehicle_position;
+        let y = input.vehicle_ground_height;
+        let [qx, qy, qz, qw] = input.vehicle_rotation;
+        let forward_x = 1.0 - 2.0 * (qy * qy + qz * qz);
+        let forward_y = 2.0 * (qx * qy + qw * qz);
+        let forward_z = 2.0 * (qx * qz - qw * qy);
+        let [vx, vy, vz] = input.vehicle_velocity;
+        let speed = vx * forward_x + vy * forward_y + vz * forward_z;
+        let fast = (speed.abs() / 45.0).min(1.0);
+        let want = (forward_z.atan2(forward_x), 7.0 + 3.0 * fast, 2.6 + fast);
+        let old = self.rig.unwrap_or(want);
+        let ease = 1.0 - (-input.dt.clamp(0.0, 0.05) / 0.25).exp();
+        let turn = (want.0 - old.0 + PI).rem_euclid(TAU) - PI;
+        let (heading, back, up) = (
+            old.0 + turn * ease,
+            old.1 + (want.1 - old.1) * ease,
+            old.2 + (want.2 - old.2) * ease,
+        );
+        self.rig = Some((heading, back, up));
+        let mut eye = [x - heading.cos() * back, y + up, z - heading.sin() * back];
+        if let Some(query) = input.contact_query {
+            let mut sample = ContactSample::default();
+            // The desktop owner pins this input's contact snapshot during the policy invocation.
+            unsafe {
+                query(
+                    input.contact_context,
+                    eye[0],
+                    eye[2],
+                    y,
+                    y + 1.0,
+                    &mut sample,
+                );
+            }
+            if sample.flags & 1 != 0 {
+                eye[1] = eye[1].max(sample.height + 1.5);
+            }
+            if sample.flags & 2 != 0 {
+                eye[1] = eye[1].min(sample.roof - 0.6);
+            }
+        }
+        Pose {
+            eye,
+            target: [x, y + 1.0, z],
+        }
     }
 }
 
@@ -209,6 +253,38 @@ mod tests {
     use super::*;
 
     #[test]
+    fn chase_keeps_the_native_camera_below_the_tunnel_roof() {
+        unsafe extern "C" fn tunnel(
+            _: usize,
+            _: f64,
+            _: f64,
+            near: f64,
+            above: f64,
+            output: *mut ContactSample,
+        ) {
+            let sample = unsafe { &mut *output };
+            if near == 6.0 && above == 7.0 {
+                *sample = ContactSample {
+                    flags: 3,
+                    height: 7.0,
+                    roof: 8.5,
+                };
+            }
+        }
+        let input = FrameInput {
+            vehicle_position: [3.0, 7.0, 4.0],
+            vehicle_ground_height: 6.0,
+            vehicle_rotation: [0.0, 0.0, 0.0, 1.0],
+            vehicle_velocity: [45.0, 0.0, 0.0],
+            contact_query: Some(tunnel),
+            ..FrameInput::default()
+        };
+        let pose = Chase::default().step(&input);
+        assert_eq!(pose.eye, [-7.0, 7.9, 4.0]);
+        assert_eq!(pose.target, [3.0, 7.0, 4.0]);
+    }
+
+    #[test]
     fn map_zoom_holds_the_ground_point_under_the_cursor() {
         let mut map = MapCamera {
             centre: [321.0, -422.0],
@@ -230,7 +306,11 @@ mod tests {
 
     #[test]
     fn flight_lands_exactly_at_its_destination_pose() {
-        let start = chase([12.0, 0.0, 3.0], [0.0, 0.0, 0.0, 1.0]);
+        let start = Chase::default().step(&FrameInput {
+            vehicle_position: [12.0, 0.0, 3.0],
+            vehicle_rotation: [0.0, 0.0, 0.0, 1.0],
+            ..FrameInput::default()
+        });
         let end = MapCamera::new([12.0, 3.0]).pose();
         let mut flight = Flight::new(start, end);
         let (first, done) = flight.step(end, 0.0);

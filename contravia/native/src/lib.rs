@@ -146,7 +146,7 @@ impl View {
 struct Policy {
     driver: Driver,
     view: Option<View>,
-    origin: [f64; 2],
+    chase: camera::Chase,
     relocation_serial: u64,
     relocation: Option<[f64; 4]>,
     // Driving page, pause page, pause button, resume button.
@@ -162,7 +162,7 @@ impl Policy {
                 input.pressed |= PAUSE;
             }
         }
-        let chase = camera::chase(input.vehicle_position, input.vehicle_rotation);
+        let chase = self.chase.step(&input);
         if self.relocation.is_some() && input.relocation_complete == self.relocation_serial {
             self.relocation = None;
             if let Some(view) = self.view.as_mut() {
@@ -208,7 +208,9 @@ impl Policy {
             input.wheel = [0.0; 2];
         }
         if let Some(view) = self.view.as_mut() {
-            view.update(&input, chase, &mut output, self.origin);
+            view.update(&input, chase, &mut output, input.scene_origin);
+        } else if input.vehicle_present != 0 {
+            chase.write(&mut output, input.scene_origin, 1.0, 15_000.0);
         }
         if let Some((drive, pause, _, _)) = self.pages {
             output.set_gui_page = 1;
@@ -247,12 +249,11 @@ unsafe extern "C" fn release(capsule: *mut pyo3::ffi::PyObject) {
 }
 
 #[pyfunction]
-#[pyo3(signature = (driving=true, pages=None, origin=[0.0, 0.0]))]
+#[pyo3(signature = (driving=true, pages=None))]
 fn frame_policy(
     py: Python<'_>,
     driving: bool,
     pages: Option<(u32, u32, u64, u64)>,
-    origin: [f64; 2],
 ) -> PyResult<(Bound<'_, PyCapsule>, [&'static str; 15])> {
     let pointer = NonNull::new(reduce as *mut c_void).unwrap();
     let capsule = unsafe {
@@ -261,7 +262,7 @@ fn frame_policy(
     let state = Box::into_raw(Box::new(Mutex::new(Policy {
         driver: Driver::new(driving),
         view: None,
-        origin,
+        chase: camera::Chase::default(),
         relocation_serial: 0,
         relocation: None,
         pages,
@@ -287,7 +288,7 @@ mod tests {
         let mut policy = Policy {
             driver: Driver::new(true),
             view: None,
-            origin: [0.0; 2],
+            chase: camera::Chase::default(),
             relocation_serial: 0,
             relocation: None,
             pages: Some((1, 2, 10, 20)),
@@ -315,7 +316,7 @@ mod tests {
         let mut policy = Policy {
             driver: Driver::new(true),
             view: None,
-            origin: [0.0; 2],
+            chase: camera::Chase::default(),
             relocation_serial: 0,
             relocation: None,
             pages: None,
