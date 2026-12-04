@@ -1,7 +1,7 @@
 """Run requests off the frame thread and draw the accepted route on the map."""
 
 from concurrent.futures import ThreadPoolExecutor
-from threading import Event
+from threading import Event, Thread
 
 import numpy as np
 
@@ -15,12 +15,23 @@ BLUE = (0.04, 0.57, 1.0, 1.0)
 
 
 class Navigation:
-    def __init__(self, engine, terrain, graph, surface):
+    def __init__(self, engine, terrain, graph, surface, *, host_lines=False):
         self.engine, self.terrain, self.surface = engine, terrain, surface
         self.router = Router(graph)
         self.worker = ThreadPoolExecutor(max_workers=1, thread_name_prefix="street-route")
         self.job = self.cancelled = self.points = self.destination = self.drawn = None
         self.status = "idle"
+        self._line_thread = None
+        self._line_request = (None, None)
+        graphics = getattr(engine, "_graphics", None)
+        self._line_graphics = graphics if host_lines and hasattr(graphics, "host_lines") else None
+        if self._line_graphics is not None:
+            self._line_graphics.host_lines()
+            self._line_wake = Event()
+            self._line_stop = False
+            self._line_failure = None
+            self._line_thread = Thread(target=self._publish_lines, name="stream-route-lines", daemon=True)
+            self._line_thread.start()
 
     def _height(self, ref, stations, points):
         grade = self.surface.route_height(ref, stations, points)
@@ -60,17 +71,60 @@ class Navigation:
         if self.drawn == key:
             return
         self.drawn = key
-        p = self.points - (ox, 0, oz)
-        lines = self.engine.lines
+        if self._using_hosted_lines():
+            self._request_lines(self.points, (ox, oz, mpp))
+        else:
+            self._draw(self.engine.lines, self.points, (ox, oz, mpp))
+
+    def _using_hosted_lines(self):
+        return self._line_thread is not None and self.engine._desktop_ran
+
+    @staticmethod
+    def _draw(lines, points, key):
+        ox, oz, mpp = key
+        p = points - (ox, 0, oz)
         lines.set(CASING, p[:-1], p[1:], INK, 7)
         lines.set(ROUTE, p[:-1], p[1:], BLUE, 4)
         mark = np.array([[1, 0, 1], [1, 0, -1]]) * mpp * 5
         lines.set(MARK, p[-1] - mark, p[-1] + mark, BLUE, 4)
 
+    def _request_lines(self, points, key):
+        if self._line_failure is not None:
+            raise RuntimeError("could not publish navigation lines") from self._line_failure
+        self._line_request = (points, key)
+        self._line_wake.set()
+
+    def _publish_lines(self):
+        from manifoldx.lines import Lines
+
+        published = None
+        try:
+            while True:
+                self._line_wake.wait()
+                self._line_wake.clear()
+                if self._line_stop:
+                    return
+                request = self._line_request
+                if request is published:
+                    continue
+                points, key = request
+                lines = Lines()
+                if points is not None:
+                    self._draw(lines, points, key)
+                layers = [(name, (1.0, 1.0), rows.tolist()) for name, rows in lines.layers.items()]
+                if request is self._line_request:
+                    self._line_graphics.publish_lines(lines.visible, lines.bias, lines.feather, layers)
+                    published = request
+        except Exception as error:
+            self._line_failure = error
+
     def hide(self):
         if self.drawn is not None:
-            for key in (CASING, ROUTE, MARK):
-                self.engine.lines.remove(key)
+            if self._using_hosted_lines():
+                self._request_lines(None, None)
+            else:
+                for key in (CASING, ROUTE, MARK):
+                    self.engine.lines.remove(key)
             self.drawn = None
 
     def clear(self):
@@ -87,5 +141,12 @@ class Navigation:
                 "visible": self.drawn is not None}
 
     def close(self):
+        if self._using_hosted_lines():
+            self.drawn = None
+        if self._line_thread is not None:
+            self._line_stop = True
+            self._line_wake.set()
+            self._line_thread.join()
+            self._line_thread = None
         self.clear()
         self.worker.shutdown(wait=True, cancel_futures=True)

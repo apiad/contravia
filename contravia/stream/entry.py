@@ -76,7 +76,8 @@ class StreamApp:
                 self._sea_warmup = NearbyWarmup(sea_opening_at, SEA_OPENING_CELL, "sea-opening")
             self.street_map = StreetMap(self.terrain, self.graph,
                                         grade_offset=getattr(self.street_surface, "grade_offset", None))
-            self.navigation = Navigation(engine, self.terrain, self.graph, self.street_surface)
+            self.navigation = Navigation(engine, self.terrain, self.graph, self.street_surface,
+                                         host_lines=host_terrain)
         self.surface = self.terrain if self.street_surface is None else self.street_surface
         self._contact = ContactWorker(self.terrain, self.street_surface) if surface_factory is None else None
         self._contact_generation = 0
