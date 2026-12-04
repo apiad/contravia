@@ -10,7 +10,7 @@ import numpy as np
 from contravia import album, collect, curtain, flight, mapview, ui
 from contravia.camera import chase
 from contravia.clock import Clock, parse_at
-from contravia.hud import MARGIN, MINIMAP_LOW, MINIMAP_SHOWN, Hud
+from contravia.hud import MARGIN, MINIMAP_SHOWN, Hud
 from contravia.input import Driver
 from contravia.menu import (
     CLEAR,
@@ -25,6 +25,7 @@ from contravia.menu import (
 )
 from contravia.rules import handling
 from contravia.settings import FreeDrive, Options
+from contravia.stream.driving_hud import DRIVING_PAGE, DrivingHud, refresh as refresh_hud
 from contravia.stream.entry import CAPITOLIO, FAR_DRIVE, MAP_TOP, StreamApp
 from contravia.stream.native_drive import NativeDrive
 from contravia.stream.street_display import EMPTY_MAP, StreetDisplay, map_pixel, visible_labels
@@ -169,6 +170,13 @@ class FreeDriveApp(StreamApp):
         self.in_drive = False
         self._land_car = False
         self._pending_descent = False
+        self._driving_hud = None
+        self._hud_feed = None
+        if hasattr(engine, "host_gui_feed"):
+            from manifoldx._core_native import _DesktopGuiFeed
+
+            self._hud_feed = _DesktopGuiFeed()
+            engine.host_gui_feed(self._hud_feed)
         self.display = StreetDisplay(self.graph)
         self._display_result = None
         self._labels_key, self._labels = None, []
@@ -181,6 +189,7 @@ class FreeDriveApp(StreamApp):
         engine.on("startup")(self._place_minimap_caption)
         free = FreeDrive.from_flags(at=(0.0, 0.0) if at is None else self._position(at))
         self.menu = StreamMenu(engine, self, free, Options.load(), register_update=False)
+        engine.on("startup")(self._prepare_driving_hud)
 
     def _started(self, _=None):
         from contravia.stream.materials import upload_ground_tiles
@@ -198,8 +207,26 @@ class FreeDriveApp(StreamApp):
                                       style_overrides={"padding": "1 5", "bg": ui.alpha(ui.INK, 0.88)})
         self.hud.minimap.append(self._minimap_caption)
 
+    def _prepare_driving_hud(self, _=None):
+        if self._hud_feed is None or not self.engine._desktop_ran or self.engine._debug_hud:
+            return
+        self._driving_hud = DrivingHud(self.engine, self._hud_feed, self.graph, self.hud,
+                                      self._minimap_name, self._minimap_caption)
+
+    def _show_driving_hud(self, show):
+        if self._driving_hud is None:
+            self.hud.show(show)
+        else:
+            self.engine.select_host_gui_page(DRIVING_PAGE if show else None)
+            if not show:
+                self._driving_hud.request = None
+
     def apply_options(self, options, quality=False):
-        self.hud.configure(options["units"].value, options["minimap"].value)
+        hud_options = options["units"].value, options["minimap"].value
+        if self._driving_hud is None:
+            self.hud.configure(*hud_options)
+        else:
+            self._driving_hud.options = hud_options
         _, q = options.quality()
         self.hud.configure_quality(q)
 
@@ -362,6 +389,9 @@ class FreeDriveApp(StreamApp):
 
     def _clear_location_hud(self):
         self.area = ""
+        if self._driving_hud is not None:
+            self._driving_hud.request = None
+            return
         self.hud.set_address("", "", "")
         self._minimap_name.text = ""
         self.hud.disc_image.svg = EMPTY_MAP
@@ -372,11 +402,12 @@ class FreeDriveApp(StreamApp):
             if not self._pending_descent:
                 self.resume()
         if self.flight is not None and self.map is None:
+            self._show_driving_hud(False)
             self._flight_frame(dt, move_car=self._land_car)
             return
         previous = self.mode
         self.menu.update(None, dt)
-        self.hud.show(self.mode == "drive" and self.curtain is None and self.flight is None)
+        self._show_driving_hud(self.mode == "drive" and self.curtain is None and self.flight is None)
         if self.flight is not None:
             if previous == self.mode == "map":
                 self._map_frame(dt)
@@ -429,27 +460,21 @@ class FreeDriveApp(StreamApp):
         self._focus(self.car.x, self.car.z, self.car.y)
 
     def _update_hud(self, dt):
-        self.hud.set_time(self.clock.now(), getattr(self, "weather_state", None))
         engine = self.spec.engine
-        self.hud.update(self.car, self.o, (engine.idle_rpm, engine.peak_power_rpm * 1.15), dt=dt)
-        car = self.car
-        height = self.hud.height or MINIMAP_LOW
         nav = self.navigation
-        route = nav.points if nav is not None else None
-        key = ("drive", self._session, round(car.x / 2), round(car.z / 2), round(car.yaw / .035),
-               round(height / 8), id(route), self.destination)
-        result = self.display.request(key, self.display.driving, car.x, car.z, car.yaw, height,
-                                      None if route is None else route[:, (0, 2)], self.destination)
-        if result is None or result[0][:2] != key[:2]:
-            return
-        _, (name, image) = result
-        self.area = name
-        self.hud.set_address(name, "", "")
-        if self._minimap_name.text != name:
-            self._minimap_name.text = name
-            ui.refit(self._minimap_caption)
-        if self.hud.disc_image.svg != image:
-            self.hud.disc_image.svg = image
+        sample = (self.car, self.o, (engine.idle_rpm, engine.peak_power_rpm * 1.15),
+                  nav.points if nav is not None else None, self.destination, self.clock.now(),
+                  getattr(self, "weather_state", None), dt)
+        if self._driving_hud is None:
+            self.area = refresh_hud(self.hud, self.display, self._minimap_name, self._minimap_caption,
+                                    self._session, *sample)
+        elif self.curtain is None:
+            if self._driving_hud.failure is not None:
+                raise RuntimeError("could not publish the driving HUD") from self._driving_hud.failure
+            self._driving_hud.request = (self._session, (self.engine.w, self.engine.h), *sample)
+            session, name = self._driving_hud.result
+            if session == self._session:
+                self.area = name
 
     def map_labels(self, width):
         cam = self.map
@@ -472,6 +497,8 @@ class FreeDriveApp(StreamApp):
     def close(self, _=None):
         if getattr(self, "_closed", False):
             return
+        if self._driving_hud is not None:
+            self._driving_hud.close()
         self.display.close()
         if self.driven is not None:
             self.driven.close()
