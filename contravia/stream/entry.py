@@ -85,6 +85,7 @@ class StreamApp:
         self._pending_descent = False
         self.contact_status = "ready"
         self.contact_version = None
+        self._coverage = None
         self.street_streamer = None
         self._street_staging = None
         self.nav_panel = self.nav_text = self.nav_cross = None
@@ -162,7 +163,6 @@ class StreamApp:
         if self.streamer is not None:
             self.streamer.close()
         self.streamer = None
-        self.forest.reset()
         if not self.layers.enabled(TERRAIN):
             if self._host_terrain:
                 self.engine.host_terrain_selector(None)
@@ -221,6 +221,12 @@ class StreamApp:
                     self._sea_cell = (a, b)
                     if not opening.is_empty or self._sea_has_opening:
                         self._show_sea(opening)
+        if self._coverage is None:
+            self._focus_coverage(x, z, height, map_scale)
+        else:
+            self._coverage.focus(x, z, height, map_scale)
+
+    def _focus_coverage(self, x, z, height, map_scale):
         if self.street_streamer is not None:
             from contravia.stream.street_map import map_style
 
@@ -258,12 +264,21 @@ class StreamApp:
             pending.follow(self.streamer, x, z, height)
 
     def _apply_layers(self, previous):
-        if any(self.layers.enabled(k) != previous[k] for k in (TERRAIN, COVER, NATURE)):
-            self._show_streamer()
+        terrain_changed = any(self.layers.enabled(k) != previous[k] for k in (TERRAIN, COVER, NATURE))
+        if terrain_changed:
+            self.forest.reset()
         if self.layers.enabled(TERRAIN) != previous[TERRAIN]:
             self._show_sea()
-        self._show_streets()
+        if self._coverage is None:
+            self._apply_coverage_layers(terrain_changed)
+        else:
+            self._coverage.change(lambda: self._apply_coverage_layers(terrain_changed))
         self._publish()
+
+    def _apply_coverage_layers(self, terrain_changed):
+        if terrain_changed:
+            self._show_streamer()
+        self._show_streets()
 
     def _node(self, level: int, a: int, b: int):
         """A node's mesh: the cover's tones and materials only while that layer is on."""
@@ -310,12 +325,25 @@ class StreamApp:
         self.layers.toggle(name)
         self._apply_layers(previous)
 
+    def _streams_settled(self):
+        return self._street_staging is None and all(
+            streamer is None or streamer.settled for streamer in (self.streamer, self.street_streamer))
+
+    def _coverage_settled(self):
+        return self._streams_settled() if self._coverage is None else self._coverage.settled
+
+    def _stream_snapshot(self):
+        drawn = self.streamer.drawn() if self.streamer is not None else set()
+        streets = self.street_streamer.visible_levels() if self.street_streamer is not None else {}
+        return drawn, streets
+
+    def _coverage_snapshot(self):
+        return self._stream_snapshot() if self._coverage is None else self._coverage.snapshot()
+
     def waiting(self) -> bool:
         """Whether the camera's nodes or trees are still building."""
         return ((self.mode == "drive" and self.contact_status != "ready")
-                or self._street_staging is not None
-                or any(s is not None and not s.settled for s in (self.streamer, self.street_streamer))
-                or bool(self.forest.waiting()))
+                or not self._coverage_settled() or bool(self.forest.waiting()))
 
     # ------------------------------------------------------------ the frame
 
@@ -332,9 +360,10 @@ class StreamApp:
             self._update_navigation()
         if self.camera_override is not None:
             self._place_camera(*self.camera_override)
-        if self.streamer is not None and self.layers.enabled(NATURE):
+        if self.layers.enabled(TERRAIN) and self.layers.enabled(NATURE):
             started = perf_counter()
-            self.forest.update(self.streamer.drawn(), self.eye)
+            drawn, _ = self._coverage_snapshot()
+            self.forest.update(drawn, self.eye)
             self.layers.cost[NATURE] = getattr(self.forest, "cost", (perf_counter() - started) * 1000)
         else:
             self.forest.update((), self.eye)
@@ -490,8 +519,7 @@ class StreamApp:
         """This frame's pose on the flight; a descent slows while the ground under it is still building."""
         f = self.flight
         end = mapview.pose(self.map) if f.dest is None and self.map is not None else None
-        ready = f.dest is None or (self._street_staging is None and
-                                  all(s is None or s.settled for s in (self.streamer, self.street_streamer)))
+        ready = f.dest is None or self._coverage_settled()
         self.flight = flight.step(f, dt, ready=ready)
         eye, target = self.flight.pose(end)
         if self._contact is None:
@@ -588,14 +616,20 @@ class StreamApp:
         self.engine.state.teleport = {"to": [x, z], "error": None}
 
     def _reset_location(self):
+        if self._coverage is None:
+            self._reset_coverage()
+        else:
+            self._coverage.change(self._reset_coverage)
+        self.forest.reset()
+        if self.navigation is not None:
+            self.navigation.clear()
+
+    def _reset_coverage(self):
         if self.streamer is not None:
             self.streamer.cancel()
         if self.street_streamer is not None:
             self.street_streamer.clear_visible()
         self._clear_street_staging()
-        self.forest.reset()
-        if self.navigation is not None:
-            self.navigation.clear()
 
     def _place_camera(self, eye, target, far: float) -> None:
         """Put the camera at a world pose, moving the engine's origin with it so float32 stays precise."""
@@ -685,16 +719,16 @@ class StreamApp:
         """Refresh the panel's lines: the mode, the frame, the nodes and each layer's state and cost."""
         if not self.overlay_on or not self.overlay:
             return
-        drawn = len(self.streamer.drawn()) if self.streamer is not None else 0
+        drawn, streets = self._coverage_snapshot()
         where = self.map if self.mode == "map" else self.car
         nature = self.forest.counts()
         height = self.map.h if self.mode == "map" else self.car.y
-        lines = [f"stream · {self.mode} · {self.fps:4.0f} fps · {drawn} nodes",
+        lines = [f"stream · {self.mode} · {self.fps:4.0f} fps · {len(drawn)} nodes",
                  f"x {where.x:9.0f}  z {where.z:9.0f}  h {height:8.0f} m",
                  f"M map · G ground · F1 this panel · 1-{len(self.layers.names)} layers",
                  f"{nature['trees']} árboles · {nature['mangroves']} mangles · {nature['grass']} matas",
                  f"LOD {' / '.join(map(str, nature['lod']))} · {nature['leaves']} grupos de hojas · {nature['waiting']} pendientes",
-                 f"{sum(self.street_streamer.visible_levels().values()) if self.street_streamer else 0} street nodes",
+                 f"{sum(streets.values())} street nodes",
                  self.contact_status if self.contact_status != "ready" else "layers"]
         for number, row in enumerate(self.layers.state(), 1):
             lines.append(f"  {number} {row['name']:<10} {'on ' if row['on'] else 'off'} {row['ms']:6.2f} ms")
@@ -703,11 +737,10 @@ class StreamApp:
 
     def _publish(self) -> None:
         """What an agent or a bench asks the running app: where it is, what it draws, which layers are on."""
-        drawn = self.streamer.drawn() if self.streamer is not None else set()
+        drawn, street_levels = self._coverage_snapshot()
         by_level: dict[int, int] = {}
         for level, _a, _b in drawn:
             by_level[level] = by_level.get(level, 0) + 1
-        street_levels = self.street_streamer.visible_levels() if self.street_streamer is not None else {}
         self.engine.state.stream = {
             "mode": self.mode, "x": round(self.car.x, 2), "z": round(self.car.z, 2),
             "y": round(self.car.y, 2), "speed": round(self.car.speed, 2), "fps": round(self.fps, 1),
@@ -729,6 +762,8 @@ class StreamApp:
         if getattr(self, "_closed", False):
             return
         self._closed = True
+        if self._coverage is not None:
+            self._coverage.close()
         if self.sea is not None:
             self.sea.destroy()
             self.sea = None

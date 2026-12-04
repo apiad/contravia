@@ -225,6 +225,11 @@ class FreeDriveApp(StreamApp):
             from contravia.stream.forest import ForestPublisher
 
             self.forest = ForestPublisher(self.forest)
+        if self._host_terrain and self.engine._desktop_ran and hasattr(self.engine, "manage_stream_producer"):
+            from contravia.stream.coverage import CoverageProducer
+
+            self._coverage = CoverageProducer(self)
+            self.engine.manage_stream_producer(self._coverage.close)
         from contravia.stream.materials import upload_ground_tiles
 
         upload_ground_tiles(self.engine, self.material.baked)
