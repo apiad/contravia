@@ -94,10 +94,16 @@ class StreamApp:
         self.material = ground_material(engine)
         self.streamer = None
         self.sea = None
+        self._native_sea = None
         self._sea_cell = None
         self._sea_has_opening = False
         self._show_streamer()
-        self._show_sea()
+        if desktop_feedback is None:
+            self._show_sea()
+        elif self.layers.enabled(TERRAIN):
+            from contravia.stream.sea import SeaStream
+
+            self._native_sea = SeaStream(engine, self.material, self.terrain.centre, self._sea_warmup, SEA_OPENING_CELL)
         self._show_streets()
         # the car: the game's own model and handling, on the terrain as its ground
         self.model = build_car(CarParams())
@@ -154,6 +160,8 @@ class StreamApp:
 
         upload_ground_tiles(self.engine, self.material.baked)
         self.forest = ForestPublisher(self.forest)
+        if self._native_sea is not None:
+            self._native_sea.start()
         self._coverage = CoverageProducer(self, feedback)
         self.engine.manage_stream_producer(self.forest.close)
         self.engine.manage_stream_producer(self._coverage.close)
@@ -240,6 +248,8 @@ class StreamApp:
             self._coverage.focus(x, z, height, map_scale)
 
     def _focus_coverage(self, x, z, height, map_scale, view=None):
+        if self._native_sea is not None:
+            self._native_sea.focus(x, z)
         if self.street_streamer is not None:
             from contravia.stream.street_map import map_style
 
@@ -777,6 +787,8 @@ class StreamApp:
         self._closed = True
         if self._coverage is not None:
             self._coverage.close()
+        if self._native_sea is not None:
+            self._native_sea.close()
         if self.sea is not None:
             self.sea.destroy()
             self.sea = None
