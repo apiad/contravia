@@ -1433,9 +1433,11 @@ class Menu:
     screen_types = SCREENS
 
     def __init__(self, engine, game, free: FreeDrive, options: Options, screen: str | None = "main",
-                 *, register_update: bool = True):
+                 *, register_update: bool = True, hosted: bool = False):
         self.engine, self.game, self.free, self.options = engine, game, free, options
         self.screens, self.current, self.current_before, self._size = {}, None, None, None
+        self.presentation_panels = [] if hosted else engine.gui
+        self.presentation_size = None
         # The Garaje: what is driven (None: the sedan the game starts with), what the Taller edits, what the
         # game shows now and what it should show, and the player's saved designs.
         self.builder = garage.Builder()
@@ -1453,9 +1455,10 @@ class Menu:
         if screen:
             game.to_menu()
         engine.on("startup")(self._startup)
-        engine.on("map")(self._map_event)
-        if register_update:
-            engine.system(self.update)
+        if not hosted:
+            engine.on("map")(self._map_event)
+            if register_update:
+                engine.system(self.update)
 
     def _map_event(self, p: dict) -> None:
         """Open the map (over the pause when driving) with its camera over (x, z) or (lat, lon), h metres up
@@ -1483,13 +1486,14 @@ class Menu:
 
     def width(self) -> float:
         """The window's width in UI pixels."""
-        return ui.DESIGN_H * self.engine.w / max(self.engine.h, 1)
+        w, h = self.presentation_size or (self.engine.w, self.engine.h)
+        return ui.DESIGN_H * w / max(h, 1)
 
     def show(self, name: str | None) -> None:
         """Take the current screen off and put `name` on; None leaves no menu."""
         if name == "card" and getattr(self.game, "sound", None) is not None:
             self.game.sound.ui("card")
-        g = self.engine.gui
+        g = self.presentation_panels
         if self.current is not None:
             for p in self.screens[self.current].panels:
                 g.remove(p)
@@ -1499,7 +1503,7 @@ class Menu:
         screen = self.screens.get(name) or self.screen_types[name](self)
         self.screens[name] = screen
         screen.build(self.width())
-        self._size = (self.engine.w, self.engine.h)
+        self._size = self.presentation_size or (self.engine.w, self.engine.h)
         for p in screen.panels:
             g.append(p if p.anchor != "top-left" and not any(hasattr(c, "children") for c in p.children)
                      else ui.fit(p))
