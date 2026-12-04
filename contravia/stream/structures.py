@@ -84,7 +84,7 @@ def _tunnel_liner(contours, floor, ceiling, wall_spans, portal_a, portal_b):
             retain_wall = wall_spans[station, strip]
             floor_cell = [1, int(retain_wall), 1]
             wall_cell = [1, 1, 1] if retain_wall else None
-            roof_cell = [2 if strip == 1 else 1, 1, 1]
+            roof_cell = [1 if retain_wall else 2, 1, 1]
             cells.extend((floor_cell, wall_cell, roof_cell) * 2)
     vertices, faces, materials = contour_prism_shell(
         plan.tolist(), triangles, 4, heights.ravel().tolist(), cells)

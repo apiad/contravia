@@ -94,6 +94,8 @@ def test_native_liner_leaves_a_shared_cut_open_without_removing_the_roof():
     assert np.any(vertical & np.isclose(triangles[:, :, 2], 3).all(axis=1))
     assert not np.any(vertical & np.isclose(triangles[:, :, 2], -3).all(axis=1))
     assert _hits(roof, (6, 0))[0] == pytest.approx(4.6)
+    assert _hits(roof, (6, -3.2))[0] == pytest.approx(4.6)
+    assert len(_hits(roof, (6, 3.2))) == 0
 
 
 def test_shared_ramp_foundation_covers_the_gap_between_road_bands():
