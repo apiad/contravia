@@ -168,6 +168,7 @@ class FreeDriveApp(StreamApp):
         self.family, self.photo, self.area, self.km = "moderno", None, "", 0.0
         self.in_drive = False
         self._land_car = False
+        self._pending_descent = False
         self.display = StreetDisplay(self.graph)
         self._display_result = None
         self._labels_key, self._labels = None, []
@@ -235,10 +236,11 @@ class FreeDriveApp(StreamApp):
                 self.gps_clear()
                 self._clear_location_hud()
                 self._fly_down(start=(self.eye.copy(), self.target.copy()))
-                self.resume()
+                if not self._pending_descent:
+                    self.resume()
             else:
                 self.menu.chosen = self.menu.free["vehicle"].value
-                self.mode, self.flight = "menu", None
+                self.flight = None
                 self.start(self.menu.free.start(), self.menu.chosen, from_map=True)
             return True
         if inp.just_pressed("p"):
@@ -282,6 +284,7 @@ class FreeDriveApp(StreamApp):
         self.driver = Driver()
 
     def to_menu(self):
+        self._pending_descent = False
         self.mode, self.map, self.photo, self.in_drive = "menu", None, None, False
         self.clock.pause()
         self.gps_clear()
@@ -319,14 +322,14 @@ class FreeDriveApp(StreamApp):
     def set_vehicle(self, vehicle, palette=None, family=None):
         from manifoldx.modeling.assets.car import spawn_car
 
-        for handles in self.handles.values():
+        for handles in (self.handles or {}).values():
             for h in handles:
                 h.destroy()
         self.model, self.family = vehicle, family or self.family
         self.handles = spawn_car(self.engine, vehicle, palette=palette)
         car = self.car
-        self.driven = Driven(handling.spec_for(vehicle.params, self.family),
-                             CarState(car.x, car.z, car.yaw, 0.0, car.y), self.surface)
+        self.spec = handling.spec_for(vehicle.params, self.family)
+        self.driven = Driven(self.spec, CarState(car.x, car.z, car.yaw, 0.0, car.y), self.surface)
         self._place_car(car.x, car.z, car.yaw, car.y, reset=False)
 
     def _finish_start(self):
@@ -345,7 +348,8 @@ class FreeDriveApp(StreamApp):
             self._place_car(float(x), float(z), math.atan2(dz, dx))
         self.km = 0.0
         self.clock.set(parse_at(setup["when"]), setup["warp"])
-        self.mode, self.in_drive, self.pending = "drive", True, None
+        self.mode = "map" if self._pending_descent else "drive"
+        self.in_drive, self.pending = True, None
         self.rig = None
         self.driver = Driver()
         self.hud.height = None
@@ -358,6 +362,10 @@ class FreeDriveApp(StreamApp):
         self.hud.disc_image.svg = EMPTY_MAP
 
     def _step_view(self, dt):
+        if self._pending_descent:
+            self._fly_down(start=(self.eye.copy(), self.target.copy()))
+            if not self._pending_descent:
+                self.resume()
         if self.flight is not None and self.map is None:
             self._flight_frame(dt, move_car=self._land_car)
             return
@@ -398,7 +406,10 @@ class FreeDriveApp(StreamApp):
                 self._curtain_panel.show(1.0)
 
     def _still_view(self):
-        self.rig, eye, target = chase(None, self.car, 0.0, self.surface)
+        if not self._complete_pending_place():
+            return
+        surface = self._resident(self.car.x, self.car.z, self.car.yaw)
+        self.rig, eye, target = chase(None, self.car, 0.0, surface)
         self._place_camera(eye, target, FAR_DRIVE)
         self.engine.camera.vertical_scale = 1.0
         self._focus(self.car.x, self.car.z, self.car.y)
@@ -414,7 +425,7 @@ class FreeDriveApp(StreamApp):
 
     def _update_hud(self, dt):
         self.hud.set_time(self.clock.now(), getattr(self, "weather_state", None))
-        engine = self.driven.spec.engine
+        engine = self.spec.engine
         self.hud.update(self.car, self.o, (engine.idle_rpm, engine.peak_power_rpm * 1.15), dt=dt)
         car = self.car
         height = self.hud.height or MINIMAP_LOW

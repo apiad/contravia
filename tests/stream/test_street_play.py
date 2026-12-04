@@ -218,8 +218,52 @@ def test_existing_pack_starts_without_a_street_sidecar(island):
     try:
         assert app.surface is app.terrain
         assert app.street_streamer is None and app.navigation is None
+        assert app.driven is None
+        until(lambda: app.frame(None, 1 / 60), lambda: app.contact_status == "ready")
         assert app.car.y == pytest.approx(20, abs=0.1)
     finally:
+        app.close()
+        engine.close()
+
+
+def test_cold_contact_does_not_wait_or_place_at_a_cancelled_destination(island, monkeypatch):
+    from threading import Event
+
+    import manifoldx as mx
+    from manifoldx import resources
+
+    if not hasattr(resources, "SURFACE_WATER"):
+        pytest.skip("requires the streaming engine with the native water material")
+
+    from contravia.stream.contact import ContactWorker
+    from contravia.stream.entry import StreamApp
+
+    entered, release = Event(), Event()
+    build = ContactWorker._build
+
+    def blocked(worker, *key):
+        entered.set()
+        assert release.wait(5)
+        return build(worker, *key)
+
+    monkeypatch.setattr(ContactWorker, "_build", blocked)
+    engine = mx.Engine("contact readiness", width=160, height=90)
+    app = StreamApp(engine, island, at=(1150, 1300), layers="none")
+    try:
+        assert entered.wait(5)
+        engine.input._record_key_down("w", ())
+        for x in (35000, 1250):
+            app._teleport_event({"x": x, "z": 1300})
+            app.frame(None, 1 / 60)
+            assert app.contact_status == "loading contact"
+            assert app.driven is None
+        release.set()
+        until(lambda: app.frame(None, 1 / 60), lambda: app.contact_status == "ready")
+        assert app.car.x == pytest.approx(1250, abs=0.1)
+        assert app.car.y == pytest.approx(20, abs=0.1)
+        assert engine.state.teleport["to"] == [1250, 1300]
+    finally:
+        release.set()
         app.close()
         engine.close()
 

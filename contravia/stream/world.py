@@ -105,7 +105,7 @@ class Terrain:
         """The ground at (x, z) in metres, bilinear from the finest level; 0 outside the island."""
         return self._sample(0, x, z)
 
-    def _sample(self, level: int, x, z) -> np.ndarray:
+    def _sample(self, level: int, x, z, *, resident=None) -> np.ndarray:
         """Bilinear heights at world positions, from one level of the pyramid."""
         x = np.asarray(x, float)
         z = np.asarray(z, float)
@@ -116,10 +116,13 @@ class Terrain:
         inside = (u >= 0) & (u <= cols - 1) & (v >= 0) & (v <= rows - 1)
         u = np.clip(u, 0.0, cols - 1.0)
         v = np.clip(v, 0.0, rows - 1.0)
-        r0, c0 = math.floor(v.min()), math.floor(u.min())
-        r1 = min(rows, math.floor(v.max()) + 2)
-        c1 = min(cols, math.floor(u.max()) + 2)
-        window = self.store.window(level, r0, c0, r1, c1).astype(np.float32) / 10.0
+        if resident is None:
+            r0, c0 = math.floor(v.min()), math.floor(u.min())
+            r1 = min(rows, math.floor(v.max()) + 2)
+            c1 = min(cols, math.floor(u.max()) + 2)
+            window = self.store.window(level, r0, c0, r1, c1).astype(np.float32) / 10.0
+        else:
+            r0, c0, window = resident
         i0 = np.clip(np.floor(v).astype(int) - r0, 0, window.shape[0] - 1)
         j0 = np.clip(np.floor(u).astype(int) - c0, 0, window.shape[1] - 1)
         i1 = np.minimum(i0 + 1, window.shape[0] - 1)
