@@ -49,6 +49,7 @@ const TURN_RIGHT: u64 = 1 << 13;
 const TELEPORT: u64 = 1 << 14;
 const ROUTE: u64 = 0b11 << 15;
 const CLEAR_ROUTE: u64 = 0b11 << 17;
+const RIGHT_CAR: u64 = 1 << 21;
 const REQUEST_ROUTE: u32 = 1;
 const REMOVE_ROUTE: u32 = 2;
 const START_FROM_MAP: u32 = 5;
@@ -294,7 +295,7 @@ impl Policy {
         let chase = self.chase.step(&input);
         if self.relocation.is_some() && input.relocation_complete == self.relocation_serial {
             self.relocation = None;
-            if let Some(view) = self.view.as_mut() {
+            if let Some(view) = self.view.as_mut().filter(|view| view.map.is_some()) {
                 view.close(chase);
             }
         }
@@ -333,6 +334,18 @@ impl Policy {
             .view
             .as_ref()
             .is_some_and(|view| view.map.is_some() || view.flight.is_some());
+        if self.relocation.is_none()
+            && self.driver.driving
+            && !suspended
+            && input.vehicle_present != 0
+            && input.pressed & RIGHT_CAR != 0
+        {
+            let [x, _, z] = input.vehicle_position;
+            let [qx, qy, qz, qw] = input.vehicle_rotation;
+            let yaw = (2.0 * (qx * qz - qw * qy)).atan2(1.0 - 2.0 * (qy * qy + qz * qz));
+            self.relocation_serial += 1;
+            self.relocation = Some([x, z, input.vehicle_ground_height, yaw]);
+        }
         let mut output = if suspended {
             FrameOutput::default()
         } else {
@@ -562,6 +575,42 @@ mod tests {
         assert_eq!(
             (descending.relocate, descending.drive, descending.set_camera),
             (0, 0, 1)
+        );
+    }
+
+    #[test]
+    fn righting_the_car_preserves_the_deck_height_and_chase_view() {
+        let mut policy = Policy {
+            driver: Driver::new(true),
+            view: None,
+            chase: camera::Chase::default(),
+            actions: Actions::default(),
+            menu: None,
+            orbit_yaw: None,
+            relocation_serial: 0,
+            relocation: None,
+            pages: None,
+            map_page: None,
+        };
+        let mut input = FrameInput {
+            pressed: RIGHT_CAR,
+            vehicle_present: 1,
+            vehicle_position: [4.0, 9.0, 8.0],
+            vehicle_rotation: [0.0, 0.0, 0.0, 1.0],
+            vehicle_ground_height: 7.0,
+            ..FrameInput::default()
+        };
+        let righted = policy.step(&input);
+        assert_eq!(righted.relocate, 1);
+        assert_eq!(righted.relocation, [4.0, 8.0, 7.0, 0.0]);
+        assert_eq!(righted.view_tag, DRIVE_VIEW);
+        assert_eq!(righted.action_id, 0);
+        input.pressed = 0;
+        input.relocation_complete = 1;
+        let resumed = policy.step(&input);
+        assert_eq!(
+            (resumed.drive, resumed.relocate, resumed.view_tag),
+            (1, 0, DRIVE_VIEW)
         );
     }
 
