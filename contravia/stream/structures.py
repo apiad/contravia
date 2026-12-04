@@ -64,6 +64,46 @@ def _height_on_triangles(plan, elevations, xy):
     return elevations[:, 0] + np.sum((elevations[:, 1:] - elevations[:, :1]) * weights, axis=1)
 
 
+def _tunnel_liner(contours, floor, ceiling, portal_a, portal_b):
+    """Use one occupied section around an empty bore on the packed contours."""
+    from manifoldx._core_native import contour_prism_shell
+
+    stations = len(contours)
+    origin = contours[0, 0]
+    plan = (contours - origin).reshape(-1, 2)
+    ceiling = np.broadcast_to(ceiling[:, None], floor.shape)
+    heights = np.stack((floor - rules.DECK, floor, ceiling, ceiling + rules.WALL), axis=-1)
+    triangles = []
+    cells = []
+    for station in range(stations - 1):
+        for strip in range(3):
+            a = station * 4 + strip
+            triangles.extend(([a, a + 4, a + 5], [a, a + 5, a + 1]))
+            # Surface 0 is the visible road deck, drawn by the street mesh.
+            # Surface 2 is the ceiling used by camera and contact queries.
+            floor_cell = [1, 0 if strip == 1 else 1, 1]
+            wall_cell = None if strip == 1 else [1, 1, 1]
+            roof_cell = [2 if strip == 1 else 1, 1, 1]
+            cells.extend((floor_cell, wall_cell, roof_cell) * 2)
+    vertices, faces, materials = contour_prism_shell(
+        plan.tolist(), triangles, 4, heights.ravel().tolist(), cells)
+    ids = np.asarray(faces)
+    materials = np.asarray(materials)
+    # The next ref supplies the continuation through an internal mouth.
+    stations_of_vertices = ids // 16
+    keep = materials != 0
+    if not portal_a:
+        keep &= ~(stations_of_vertices == 0).all(axis=1)
+    if not portal_b:
+        keep &= ~(stations_of_vertices == stations - 1).all(axis=1)
+    face_points = np.asarray(vertices)[ids[keep]] + [origin[0], 0, origin[1]]
+    ceiling_faces = face_points[materials[keep] == 2]
+    return (
+        (face_points[materials[keep] == 1], rules.CONCRETE_COLOR, True),
+        (ceiling_faces, rules.UNDERSIDE_COLOR, True),
+    ), ceiling_faces
+
+
 class Structures:
     """Share complete profiles between road, shells, openings and contact queries."""
 
@@ -197,17 +237,28 @@ class Structures:
         roof_l, roof_r = _xyz(left, roof_y), _xyz(right, roof_y)
         top_l, top_r = _xyz(outer_l, roof_y + rules.WALL), _xyz(outer_r, roof_y + rules.WALL)
         roof = _sweep(roof_l, roof_r)
-        parts.append((roof, rules.UNDERSIDE_COLOR))
-        parts.append((_sweep(top_l, top_r), rules.CONCRETE_COLOR))
+        native = surface._packed
+        if native:
+            liner, roof = _tunnel_liner(
+                np.stack((outer_l, left, right, outer_r), axis=1),
+                np.stack((ly, ly, ry, ry), axis=1),
+                roof_y,
+                portal_a,
+                portal_b,
+            )
+            parts = list(liner)
+        else:
+            parts.extend(((roof, rules.UNDERSIDE_COLOR), (_sweep(top_l, top_r), rules.CONCRETE_COLOR)))
         sides_retained = []
-        for side, bottom, ceiling, outer, top in ((left, bottom_l, roof_l, outer_l, top_l),
-                                                  (right, bottom_r, roof_r, outer_r, top_r)):
-            outer_bottom = _xyz(outer, bottom[:, 1])
-            keep = (self._clear_side(ref, side, bottom[:, 1], ceiling[:, 1], open_cut=True)
-                    & self._clear_side(ref, outer, bottom[:, 1], top[:, 1], open_cut=True))
-            sides_retained.append(keep)
-            for a, b in ((bottom, ceiling), (top, outer_bottom)):
-                parts.append((_sweep(a, b).reshape(-1, 2, 3, 3)[keep].reshape(-1, 3, 3), rules.CONCRETE_COLOR))
+        if not native:
+            for side, bottom, ceiling, outer, top in ((left, bottom_l, roof_l, outer_l, top_l),
+                                                       (right, bottom_r, roof_r, outer_r, top_r)):
+                outer_bottom = _xyz(outer, bottom[:, 1])
+                keep = (self._clear_side(ref, side, bottom[:, 1], ceiling[:, 1], open_cut=True)
+                        & self._clear_side(ref, outer, bottom[:, 1], top[:, 1], open_cut=True))
+                sides_retained.append(keep)
+                for a, b in ((bottom, ceiling), (top, outer_bottom)):
+                    parts.append((_sweep(a, b).reshape(-1, 2, 3, 3)[keep].reshape(-1, 3, 3), rules.CONCRETE_COLOR))
         gl, gr = surface.grade_at(outer_l), surface.grade_at(outer_r)
         cuts, water_cuts = [], []
         portals = [(i, a, b) for present, i, a, b in ((portal_a, 0, 0, transition_a),
@@ -218,6 +269,8 @@ class Structures:
                 parts.extend(faces)
                 cuts.extend(opening)
                 water_cuts.extend(water)
+            if native:
+                continue  # the liner already closes its thickness around the opening
             # The façade closes the wall and roof thickness around the opening.
             l, r = top_l[i].copy(), top_r[i].copy()
             l[1] = max(l[1], gl[i] + rules.COPING)
@@ -461,7 +514,7 @@ def clip_sections(structures, bounds, level):
     triangles, colors = [], []
     parts = [part for ref in structures.refs(bounds, level) for part in structures.parts(ref)[0]]
     parts.extend(part for ref in structures.approaches(bounds, level) for part in structures.approach(ref)[0])
-    for faces, color in parts:
+    for faces, color, *oriented in parts:
         low, high = faces.min(axis=1), faces.max(axis=1)
         keep = (high[:, 0] >= x) & (high[:, 2] >= z) & (low[:, 0] < u) & (low[:, 2] < v)
         for face in faces[keep]:
@@ -478,8 +531,11 @@ def clip_sections(structures, bounds, level):
             for i in range(1, len(polygon) - 1):
                 a, b, c = polygon[0], polygon[i], polygon[i + 1]
                 if np.linalg.norm(np.cross(b - a, c - a)) > 1e-8:
-                    triangles.extend(((a, b, c), (a, c, b)))
-                    colors.extend((color, color))
+                    triangles.append((a, b, c))
+                    colors.append(color)
+                    if not oriented:
+                        triangles.append((a, c, b))
+                        colors.append(color)
     return np.asarray(triangles).reshape(-1, 3, 3), np.asarray(colors).reshape(-1, 3)
 
 
