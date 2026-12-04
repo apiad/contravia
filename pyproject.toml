@@ -29,11 +29,13 @@ euterpe = { git = "https://github.com/gia-uh/euterpe", rev = "8c9b8f39428aa4d0e6
 scriptorium = { git = "https://github.com/apiad/scriptorium", rev = "v0.14.0" }
 
 [build-system]
-requires = ["hatchling"]
-build-backend = "hatchling.build"
+requires = ["maturin>=1.11,<2"]
+build-backend = "maturin"
 
-[tool.hatch.build.targets.wheel]
-packages = ["contravia"]
+[tool.maturin]
+python-source = "."
+module-name = "contravia._contravia_frame"
+manifest-path = "contravia/native/Cargo.toml"
 
 [tool.ruff]
 line-length = 110
