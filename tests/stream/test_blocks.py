@@ -139,7 +139,10 @@ def test_tile_faces_are_computed_once_and_cached():
     assert surface.blocks.computes == 1
     second = surface.blocks.at(0, 2, 2)
     assert surface.blocks.computes == 1
-    assert first is second and first
+    assert first and first[0] is second[0]
+    assert surface.blocks.at(0, 3, 2)[0] is first[0]
+    assert surface.blocks.at(1, 1, 1)[0] is first[0]
+    assert surface.blocks.computes == 1
 
 
 def test_block_floor_trims_the_rendered_top_across_tiles(monkeypatch):

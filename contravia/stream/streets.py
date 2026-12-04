@@ -6,7 +6,7 @@ from collections import defaultdict
 from functools import lru_cache
 from itertools import pairwise
 from math import atan2, ceil, floor, isfinite, pi, tan
-from threading import Event, Thread
+from threading import Event, Lock, Thread
 
 import numpy as np
 import shapely
@@ -197,7 +197,8 @@ class StreetSurface(StreetContact):
         self._junction = lru_cache(maxsize=512)(self._make_junction)
         self._height_tile = lru_cache(maxsize=64)(self._build_height_tile)
         self._walk_profiles = graph.sidewalk_profiles() if self._packed else b""
-        self._top = lru_cache(maxsize=32)(self._top)
+        self._cached_top = lru_cache(maxsize=64)(self._build_top)
+        self._top_locks = tuple(Lock() for _ in range(32))
         self._blocks = BlockFaces(self)
         self.structures = Structures(self)
 
@@ -602,7 +603,11 @@ class StreetSurface(StreetContact):
         return self._blocks
 
     def _top(self, level, a, b):
-        """Share rendered road and sidewalk tops between terrain and street workers."""
+        """Share each rendered top even when the floor and street builders miss together."""
+        with self._top_locks[hash((level, a, b)) % len(self._top_locks)]:
+            return self._cached_top(level, a, b)
+
+    def _build_top(self, level, a, b):
         x, z, side = self.terrain.node_box(level, a, b)
         bounds = (x, z, x + side, z + side)
         fill = [] if structures and self._packed else None
