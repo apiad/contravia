@@ -14,7 +14,14 @@ for a 200 m x 200 m window; the images are review evidence, not a rendered layer
 The seam image draws the left request in blue and the right one in red; faces both requests return are
 filled green and labelled with the shared identifier. The white line is the tile border.
 
-For the same windows the union of ground-level road triangles overlaps the faces by at most 0.4 m² in
-total (shared-edge rounding), with no double ownership and no invalid face. The #196 sidewalk audit is
-unchanged: 2.2 m land-facing and 0 m median-facing on Paseo, zero sidewalk at Tapaste and A1, 30.263 m
+The maximum overlap with ground-road triangles for one face is 0.32 m² at Línea y G,
+0.38 m² in Colón (Matanzas) and 0.33 m² in Santa Clara. Summed over the faces, the corresponding
+overlaps are 1.47, 1.58 and 1.52 m². All measured faces are valid and none double-own area.
+
+A separate 200 m × 200 m query at the Cementerio de Colón in Havana (−3702.31, 1373.43)
+returns 21 complete faces totalling 55,120.9 m². The maximum measured ground-road overlap
+per face is 0.22 m² and the total is 2.21 m², with no invalid or double-owned face.
+The city of Colón in the overlay above is a separate site.
+
+The sidewalk audit still measures 2.2 m land-facing and 0 m median-facing on Paseo, zero sidewalk at Tapaste and A1, 30.263 m
 shared across the sidewalk seam with a 1.8 x 10⁻⁸ m mismatch.
