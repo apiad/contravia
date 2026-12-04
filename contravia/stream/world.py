@@ -226,7 +226,7 @@ class Terrain:
                         y11 + (1 - tx) * (y10 - y11) + (1 - tz) * (y01 - y11))
 
     def mesh(self, level: int, a: int, b: int, cover: bool = True, *, nature: bool = False,
-             scatter_clear=None, structures=None) -> MeshData | None:
+             scatter_clear=None, structures=None, block_floor=None) -> MeshData | None:
         """The node's mesh relative to its corner: a bilinear grid, its normals, and a dropped apron.
 
         With cover off the ground is the game's flat grey, same heights, the way the layer switch promises;
@@ -348,6 +348,16 @@ class Terrain:
                 channels, faces = cut_ground(opening, channels, faces)
                 positions, normals, colors, surf = (channels[k] for k in ("positions", "normals", "colors", "surfaces"))
                 weights = channels.get("weights")
+
+        if block_floor is not None and not block_floor.is_empty:
+            from contravia.stream.structures import cut_ground
+
+            channels = dict(positions=positions, normals=normals, colors=colors, surfaces=surf)
+            if weights is not None:
+                channels["weights"] = weights
+            channels, faces = cut_ground(block_floor, channels, faces, floor_color=(0.44, 0.41, 0.36))
+            positions, normals, colors, surf = (channels[k] for k in ("positions", "normals", "colors", "surfaces"))
+            weights = channels.get("weights")
 
         if nature and field is not None:
             from contravia.mesh import MeshBuilder

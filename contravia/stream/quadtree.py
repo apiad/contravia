@@ -16,6 +16,24 @@ class TerrainStreamer(QuadStreamer):
     _street_progress = None
     _street_blocked = False
 
+    def __init__(self, *args, floor_worker=None, floor_build=None, **kwargs):
+        super().__init__(*args, **kwargs)
+        self._floors = None
+        if floor_worker is not None and self._native is not None:
+            from contravia.stream.block_floor_stream import FloorUpgrades
+
+            self._floors = FloorUpgrades(self, floor_worker, floor_build)
+
+    def cancel(self):
+        if self._floors is not None:
+            self._floors.cancel()
+        super().cancel()
+
+    def close(self):
+        if self._floors is not None:
+            self._floors.cancel()
+        super().close()
+
     def _ancestor_set(self, nodes):
         """Find the ancestors of a cut, walking each shared branch only once."""
         ancestors = set()
@@ -35,6 +53,8 @@ class TerrainStreamer(QuadStreamer):
             self._quiet = False
         self._streets, self._street_progress = streets, progress
         super().focus(x, z, height, view=view)
+        if self._floors is not None:
+            self._floors.focus()
 
     def _plan(self, selected, x, z, height, *, visible_only=False):
         # Keep the final local tile warm while the visible cut refines through
@@ -223,6 +243,8 @@ class StreetStreamer(QuadStreamer):
             return super()._plan(selected, x, z, height, **options)
         if visible_only:
             visible = self._drawn.keys() - self._results.keys()
+            if self._native_crossfade and self._show_cut and not self._terrain_cut <= visible:
+                return visible - self._fade_staged, [], []
             return (visible & self._terrain_cut if self._show_cut else set()), [], []
         show, wanted = set(), []
         for node in selected:
@@ -244,13 +266,15 @@ class StreetStreamer(QuadStreamer):
     def clear_visible(self):
         """Cancel queued work and remove old entities immediately after a teleport."""
         self.cancel()
+        self._cancel_native_fade()
         for node in tuple(self._drawn):
             self._undraw(node)
 
     def visible_levels(self):
         """Count the visible meshes, excluding cells with no streets."""
         levels = {}
-        for (level, _, _), handle in self._drawn.items():
-            if handle is not None:
+        for node in self.drawn():
+            level, _, _ = node
+            if self._drawn[node] is not None:
                 levels[level] = levels.get(level, 0) + 1
         return levels

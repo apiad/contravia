@@ -6,13 +6,14 @@ from collections import defaultdict
 from functools import lru_cache
 from itertools import pairwise
 from math import atan2, ceil, floor, isfinite, pi, tan
-from threading import Event, Thread
+from threading import Event, Lock, Thread
 
 import numpy as np
 import shapely
 from manifoldx.streaming import MeshData
 
 from contravia.stream import sidewalk_profile, sidewalks
+from contravia.stream.blocks import BlockFaces
 from contravia.stream.street_section import (
     KERB, MEDIAN, PAVEMENT, REACH, Band, packed_section, section,
 )
@@ -196,6 +197,10 @@ class StreetSurface(StreetContact):
         self._junction = lru_cache(maxsize=512)(self._make_junction)
         self._height_tile = lru_cache(maxsize=64)(self._build_height_tile)
         self._walk_profiles = graph.sidewalk_profiles() if self._packed else b""
+        self._cached_top = lru_cache(maxsize=64)(self._build_top)
+        self._top_locks = tuple(Lock() for _ in range(32))
+        self._blocks = BlockFaces(self)
+        self.block_floor = lru_cache(maxsize=128)(self.block_floor)
         self.structures = Structures(self)
 
     def _layer(self, ref):
@@ -573,8 +578,17 @@ class StreetSurface(StreetContact):
             colors.extend([color] * len(xz))
         return (np.concatenate(triangles), np.asarray(colors)) if triangles else (None, None)
 
-    def mesh(self, level, a, b, *, structures=True):
-        """Return triangles with node-local x/z and absolute y."""
+    @property
+    def blocks(self) -> BlockFaces:
+        """The cached block-face builder; its work belongs to a tile builder, never to a frame."""
+        return self._blocks
+
+    def _top(self, level, a, b):
+        """Share each rendered top even when the floor and street builders miss together."""
+        with self._top_locks[hash((level, a, b)) % len(self._top_locks)]:
+            return self._cached_top(level, a, b)
+
+    def _build_top(self, level, a, b):
         x, z, side = self.terrain.node_box(level, a, b)
         triangles, colors = self._triangles((x, z, x + side, z + side), level)
         if self._packed and level <= 1:
@@ -582,6 +596,29 @@ class StreetSurface(StreetContact):
             if pavement is not None:
                 triangles = np.concatenate((triangles, pavement))
                 colors = np.concatenate((colors, paint))
+        return triangles, colors
+
+    def block_floor(self, level, a, b):
+        """Return the tile-local block footprint clear of the rendered street top."""
+        if level > 1:
+            return shapely.Polygon()
+        faces = self.blocks.at(level, a, b)
+        if not faces:
+            return shapely.Polygon()
+        x, z, side = self.terrain.node_box(level, a, b)
+        block = shapely.union_all([face.polygon for face in faces])
+        block = block.intersection(shapely.box(x, z, x + side, z + side))
+        triangles, _ = self._top(level, a, b)
+        road = shapely.polygons(triangles[..., [0, 2]])
+        road = road[shapely.relate_pattern(road, block, "2********")]
+        floor = block.difference(shapely.union_all(road))
+        return shapely.transform(floor, lambda xz: xz - [x, z])
+
+    def mesh(self, level, a, b, *, structures=True):
+        """Return triangles with node-local x/z and absolute y."""
+        x, z, side = self.terrain.node_box(level, a, b)
+        triangles, colors = self._top(level, a, b)
+        triangles = triangles.copy()
         if not len(triangles) and not structures:
             return None
         normals = np.cross(triangles[:, 1] - triangles[:, 0], triangles[:, 2] - triangles[:, 0])
@@ -676,6 +713,17 @@ class StreetSurface(StreetContact):
         boundaries. Mouths describe where the ring meets another packed piece.
         A compound boundary is emitted only by its owner.
         """
+        return self._junction_boundary(node_id, ground_mouths=True)
+
+    def block_junction_boundary(self, node_id):
+        """Return a ground or tunnel node's ring, never a bridge deck's.
+
+        A tunnel entry cuts the ground, so its ring bounds land; a bridge deck stands over land and
+        must not close or cut it. The ring itself is road either way.
+        """
+        return self._junction_boundary(node_id, ground_mouths=False)
+
+    def _junction_boundary(self, node_id, *, ground_mouths: bool):
         if not self._packed:
             raise ValueError("Junction boundaries require a normalized street pack")
         node = self.graph.nodes[node_id]
@@ -685,6 +733,8 @@ class StreetSurface(StreetContact):
         junction = node.get("junction")
         if not junction:
             return None
+        if not ground_mouths and self._node_layer(node_id) > 0:
+            return None
         compound = node.get("compound")
         if compound:
             exterior = [(ident, row) for ident, ref in compound["external_mouths"]
@@ -693,7 +743,7 @@ class StreetSurface(StreetContact):
         else:
             exterior = [(node_id, mouth) for mouth in junction["mouths"]]
             packed_rings = junction["boundaries"]
-        if any(self._layer(row[0]) for _, row in exterior):
+        if ground_mouths and any(self._layer(row[0]) for _, row in exterior):
             return None
 
         refs = {row[0] for _, row in exterior}

@@ -394,8 +394,8 @@ def clip_sections(structures, bounds, level):
     return np.asarray(triangles).reshape(-1, 3, 3), np.asarray(colors).reshape(-1, 3)
 
 
-def cut_ground(opening, channels, faces):
-    """Subtract the opening from terrain faces and interpolate their vertex data."""
+def cut_ground(opening, channels, faces, *, floor_color=None):
+    """Split terrain faces on the boundary, optionally replacing the inside with a floor."""
     from contravia.stream.streets import _cross, _parts
 
     faces = faces.reshape(-1, 3)
@@ -403,6 +403,10 @@ def cut_ground(opening, channels, faces):
     bounds = np.array(opening.bounds)
     low, high = xz.min(axis=1), xz.max(axis=1)
     candidates = np.flatnonzero(((high >= bounds[:2]) & (low <= bounds[2:])).all(axis=1))
+    if floor_color is not None:
+        from manifoldx.resources import SURFACE_WATER
+
+        candidates = candidates[channels["surfaces"][faces[candidates, 0]] != SURFACE_WATER]
     if not len(candidates):
         return channels, faces
     polys = shapely.polygons(xz[candidates])
@@ -412,13 +416,18 @@ def cut_ground(opening, channels, faces):
         return channels, faces
     keep = np.ones(len(faces), dtype=bool)
     keep[cut] = False
-    difference = shapely.difference(polys[meets], opening)
-    parts, parents = _parts(difference, cut)
+    outside = shapely.difference(polys[meets], opening)
+    shapes, source_faces = outside, cut
+    if floor_color is not None:
+        inside = shapely.intersection(polys[meets], opening)
+        shapes = np.concatenate((outside, inside))
+        source_faces = np.tile(cut, 2)
+    parts, parents = _parts(shapes, np.arange(len(shapes)))
     tris, owners = shapely.get_parts(shapely.constrained_delaunay_triangles(parts), return_index=True)
     if not len(tris):
         return channels, faces[keep]
     coords = shapely.get_coordinates(tris).reshape(-1, 4, 2)[:, :3]
-    source = parents[owners]
+    source = source_faces[parents[owners]]
     original = xz[source]
     a, b = original[:, 1] - original[:, 0], original[:, 2] - original[:, 0]
     winding = _cross(a, b)
@@ -429,6 +438,7 @@ def cut_ground(opening, channels, faces):
     v = _cross(a[:, None], delta) / winding[:, None]
     weights = np.stack((1 - u - v, u, v), axis=-1)
     offset = len(channels['positions'])
+    painted = np.repeat(parents[owners] >= len(cut), 3)
     result = {}
     for key, values in channels.items():
         sampled = values[faces[source]]
@@ -436,5 +446,9 @@ def cut_ground(opening, channels, faces):
             extra = np.repeat(sampled[:, 0], 3)
         else:
             extra = (weights @ sampled).reshape(-1, values.shape[1])
+        if floor_color is not None and key == "colors":
+            extra[painted] = floor_color
+        elif floor_color is not None and key in ("surfaces", "weights"):
+            extra[painted] = 0
         result[key] = np.concatenate((values, extra.astype(values.dtype)))
     return result, np.concatenate((faces[keep], np.arange(offset, offset + coords.size // 2).reshape(-1, 3)))
