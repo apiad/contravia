@@ -12,7 +12,12 @@ class Engine:
         self.w, self.h = 1280, 720
 
     def run(self):
-        pass
+        Direct.calls.append("engine.run")
+
+
+class NativeEngine(Engine):
+    def run_native(self, *args, **kwargs):
+        pytest.fail("the native session double owns the run in this test")
 
 
 class Native:
@@ -34,16 +39,13 @@ class Direct:
     def __init__(self, engine, data, **options):
         self.calls.append((data, options))
 
-    def run(self):
-        self.calls.append("run")
-
     def close(self):
         self.calls.append("close")
 
 
 def test_every_interactive_screen_opens_the_native_session(monkeypatch):
     monkeypatch.delenv("CONTRAVIA_CORE", raising=False)
-    monkeypatch.setattr(mx, "Engine", Engine)
+    monkeypatch.setattr(mx, "Engine", NativeEngine)
     monkeypatch.setattr(entry, "_native_session", lambda: Native)
     Native.calls = []
 
@@ -73,7 +75,7 @@ def test_reference_core_keeps_the_documented_outside_path(monkeypatch):
     entry.main("pack", at=(1300.0, 1400.0), screen="drive")
 
     assert Direct.calls == [("pack", {"at": (1300.0, 1400.0), "layers": "all", "screen": "drive",
-                                      "height": None, "yaw": 0.0}), "run", "close"]
+                                      "height": None, "yaw": 0.0}), "engine.run", "close"]
 
 
 def test_missing_native_engine_is_an_error_not_a_silent_fallback(monkeypatch):
