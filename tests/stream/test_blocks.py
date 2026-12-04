@@ -145,6 +145,31 @@ def test_tile_faces_are_computed_once_and_cached():
     assert surface.blocks.computes == 1
 
 
+def test_block_regions_reopen_from_cache_and_ignore_changed_pack(tmp_path):
+    def packed_surface():
+        surface = square()
+        surface.terrain.folder = tmp_path
+        surface.graph._signature = (1, 2, 3, 4, 5)
+        return surface
+
+    terrain = tmp_path / "island.ctr"
+    terrain.write_bytes(b"old")
+    original = packed_surface()
+    face, = original.blocks.at(0, 2, 2)
+    assert original.blocks.computes == 1
+
+    reopened = packed_surface()
+    cached, = reopened.blocks.at(1, 1, 1)
+    assert (cached.id, cached.sources) == (face.id, face.sources)
+    assert cached.polygon.equals_exact(face.polygon, 0)
+    assert reopened.blocks.computes == 0
+
+    terrain.write_bytes(b"new terrain")
+    changed = packed_surface()
+    assert changed.blocks.at(0, 2, 2)[0].id == face.id
+    assert changed.blocks.computes == 1
+
+
 def test_block_floor_trims_the_rendered_top_across_tiles(monkeypatch):
     surface = square()
     # Deliberately overrun the road with the input face to exercise the final trim.
@@ -153,7 +178,7 @@ def test_block_floor_trims_the_rendered_top_across_tiles(monkeypatch):
     floors = []
     for a in (3, 4, 5):
         x, z, side = surface.terrain.node_box(0, a, 2)
-        floor = shapely.transform(surface.block_floor(0, a, 2), lambda xz: xz + [x, z])
+        floor = shapely.transform(surface.block_floor(0, a, 2), lambda xz, offset=(x, z): xz + offset)
         road, _ = surface._top(0, a, 2)
         road = shapely.union_all(shapely.polygons(road[..., [0, 2]]))
         expected = block.polygon.intersection(shapely.box(x, z, x + side, z + side)).difference(road)

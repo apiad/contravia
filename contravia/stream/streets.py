@@ -200,6 +200,7 @@ class StreetSurface(StreetContact):
         self._cached_top = lru_cache(maxsize=64)(self._build_top)
         self._top_locks = tuple(Lock() for _ in range(32))
         self._blocks = BlockFaces(self)
+        self.block_floor = lru_cache(maxsize=128)(self.block_floor)
         self.structures = Structures(self)
 
     def _layer(self, ref):

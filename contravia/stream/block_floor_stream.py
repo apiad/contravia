@@ -39,12 +39,26 @@ class FloorUpgrades:
         self.stream, self.worker, self.build = stream, worker, build
         self.complete = set()
         self.staged = None
+        self.publishing = None
+        self.published = 0
 
     def focus(self):
         stream = self.stream
         if stream._still is None:
             return
         self.complete.intersection_update(stream._ready)
+        if self.publishing is not None:
+            node, draw = self.publishing
+            if node in stream._results:
+                return
+            self.publishing = None
+            if stream._drawn.get(node) is draw or (
+                node in stream._fading and stream._fading[node][0] is draw
+            ):
+                self.complete.add(node)
+                self.published += 1
+            elif node in stream._invalid:
+                raise RuntimeError(f"could not publish terrain floor for {node}")
         candidates = set(stream._drawn) & stream._selected
         candidates.difference_update(stream._fading, stream._fade_staged, stream._results, self.complete)
         candidates = {key for key in candidates if key[0] <= 1 and stream._drawn[key] is not None}
@@ -105,16 +119,15 @@ class FloorUpgrades:
                     stream._held_versions.pop(node, None)
         finally:
             if accepted:
-                self.complete.add(node)
+                self.publishing = node, stream._drawn[node]
                 self.staged = None
             else:
                 upload = stream._gpu.get(node)
                 stream._ready[node], stream._gpu[node] = old_cell, old_upload
                 if node in stream._invalid:
-                    self.complete.add(node)
                     self.staged = None
-                else:
-                    self.staged = node, cell, upload
+                    raise RuntimeError(f"could not stage terrain floor for {node}")
+                self.staged = node, cell, upload
 
     def cancel(self):
         job = self.worker.job
