@@ -503,6 +503,10 @@ class Structures:
         bounds = (x, z, x + side, z + side)
         if not any(surface._layer(ref) > 0 for ref in surface.graph.query(_expand(bounds, REACH + 45), 0)):
             return None
+        if level == 1:
+            shared = self._coarse_embankment(a, b, side)
+            if shared is not None:
+                return shared
         fill = []
         triangles, _ = surface._triangles(bounds, level, fill=fill)
         support = self.fill(bounds, triangles, *fill, solid=True) if fill else None
@@ -516,6 +520,19 @@ class Structures:
             return None
         terrain_mesh, walls = union
         return terrain_mesh, walls + [x, 0, z]
+
+    def _coarse_embankment(self, a, b, side):
+        """Publish the same fine-tile bank and terrain faces in the parent tile."""
+        tiles = [(2 * a + dx, 2 * b + dz) for dz in range(2) for dx in range(2)]
+        banks = [self.embankment(0, *tile) for tile in tiles]
+        if not any(bank is not None for bank in banks):
+            return None
+        terrain = self.surface.terrain
+        meshes = [terrain.mesh(0, *tile) if bank is None else bank[0] for tile, bank in zip(tiles, banks)]
+        if any(mesh is None or mesh.facade is None for mesh in meshes):
+            return None
+        walls = np.concatenate([bank[1] for bank in banks if bank is not None])
+        return _join_terrain_children(meshes, side), walls
 
     def open_cut(self, ref, stations, *, water_only=False):
         """Sweep retaining walls along a ramp or the short road in front of a portal."""
@@ -650,6 +667,33 @@ def clip_sections(structures, bounds, level):
                         triangles.append((a, c, b))
                         colors.append(color)
     return np.asarray(triangles).reshape(-1, 3, 3), np.asarray(colors).reshape(-1, 3)
+
+
+def _join_terrain_children(meshes, side):
+    """Keep the parent perimeter apron and remove the aprons between children."""
+    from manifoldx.streaming import MeshData
+
+    child = side / 2
+    offsets = [(0, 0, 0), (child, 0, 0), (0, 0, child), (child, 0, child)]
+    positions, indices = [], []
+    start = 0
+    for mesh, offset in zip(meshes, offsets):
+        indices_ = mesh.indices.reshape(-1, 3)
+        plan = mesh.positions[indices_][..., [0, 2]]
+        inside = ((plan >= 0) & (plan <= child)).all(axis=(1, 2))
+        parent = plan + [offset[0], offset[2]]
+        perimeter = ((parent < 0) | (parent > side)).any(axis=(1, 2))
+        positions.append((mesh.positions + offset).astype(np.float32))
+        indices.append(indices_[inside | perimeter].ravel() + start)
+        start += len(mesh.positions)
+    return MeshData(
+        positions=np.concatenate(positions),
+        normals=np.concatenate([mesh.normals for mesh in meshes]),
+        colors=np.concatenate([mesh.colors for mesh in meshes]),
+        indices=np.concatenate(indices),
+        surfaces=np.concatenate([mesh.surfaces for mesh in meshes]),
+        facade=np.concatenate([mesh.facade for mesh in meshes]),
+    )
 
 
 def _terrain_fill_union(ground, side, support):

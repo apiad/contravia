@@ -6,7 +6,7 @@ import shapely
 
 from contravia.stream.probe import wheel_steps
 from contravia.stream.streets import StreetSurface, _hits
-from contravia.stream.structures import _terrain_fill_union, _tunnel_liner, cut_ground
+from contravia.stream.structures import _join_terrain_children, _terrain_fill_union, _tunnel_liner, cut_ground
 from tests.stream.test_streets import Graph, Ground
 
 
@@ -173,6 +173,20 @@ def test_approach_union_shares_ground_and_fill_boundary_edges():
     soil = edges(joined.positions[joined.indices].reshape(-1, 3, 3))
     footing = {(b, a) for a, b in edges(walls.astype(np.float32)) if a[1] == b[1] == 0}
     assert footing and footing <= soil
+
+
+def test_parent_embankment_mesh_drops_only_internal_child_aprons():
+    from manifoldx.streaming import MeshData
+
+    positions = np.array([[0, 0, 0], [1, 0, 1], [1, 0, 0], [1.1, -0.5, 0]], dtype=np.float32)
+    child = MeshData(positions, np.ones_like(positions), np.ones_like(positions),
+                     np.array([0, 1, 2, 1, 3, 2], dtype=np.uint32),
+                     surfaces=np.zeros(4, dtype=np.int32), facade=np.ones((4, 4), dtype=np.float32))
+    parent = _join_terrain_children([child] * 4, 2)
+    faces = parent.positions[parent.indices].reshape(-1, 3, 3)
+    assert len(faces) == 6
+    apron = faces[(faces[..., 1] < 0).any(axis=1)]
+    assert (apron[..., 0].max(axis=1) > 2).all()
 
 
 def test_cut_ground_preserves_winding_and_interpolates_attributes():
