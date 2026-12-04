@@ -238,7 +238,7 @@ class StreamApp:
             pending.follow(self.streamer, x, z, height)
 
     def _apply_layers(self, previous):
-        if any(self.layers.enabled(k) != previous[k] for k in (TERRAIN, COVER, NATURE)):
+        if any(self.layers.enabled(k) != previous[k] for k in (TERRAIN, COVER, NATURE, STREETS)):
             self._show_streamer()
         if self.layers.enabled(TERRAIN) != previous[TERRAIN]:
             self._show_sea()
@@ -247,9 +247,12 @@ class StreamApp:
 
     def _node(self, level: int, a: int, b: int):
         """A node's mesh: the cover's tones and materials only while that layer is on."""
+        surface = self.street_surface
+        floor = (surface.block_floor(level, a, b)
+                 if surface is not None and self.layers.enabled(STREETS) else None)
         return self.terrain.mesh(level, a, b, cover=self.layers.enabled(COVER),
                                  nature=self.layers.enabled(NATURE), scatter_clear=self.scatter_clear,
-                                 structures=getattr(self.street_surface, "structures", None))
+                                 structures=getattr(surface, "structures", None), block_floor=floor)
 
 
     def _show_sea(self, opening=None) -> None:
