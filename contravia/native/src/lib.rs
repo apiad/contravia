@@ -80,6 +80,30 @@ impl Driver {
     }
 }
 
+struct Policy {
+    driver: Driver,
+    // Driving page, pause page, pause button, resume button.
+    pages: Option<(u32, u32, u64, u64)>,
+}
+
+impl Policy {
+    fn step(&mut self, input: &FrameInput) -> FrameOutput {
+        let mut input = *input;
+        if let Some((_, _, pause, resume)) = self.pages {
+            let action = if self.driver.driving { pause } else { resume };
+            if input.gui_click_present != 0 && input.gui_click == action {
+                input.pressed |= PAUSE;
+            }
+        }
+        let mut output = self.driver.step(&input);
+        if let Some((drive, pause, _, _)) = self.pages {
+            output.set_gui_page = 1;
+            output.gui_page = if self.driver.driving { drive } else { pause };
+        }
+        output
+    }
+}
+
 unsafe extern "C" fn reduce(
     context: *mut c_void,
     input: *const FrameInput,
@@ -88,7 +112,7 @@ unsafe extern "C" fn reduce(
     // The engine holds the capsule and passes live frame values. Fail promptly
     // if a caller tries to use one policy concurrently in multiple windows.
     let (Some(state), Some(input), Some(output)) = (
-        unsafe { context.cast::<Mutex<Driver>>().as_ref() },
+        unsafe { context.cast::<Mutex<Policy>>().as_ref() },
         unsafe { input.as_ref() },
         unsafe { output.as_mut() },
     ) else {
@@ -104,21 +128,25 @@ unsafe extern "C" fn reduce(
 unsafe extern "C" fn release(capsule: *mut pyo3::ffi::PyObject) {
     let context = unsafe { pyo3::ffi::PyCapsule_GetContext(capsule) };
     if !context.is_null() {
-        drop(unsafe { Box::from_raw(context.cast::<Mutex<Driver>>()) });
+        drop(unsafe { Box::from_raw(context.cast::<Mutex<Policy>>()) });
     }
 }
 
 #[pyfunction]
-#[pyo3(signature = (driving=true))]
+#[pyo3(signature = (driving=true, pages=None))]
 fn frame_policy(
     py: Python<'_>,
     driving: bool,
+    pages: Option<(u32, u32, u64, u64)>,
 ) -> PyResult<(Bound<'_, PyCapsule>, [&'static str; 10])> {
     let pointer = NonNull::new(reduce as *mut c_void).unwrap();
     let capsule = unsafe {
         PyCapsule::new_with_pointer_and_destructor(py, pointer, FRAME_POLICY_NAME, Some(release))?
     };
-    let state = Box::into_raw(Box::new(Mutex::new(Driver::new(driving))));
+    let state = Box::into_raw(Box::new(Mutex::new(Policy {
+        driver: Driver::new(driving),
+        pages,
+    })));
     if let Err(error) = capsule.set_context(state.cast()) {
         drop(unsafe { Box::from_raw(state) });
         return Err(error);
@@ -134,6 +162,30 @@ fn _contravia_frame(module: &Bound<'_, PyModule>) -> PyResult<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pause_and_resume_select_the_game_pages_on_click() {
+        let mut policy = Policy {
+            driver: Driver::new(true),
+            pages: Some((1, 2, 10, 20)),
+        };
+        let mut input = FrameInput {
+            gui_click_present: 1,
+            gui_click: 10,
+            ..FrameInput::default()
+        };
+        let paused = policy.step(&input);
+        assert_eq!(
+            (paused.drive, paused.set_gui_page, paused.gui_page),
+            (0, 1, 2)
+        );
+        input.gui_click = 20;
+        let resumed = policy.step(&input);
+        assert_eq!(
+            (resumed.drive, resumed.set_gui_page, resumed.gui_page),
+            (1, 1, 1)
+        );
+    }
 
     #[test]
     fn keeps_the_input_rates_and_clears_the_pedals_between_modes() {
