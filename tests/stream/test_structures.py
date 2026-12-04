@@ -47,6 +47,17 @@ def test_two_tunnel_mouths_join_the_approaches_and_open_the_ground():
         assert not opening.covers(shapely.Point(x, 16))
 
 
+def test_curved_portal_excavation_tracks_the_road_stations(monkeypatch):
+    graph = Graph([(5, 10), (77, 30)], [(0, 1, [(12, 14), (16, 23)], {"layer": -1})])
+    surface = StreetSurface(Flat(), graph)
+    monkeypatch.setattr(surface, "_cut", lambda ref: 16.0 if ref > 0 else 0.0)
+    curve = graph.alignment(1)
+    stations = curve.stations(4, 0, 16)
+    _, expected, _ = surface.structures.open_cut(1, stations)
+    _, actual, _, _ = surface.structures.parts(1)
+    assert shapely.union_all(actual).equals(shapely.union_all(expected))
+
+
 def test_wheel_above_tunnel_keeps_the_nearer_ground_contact():
     graph = Graph([(5, 10), (77, 10)], [(0, 1, [], {"layer": -1})])
     surface = StreetSurface(Flat(), graph)

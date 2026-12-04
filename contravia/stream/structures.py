@@ -195,6 +195,16 @@ class Structures:
         portal_b = layer < 0 and not any(m != -ref and surface._layer(m) < 0 for m in ends)
         return starts, ends, portal_a, portal_b
 
+    def _portal_stations(self, ref, start, end):
+        """Sample the excavated throat on the same station grid as the road."""
+        from contravia.stream.streets import STEP
+
+        surface = self.surface
+        curve = surface._alignment(ref)
+        grade = surface._grade_ramp(ref, curve.length)
+        anchors = surface._ramp_anchors(curve.length, grade)
+        return sorted(set(curve.stations(STEP, start, end)).union(s for s in anchors if start < s < end))
+
     def parts(self, ref):
         """Sweep the undersides, walls, roofs and portal faces over a single section."""
         profile = self.profile(ref)
@@ -270,7 +280,7 @@ class Structures:
                                                      (portal_b, -1, transition_b, curve.length)) if present]
         for i, a, b in portals:
             if b > a:
-                faces, opening, water = self.open_cut(ref, [a, b])
+                faces, opening, water = self.open_cut(ref, self._portal_stations(ref, a, b))
                 parts.extend(faces)
                 cuts.extend(opening)
                 water_cuts.extend(water)
@@ -477,7 +487,7 @@ class Structures:
             length = self.surface._alignment(ref).length
             for present, a, b in ((portal_a, 0, start), (portal_b, end, length)):
                 if present and b > a:
-                    cuts.extend(self.open_cut(ref, [a, b], water_only=True)[2])
+                    cuts.extend(self.open_cut(ref, self._portal_stations(ref, a, b), water_only=True)[2])
         return shapely.union_all(cuts)
 
     def piers(self, ref, profile):
