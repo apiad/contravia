@@ -939,8 +939,10 @@ def _cut_apron(opening, face, roofs, roof_polys, roof_tree):
     return _triangle_weights(np.broadcast_to(chart, coords.shape), coords)
 
 
-def cut_ground(opening, channels, faces, *, roofs=None):
-    """Subtract the opening from terrain faces and interpolate their vertex data."""
+def cut_ground(opening, channels, faces, *, roofs=None, floor_color=None):
+    """Cut terrain openings or paint a grade-matched block floor."""
+    if floor_color is not None:
+        return _paint_ground_floor(opening, channels, faces, floor_color)
     from contravia.stream.streets import _parts
 
     faces = faces.reshape(-1, 3)
@@ -991,3 +993,62 @@ def cut_ground(opening, channels, faces, *, roofs=None):
             extra = (weights @ sampled).reshape(-1, values.shape[1])
         result[key] = np.concatenate((values, extra.astype(values.dtype)))
     return result, np.concatenate((faces[keep], np.arange(offset, offset + len(source) * 3).reshape(-1, 3)))
+
+
+def _paint_ground_floor(opening, channels, faces, floor_color):    """Split terrain faces on the boundary, optionally replacing the inside with a floor."""
+    from contravia.stream.streets import _cross, _parts
+
+    faces = faces.reshape(-1, 3)
+    xz = channels['positions'][faces][..., [0, 2]]
+    bounds = np.array(opening.bounds)
+    low, high = xz.min(axis=1), xz.max(axis=1)
+    candidates = np.flatnonzero(((high >= bounds[:2]) & (low <= bounds[2:])).all(axis=1))
+    if floor_color is not None:
+        from manifoldx.resources import SURFACE_WATER
+
+        candidates = candidates[channels["surfaces"][faces[candidates, 0]] != SURFACE_WATER]
+    if not len(candidates):
+        return channels, faces
+    polys = shapely.polygons(xz[candidates])
+    meets = (shapely.area(polys) > 1e-10) & shapely.intersects(polys, opening)
+    cut = candidates[meets]
+    if not len(cut):
+        return channels, faces
+    keep = np.ones(len(faces), dtype=bool)
+    keep[cut] = False
+    outside = shapely.difference(polys[meets], opening)
+    shapes, source_faces = outside, cut
+    if floor_color is not None:
+        inside = shapely.intersection(polys[meets], opening)
+        shapes = np.concatenate((outside, inside))
+        source_faces = np.tile(cut, 2)
+    parts, parents = _parts(shapes, np.arange(len(shapes)))
+    tris, owners = shapely.get_parts(shapely.constrained_delaunay_triangles(parts), return_index=True)
+    if not len(tris):
+        return channels, faces[keep]
+    coords = shapely.get_coordinates(tris).reshape(-1, 4, 2)[:, :3]
+    source = source_faces[parents[owners]]
+    original = xz[source]
+    a, b = original[:, 1] - original[:, 0], original[:, 2] - original[:, 0]
+    winding = _cross(a, b)
+    flip = _cross(coords[:, 1] - coords[:, 0], coords[:, 2] - coords[:, 0]) * winding < 0
+    coords[flip] = coords[flip][:, [0, 2, 1]]
+    delta = coords - original[:, :1]
+    u = _cross(delta, b[:, None]) / winding[:, None]
+    v = _cross(a[:, None], delta) / winding[:, None]
+    weights = np.stack((1 - u - v, u, v), axis=-1)
+    offset = len(channels['positions'])
+    painted = np.repeat(parents[owners] >= len(cut), 3)
+    result = {}
+    for key, values in channels.items():
+        sampled = values[faces[source]]
+        if values.ndim == 1:
+            extra = np.repeat(sampled[:, 0], 3)
+        else:
+            extra = (weights @ sampled).reshape(-1, values.shape[1])
+        if floor_color is not None and key == "colors":
+            extra[painted] = floor_color
+        elif floor_color is not None and key in ("surfaces", "weights"):
+            extra[painted] = 0
+        result[key] = np.concatenate((values, extra.astype(values.dtype)))
+    return result, np.concatenate((faces[keep], np.arange(offset, offset + coords.size // 2).reshape(-1, 3)))
