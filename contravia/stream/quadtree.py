@@ -246,13 +246,15 @@ class StreetStreamer(QuadStreamer):
     def clear_visible(self):
         """Cancel queued work and remove old entities immediately after a teleport."""
         self.cancel()
+        self._cancel_native_fade()
         for node in tuple(self._drawn):
             self._undraw(node)
 
     def visible_levels(self):
         """Count the visible meshes, excluding cells with no streets."""
         levels = {}
-        for (level, _, _), handle in self._drawn.items():
-            if handle is not None:
+        for node in self.drawn():
+            level, _, _ = node
+            if self._drawn[node] is not None:
                 levels[level] = levels.get(level, 0) + 1
         return levels
