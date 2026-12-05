@@ -394,14 +394,13 @@ class Structures:
             return (), (), ()
         return self.open_cut(ref, stations)
 
-    def fill(self, bounds, triangles, grade, elevation, eligible, *, solid=False):
+    def fill(self, bounds, triangles, grade, elevation, eligible, *, solid=False, foundation=None):
         """Return exterior fill walls under supported raised road patches.
 
-        The road and terrain keep their own visible top faces. Build the
-        complete fill in indexed coordinates, then emit the exterior walls,
-        omitting caps at the tile boundaries where the neighbor continues it.
+        The terrain union uses the complete solid. The standalone fallback
+        emits exterior walls and omits faces on shared tile boundaries.
         """
-        from manifoldx._core_native import contour_prism_shell
+        from manifoldx._core_native import contour_column_union
 
         empty = None if solid else np.empty((0, 3, 3))
         selected = np.flatnonzero(eligible & (elevation.max(axis=1) > 1e-8))
@@ -447,8 +446,7 @@ class Structures:
             return empty
         # Union the support before triangulation so internal road bands
         # do not contribute boundary walls.
-        candidates = shapely.set_precision(candidates, rules.FILL_SNAP)
-        area = shapely.union_all(candidates)
+        area = shapely.union_all(shapely.set_precision(candidates, rules.FILL_SNAP))
         rings = shapely.get_rings(shapely.get_parts(area))
         ring_points = [shapely.get_coordinates(ring)[:-1] for ring in rings]
         if not ring_points:
@@ -460,24 +458,29 @@ class Structures:
             contacts = shapely.points(points[counts > 1])
             gap = shapely.union_all(shapely.buffer(contacts, rules.FILL_POINT_GAP, quad_segs=4))
             area = shapely.difference(shapely.set_precision(area, 0), gap)
-        parts = shapely.get_parts(shapely.constrained_delaunay_triangles(area))
+        # The snapped outline removes slivers at the outside of the fill. Keep the
+        # original triangle underneath each clipped patch so its affine grade
+        # and creases agree with both the road mesh and wheel contact.
+        clipped = shapely.intersection(candidates, shapely.set_precision(area, 0), grid_size=0)
+        parts, parents = shapely.get_parts(shapely.constrained_delaunay_triangles(clipped), return_index=True)
         coords = shapely.get_coordinates(parts).reshape(-1, 4, 2)[:, :3].astype(np.float32)
-        a, b = np.moveaxis(coords[:, 1:] - coords[:, :1], 1, 0)
-        valid = a[:, 0] * b[:, 1] != a[:, 1] * b[:, 0]
-        if not valid.any():
+        refs = selected[parents]
+        top = _height_on_triangles(plan[refs], triangles[refs, :, 1], coords)
+        base = _height_on_triangles(plan[refs], grade[refs], coords)
+        rise = np.maximum(0., top - base)
+        low = base - rules.FILL_EMBED * np.minimum(rise / rules.FILL_MIN_RISE, 1)
+        if foundation is not None:
+            low = np.full_like(low, foundation)
+        high = base + rise
+        edges = coords[:, 1:] - coords[:, :1]
+        projected_area = abs(edges[:, 0, 0] * edges[:, 1, 1] - edges[:, 0, 1] * edges[:, 1, 0])
+        keep = (projected_area > 1e-8) & ((high - low).max(axis=1) > 1e-5)
+        if not keep.any():
             return empty
-        locations, indices = np.unique(coords[valid].reshape(-1, 2), axis=0, return_inverse=True)
-        ids = indices.reshape(-1, 3)
-        samples = shapely.points(locations)
-        refs = selected[shapely.STRtree(candidates).nearest(samples)]
-        upper = _height_on_triangles(plan[refs], triangles[refs, :, 1], locations)
-        base = _height_on_triangles(plan[refs], grade[refs], locations)
-        rise = np.maximum(upper - base, 0)
-        upper = base + rise
-        lower = base - rules.FILL_EMBED * np.minimum(rise / rules.FILL_MIN_RISE, 1)
-        heights = np.column_stack((lower, upper))
-        vertices, faces, materials = contour_prism_shell(
-            locations.tolist(), ids.tolist(), 2, heights.ravel().tolist(), [[0, 0, 1]] * len(ids))
+        columns = np.concatenate((coords, low[..., None], high[..., None]), axis=2)
+        vertices, faces, materials = contour_column_union(columns[keep].tolist(), [0, 2, 1])
+        if not faces:
+            return empty
         walls = np.asarray(vertices)[np.asarray(faces)]
         materials = np.asarray(materials)
         dimensions = np.asarray(bounds[2:]) - origin
@@ -491,7 +494,7 @@ class Structures:
         return walls[materials == 1] + [origin[0], 0, origin[1]]
 
     def embankment(self, level, a, b):
-        """Return the shared terrain surface and exposed fill walls of an inland tile."""
+        """Return the exposed terrain, walls and asphalt from the same solid union."""
         from contravia.stream.street_section import REACH
         from contravia.stream.streets import _expand
 
@@ -509,17 +512,22 @@ class Structures:
                 return shared
         fill = []
         triangles, _ = surface._triangles(bounds, level, fill=fill)
-        support = self.fill(bounds, triangles, *fill, solid=True) if fill else None
-        if support is None:
+        if not fill or not len(triangles):
             return None
         ground = terrain.mesh(level, a, b)
         if ground is None:
             return None
+        # Run the columns below the actual terrain. A road's sampled grade
+        # can sit above the terrain triangles ultimately used for rendering.
+        foundation = min(ground.positions[:, 1].min(), triangles[..., 1].min()) - 1.
+        support = self.fill(bounds, triangles, *fill, solid=True, foundation=foundation)
+        if support is None:
+            return None
         union = _terrain_fill_union(ground, side, support)
         if union is None:
             return None
-        terrain_mesh, walls = union
-        return terrain_mesh, walls + [x, 0, z]
+        terrain_mesh, walls, caps = union
+        return terrain_mesh, walls + [x, 0, z], caps + [x, 0, z]
 
     def _coarse_embankment(self, a, b, side):
         """Publish the same fine-tile bank and terrain faces in the parent tile."""
@@ -532,7 +540,8 @@ class Structures:
         if any(mesh is None or mesh.facade is None for mesh in meshes):
             return None
         walls = np.concatenate([bank[1] for bank in banks if bank is not None])
-        return _join_terrain_children(meshes, side), walls
+        caps = np.concatenate([bank[2] for bank in banks if bank is not None])
+        return _join_terrain_children(meshes, side), walls, caps
 
     def open_cut(self, ref, stations, *, water_only=False):
         """Sweep retaining walls along a ramp or the short road in front of a portal."""
@@ -784,22 +793,26 @@ def _join_terrain_children(meshes, side):
 def _terrain_fill_union(ground, side, support):
     """Keep the original terrain attributes on the native union's exposed faces."""
     from manifoldx._core_native import contour_prism_shell, contour_solid_union
-    from manifoldx.resources import SURFACE_TERRAIN
     from manifoldx.streaming import MeshData
-
-    from contravia.stream.world import NEAR_QUADS
 
     indices = ground.indices.reshape(-1, 3)
     points = ground.positions[indices]
     plans = points[..., [0, 2]]
     inside = ((plans >= 0) & (plans <= side)).all(axis=(1, 2))
+    # Only the upward terrain faces under the fill contribute to the union.
+    # A shoreline refines and splits these faces between dry and wet materials.
+    upward = np.cross(points[:, 1] - points[:, 0], points[:, 2] - points[:, 0])[:, 1] > 1e-8
+    outline = np.asarray(support[0])[:, [0, 2]]
+    lower, upper = outline.min(axis=0) - 0.001, outline.max(axis=0) + 0.001
+    inside &= upward & (plans.max(axis=1) >= lower).all(axis=1) & (plans.min(axis=1) <= upper).all(axis=1)
     top = indices[inside]
-    if len(top) != 2 * NEAR_QUADS ** 2 or not (ground.surfaces[top] == SURFACE_TERRAIN).all():
-        return None  # shoreline and water tiles have their own split terrain surface
-    plan, first, ids = np.unique(plans[inside].reshape(-1, 2), axis=0, return_index=True, return_inverse=True)
-    if len(plan) != (NEAR_QUADS + 1) ** 2:
+    # The native contour format reserves three material IDs before the face IDs.
+    if not len(top) or len(top) + 3 > np.iinfo(np.uint16).max:
         return None
+    plan, first, ids = np.unique(plans[inside].reshape(-1, 2), axis=0, return_index=True, return_inverse=True)
     top_y = points[inside, :, 1].ravel()[first]
+    if not np.array_equal(points[inside, :, 1].ravel(), top_y[ids.ravel()]):
+        return None  # Overhanging geometry has no single height in a terrain column.
     base = min(top_y.min(), min(p[1] for p in support[0])) - 1
     elevations = np.column_stack((np.full(len(plan), base), top_y))
     materials = [[3, i + 4, 3] for i in range(len(top))]
@@ -822,10 +835,13 @@ def _terrain_fill_union(ground, side, support):
         normals=extend(ground.normals),
         colors=extend(ground.colors),
         indices=np.concatenate((indices[~inside].ravel(), np.arange(offset, offset + len(source) * 3, dtype=np.uint32))),
-        surfaces=np.concatenate((ground.surfaces, np.full(len(source) * 3, SURFACE_TERRAIN, dtype=np.int32))),
+        surfaces=np.concatenate((ground.surfaces, np.repeat(ground.surfaces[source[:, 0]], 3))),
         facade=extend(ground.facade) if ground.facade is not None else None,
     )
-    return mesh, triangles[materials == 1]
+    # Both sides of the joined edge enter their render buffers in tile-local float32.
+    walls = triangles[materials == 1].astype(mesh.positions.dtype)
+    asphalt = triangles[materials == 2].astype(mesh.positions.dtype)
+    return mesh, walls, asphalt
 
 
 def weld_fill_top(walls, road, ground):

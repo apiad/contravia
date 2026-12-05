@@ -152,6 +152,65 @@ def test_approach_fill_tapers_to_the_grade_without_a_vertical_end_cap(start):
     assert not at_grade.all(axis=1).any()
 
 
+def test_approach_fill_top_follows_each_road_plane_including_an_interior_crest():
+    surface = StreetSurface(Flat(), Graph([(0, 0), (10, 0)], [(0, 1, [], {})]))
+    points = np.array([[0, 21, 0], [0, 21, 4], [4, 21, 4], [4, 21, 0], [2, 23, 2]])
+    roads = points[[[0, 1, 4], [1, 2, 4], [2, 3, 4], [3, 0, 4]]]
+    base = np.full((4, 3), 20.)
+    vertices, faces, materials = surface.structures.fill(
+        (-1, -1, 5, 5), roads, base, roads[..., 1] - base, np.ones(4, dtype=bool), solid=True)
+    top = np.asarray(vertices)[np.asarray(faces)[np.asarray(materials) == 2]] + [-1, 0, -1]
+    for pos in [(2., 2.), (1., 2.), (3., 1.5), (2., .25)]:
+        expected = _hits(roads, pos).max()
+        np.testing.assert_allclose(_hits(top, pos), expected, atol=1e-6)
+
+
+def test_asphalt_cap_keeps_lower_road_and_uncovered_upper_road():
+    from contravia.stream.streets import _replace_supported_asphalt
+
+    upper = np.array([[0, 5, 0], [0, 5, 4], [4, 5, 0]], dtype=float)
+    lower = upper - [0, 5, 0]
+    colors = np.array([[.4, .4, .4], [.2, .2, .2]])
+    cap = np.array([[[0, 5, 0], [0, 5, 2], [2, 5, 0]]], dtype=float)
+    rest, colors_out, asphalt, top_colors = _replace_supported_asphalt(np.array([upper, lower]), colors, [True, True], cap)
+    np.testing.assert_array_equal(asphalt, cap)
+    np.testing.assert_array_equal(top_colors, colors[:1])
+    result = np.concatenate((rest, asphalt))
+    paint = np.concatenate((colors_out, top_colors))
+    low = (result[..., 1] == 0).all(axis=1)
+    np.testing.assert_array_equal(result[low], lower[None])
+    np.testing.assert_array_equal(paint[low], colors[1:])
+    assert (result[~low] == cap).all(axis=(1, 2)).sum() == 1
+    assert (paint[~low] == colors[0]).all()
+    top = result[~low]
+    area = np.abs(np.cross(top[:, 1] - top[:, 0], top[:, 2] - top[:, 0])[:, 1]) / 2
+    assert area.sum() == pytest.approx(8.)
+
+
+def test_render_keeps_a_thin_native_cap_oriented_against_its_wall(monkeypatch):
+    surface = StreetSurface(Flat(), Graph([(0, 0), (10, 0)], [(0, 1, [], {})]))
+    # A thin cap from the solid keeps this order even when its float32
+    # projection has a negative signed y normal.
+    cap = np.array([[[1., 5., 1.], [7., 5., 2.], [6.99, 5., 1.999]]])
+    wall = np.array([[cap[0, 1], cap[0, 0], [1., 0., 1.]]])
+    assert np.cross(cap[0, 1] - cap[0, 0], cap[0, 2] - cap[0, 0])[1] < 0
+
+    def roads(bounds, level, *, fill):
+        fill.append(np.ones(1, dtype=bool))
+        return cap.copy(), np.array([[.4, .4, .4]])
+
+    monkeypatch.setattr(surface, "_packed", True)
+    monkeypatch.setattr(surface, "_triangles", roads)
+    monkeypatch.setattr(surface, "_sidewalk_triangles", lambda bounds: (None, None))
+    monkeypatch.setattr(surface.structures, "embankment", lambda *args: (None, wall, cap))
+    monkeypatch.setattr("contravia.stream.streets.clip_sections",
+                        lambda *args: (np.empty((0, 3, 3)), np.empty((0, 3))))
+    mesh = surface.mesh(0, 0, 0)
+    faces = mesh.positions[mesh.indices].reshape(-1, 3, 3)
+    np.testing.assert_array_equal(faces, np.concatenate((cap, wall)).astype(np.float32))
+    assert np.isfinite(mesh.normals).all()
+
+
 def test_approach_union_shares_ground_and_fill_boundary_edges():
     from manifoldx._core_native import contour_prism_shell
     from manifoldx.resources import SURFACE_TERRAIN
@@ -165,8 +224,8 @@ def test_approach_union_shares_ground_and_fill_boundary_edges():
                       np.ones_like(positions), faces.astype(np.uint32).ravel(),
                       surfaces=np.full(len(positions), SURFACE_TERRAIN, dtype=np.int32))
     support = contour_prism_shell([[2.25, 2.25], [2.25, 3.75], [3.75, 2.25], [3.75, 3.75]],
-                                  [[0, 1, 2], [1, 3, 2]], 2, [-0.5, 1.] * 4, [[0, 0, 1]] * 2)
-    joined, walls = _terrain_fill_union(ground, 20, support)
+                                  [[0, 1, 2], [1, 3, 2]], 2, [-0.5, 1.] * 4, [[0, 2, 1]] * 2)
+    joined, walls, caps = _terrain_fill_union(ground, 20, support)
     assert walls[..., 1].min() == pytest.approx(0)
 
     def edges(triangles):
@@ -175,6 +234,36 @@ def test_approach_union_shares_ground_and_fill_boundary_edges():
     soil = edges(joined.positions[joined.indices].reshape(-1, 3, 3))
     footing = {(b, a) for a, b in edges(walls.astype(np.float32)) if a[1] == b[1] == 0}
     assert footing and footing <= soil
+    top = {(b, a) for a, b in edges(walls) if a[1] == b[1] == 1}
+    assert top and top <= edges(caps)
+
+
+def test_embankment_on_irregular_terrain_preserves_water_and_shares_its_footing():
+    from manifoldx._core_native import contour_prism_shell
+    from manifoldx.resources import SURFACE_TERRAIN, SURFACE_WATER
+    from manifoldx.streaming import MeshData
+
+    # The diagonal is also the boundary between the two shader materials.
+    positions = np.array([(0, 0, 0), (0, 0, 5), (5, 0, 0),
+                          (5, 0, 0), (0, 0, 5), (5, 0, 5)], dtype=np.float32)
+    materials = np.repeat([SURFACE_TERRAIN, SURFACE_WATER], 3).astype(np.int32)
+    ground = MeshData(positions, np.tile((0., 1., 0.), (6, 1)).astype(np.float32),
+                      np.ones_like(positions), np.arange(6, dtype=np.uint32), surfaces=materials)
+    support = contour_prism_shell([[2., 2.], [2., 3.], [3., 2.], [3., 3.]],
+                                  [[0, 1, 2], [1, 3, 2]], 2, [-0.5, 1.] * 4, [[0, 2, 1]] * 2)
+    joined, walls, caps = _terrain_fill_union(ground, 5, support)
+    ground_faces = joined.indices.reshape(-1, 3)
+    exterior = joined.positions[ground_faces]
+    labels = joined.surfaces[ground_faces]
+    assert set(labels[:, 0]) == {SURFACE_TERRAIN, SURFACE_WATER}
+    assert (labels == labels[:, :1]).all()
+    wet = exterior[labels[:, 0] == SURFACE_WATER]
+    assert (wet[..., 0] + wet[..., 2] >= 5).all()
+    assert walls[..., 1].min() == pytest.approx(0)
+    soil_edges = {(tuple(a), tuple(b)) for face in exterior for a, b in zip(face, np.roll(face, -1, axis=0))}
+    feet = {(tuple(b), tuple(a)) for face in walls for a, b in zip(face, np.roll(face, -1, axis=0))
+            if a[1] == b[1] == 0}
+    assert feet and feet <= soil_edges
 
 
 def test_parent_embankment_mesh_drops_only_internal_child_aprons():

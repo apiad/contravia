@@ -340,7 +340,7 @@ class Terrain:
 
             embankment = structures.embankment(level, a, b)
             if embankment is not None:
-                mesh, _ = embankment
+                mesh = embankment[0]
                 positions, normals, faces = mesh.positions, mesh.normals, mesh.indices
                 if cover:
                     colors, surf, weights = mesh.colors, mesh.surfaces, mesh.facade
