@@ -764,6 +764,9 @@ def _join_terrain_children(meshes, side):
         plan = mesh.positions[indices_][..., [0, 2]]
         inside = ((plan >= 0) & (plan <= child)).all(axis=(1, 2))
         parent = plan + [offset[0], offset[2]]
+        child_edge = (plan == 0).all(axis=1) | (plan == child).all(axis=1)
+        internal_edge = child_edge & (parent[:, 0] > 0) & (parent[:, 0] < side)
+        inside &= ~internal_edge.any(axis=1)
         perimeter = ((parent < 0) | (parent > side)).any(axis=(1, 2))
         positions.append((mesh.positions + offset).astype(np.float32))
         indices.append(indices_[inside | perimeter].ravel() + start)
