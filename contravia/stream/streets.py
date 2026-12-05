@@ -603,18 +603,18 @@ class StreetSurface(StreetContact):
         """The cached block-face builder; its work belongs to a tile builder, never to a frame."""
         return self._blocks
 
-    def _top(self, level, a, b):
+    def _top(self, level, a, b, structures):
         """Share each rendered top even when the floor and street builders miss together."""
         with self._top_locks[hash((level, a, b)) % len(self._top_locks)]:
-            return self._cached_top(level, a, b)
+            return self._cached_top(level, a, b, structures)
 
-    def _build_top(self, level, a, b):
+    def _build_top(self, level, a, b, structures):
         x, z, side = self.terrain.node_box(level, a, b)
         bounds = (x, z, x + side, z + side)
         fill = [] if structures and self._packed else None
         triangles, colors = self._triangles(bounds, level, fill=fill)
         support = None
-        asphalt = None
+        asphalt = cap_colors = None
         if fill:
             embankment = self.structures.embankment(level, a, b)
             if embankment is None:
@@ -631,7 +631,7 @@ class StreetSurface(StreetContact):
             if pavement is not None:
                 triangles = np.concatenate((triangles, pavement))
                 colors = np.concatenate((colors, paint))
-        return triangles, colors
+        return triangles, colors, support, asphalt, cap_colors
 
     def block_floor(self, level, a, b):
         """Return the tile-local block footprint clear of the rendered street top."""
@@ -643,7 +643,9 @@ class StreetSurface(StreetContact):
         x, z, side = self.terrain.node_box(level, a, b)
         block = shapely.union_all([face.polygon for face in faces])
         block = block.intersection(shapely.box(x, z, x + side, z + side))
-        triangles, _ = self._top(level, a, b)
+        triangles, _, _, asphalt, _ = self._top(level, a, b, True)
+        if asphalt is not None:
+            triangles = np.concatenate((triangles, asphalt))
         road = shapely.polygons(triangles[..., [0, 2]])
         road = road[shapely.relate_pattern(road, block, "2********")]
         floor = block.difference(shapely.union_all(road))
@@ -652,7 +654,8 @@ class StreetSurface(StreetContact):
     def mesh(self, level, a, b, *, structures=True):
         """Return triangles with node-local x/z and absolute y."""
         x, z, side = self.terrain.node_box(level, a, b)
-        triangles, colors = self._top(level, a, b)
+        bounds = (x, z, x + side, z + side)
+        triangles, colors, support, asphalt, cap_colors = self._top(level, a, b, structures)
         triangles = triangles.copy()
         if not len(triangles) and not structures:
             return None
