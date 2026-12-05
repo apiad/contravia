@@ -374,6 +374,9 @@ class StreetSurface(StreetContact):
         walk_sides = self._sidewalk_sides(abs(ref)) if sidewalk_edges is not None else (False, False)
         profile = self.structures.profile(ref) if layer else None
         grade = self._grade_ramp(ref, curve.length)
+        # Decks and their ramps keep the detailed section's boundary vertices
+        # at every LOD so that a neighbor can share each edge.
+        merge_bands = not layer and not any(grade[:2])
         split_shoulders = ramp_shoulders is not None and (grade[0] or grade[1])
         half_width = self.graph.profile(ref)["width_m"] / 2 if split_shoulders else 0
 
@@ -395,7 +398,7 @@ class StreetSurface(StreetContact):
             if not detailed:
                 reduced = []
                 for band in bands:
-                    if (not any(band.rise) and reduced and not any(reduced[-1].rise)
+                    if (merge_bands and not any(band.rise) and reduced and not any(reduced[-1].rise)
                             and shoulder(reduced[-1]) == shoulder(band)):
                         reduced[-1] = Band(reduced[-1].left, band.right, road)
                     else:
@@ -424,20 +427,31 @@ class StreetSurface(StreetContact):
                     patches.extend(_raised_pieces(quads[:, corners], heights[:, corners], band.color, layer))
         return result
 
-    def _pieces(self, bounds, level, *, detailed=True, sidewalk_edges=None, sidewalk_nodes=None):
+    def _pieces(self, bounds, level, *, detailed=True, sidewalk_edges=None, sidewalk_nodes=None,
+                fill_pieces=None):
         refs = self.graph.query(_expand(bounds, REACH * 2), level)
         patches, ramp_shoulders = [], []
         nodes = set()
         for ref in refs:
             edge = self._edge(abs(ref))
             nodes.update((edge["a"], edge["b"]))
-            patches.extend(self._ribbon(ref, bounds, detailed=detailed and level == 0,
-                                        ramp_shoulders=ramp_shoulders, sidewalk_edges=sidewalk_edges))
+            mark = len(ramp_shoulders)
+            ribbon = self._ribbon(ref, bounds, detailed=detailed and level == 0,
+                                  ramp_shoulders=ramp_shoulders, sidewalk_edges=sidewalk_edges)
+            if fill_pieces is not None and not self._layer(ref):
+                fill_pieces.update(id(piece) for piece in ribbon if piece[3] is not None)
+                fill_pieces.update(id(piece) for piece in ramp_shoulders[mark:] if piece[3] is not None)
+            patches.extend(ribbon)
         for node in sorted(nodes):
             x, z = self.graph.nodes[node]["xz"]
             x0, z0, x1, z1 = _expand(bounds, REACH * 2)
             if x0 <= x <= x1 and z0 <= z <= z1:
-                patches.extend(self._junction(node)[1])
+                junction = self._junction(node)[1]
+                if fill_pieces is not None and self._node_layer(node) > 0 and any(
+                    not self._layer(ref) for ref in self.graph.nodes[node]["mouths"]
+                ):
+                    fill_pieces.update(id(piece) for piece in junction)
+                patches.extend(junction)
         # A shoulder can overlap the adjacent bore's driving lane on a
         # skew approach. Let the carriageway retain its own grade.
         if sidewalk_nodes is not None:
@@ -474,9 +488,10 @@ class StreetSurface(StreetContact):
         keep[plant[hit]] = False
         return keep
 
-    def _triangles(self, bounds, level, *, contact=False):
+    def _triangles(self, bounds, level, *, contact=False, fill=None):
         """Assign same-grade overlaps once, then cut on the shared terrain planes."""
-        pieces = self._pieces(bounds, level)
+        fill_pieces = set() if fill is not None else None
+        pieces = self._pieces(bounds, level, fill_pieces=fill_pieces)
         if not pieces:
             return np.empty((0, 3, 3)), np.empty((0, 3))
         # At a grade-separated fork a sidewalk may overlap the diverging lane.
@@ -519,9 +534,14 @@ class StreetSurface(StreetContact):
         if not len(xz):
             return np.empty((0, 3, 3)), np.empty((0, 3))
         owners = owners[parents]
-        y = self._grade(xz, cells[parents]) + _layer_height(layers[owners, None])
+        grade = self._grade(xz, cells[parents])
         rises = np.asarray([(*piece[3][0], piece[3][1]) if piece[3] is not None else (0, 0, 0) for piece in pieces])
-        y += np.sum(xz * rises[owners, None, :2], axis=-1) + rises[owners, None, 2]
+        elevation = (_layer_height(layers[owners, None])
+                     + np.sum(xz * rises[owners, None, :2], axis=-1) + rises[owners, None, 2])
+        y = grade + elevation
+        if fill is not None:
+            eligible = np.asarray([id(piece) in fill_pieces for piece in pieces])[owners]
+            fill.extend((grade, elevation, eligible))
         colors = np.asarray([piece[1] for piece in pieces])
         return np.stack((xz[..., 0], y, xz[..., 1]), axis=-1), colors[owners]
 
@@ -576,7 +596,22 @@ class StreetSurface(StreetContact):
     def mesh(self, level, a, b, *, structures=True):
         """Return triangles with node-local x/z and absolute y."""
         x, z, side = self.terrain.node_box(level, a, b)
-        triangles, colors = self._triangles((x, z, x + side, z + side), level)
+        bounds = (x, z, x + side, z + side)
+        fill = [] if structures and self._packed else None
+        triangles, colors = self._triangles(bounds, level, fill=fill)
+        support = None
+        asphalt = None
+        if fill:
+            embankment = self.structures.embankment(level, a, b)
+            if embankment is None:
+                from contravia.stream.structures import weld_fill_top
+
+                support = self.structures.fill(bounds, triangles, *fill)
+                if len(support):
+                    support = weld_fill_top(support, triangles, None)
+            else:
+                _, support, caps = embankment
+                triangles, colors, asphalt, cap_colors = _replace_supported_asphalt(triangles, colors, fill[-1], caps)
         if self._packed and level <= 1:
             pavement, paint = self._sidewalk_triangles((x, z, x + side, z + side))
             if pavement is not None:
@@ -589,14 +624,28 @@ class StreetSurface(StreetContact):
         triangles[flip] = triangles[flip][:, [0, 2, 1]]
         normals[flip] *= -1
         if structures:
-            bounds = (x, z, x + side, z + side)
-            shell, paint = clip_sections(self.structures, bounds, level)
+            shell, paint = clip_sections(self.structures, bounds, level, (a, b))
+            # Caps and retaining walls are faces of one oriented solid. An
+            # almost collinear cap can change projected sign at float32
+            # precision. Flipping it would reverse its edge against the wall.
+            if asphalt is not None and len(asphalt):
+                shell = np.concatenate((shell, asphalt))
+                paint = np.concatenate((paint, cap_colors))
+            if support is not None and len(support):
+                from contravia.stream.rules.structures import FILL_COLOR
+
+                shell = np.concatenate((shell, support))
+                paint = np.concatenate((paint, np.broadcast_to(FILL_COLOR, (len(support), 3))))
             triangles = np.concatenate((triangles, shell))
             colors = np.concatenate((colors, paint))
             normals = np.concatenate((normals, np.cross(shell[:, 1] - shell[:, 0], shell[:, 2] - shell[:, 0])))
         if not len(triangles):
             return None
-        normals /= np.linalg.norm(normals, axis=1)[:, None]
+        lengths = np.linalg.norm(normals, axis=1)
+        valid = lengths > 0
+        if not valid.all():
+            triangles, normals, colors, lengths = triangles[valid], normals[valid], colors[valid], lengths[valid]
+        normals /= lengths[:, None]
         positions = (triangles - [x, 0, z]).reshape(-1, 3).astype(np.float32)
         return MeshData(positions, np.repeat(normals, 3, axis=0).astype(np.float32),
                         np.repeat(colors, 3, axis=0).astype(np.float32),
@@ -727,6 +776,63 @@ class StreetSurface(StreetContact):
         """Keep the driving camera in the bore at grade-separated crossings."""
         return self.structures.roof(x, z, above)
 
+
+
+def _replace_supported_asphalt(roads, colors, eligible, caps):
+    """Draw the solid's top in place of the matching road patches."""
+    from contravia.stream.structures import _height_on_triangles
+
+    if not len(caps) or not np.any(eligible):
+        return roads, colors, caps[:0], colors[:0]
+    refs = np.flatnonzero(eligible)
+    road_plan = roads[refs][..., [0, 2]]
+    cap_plan = caps[..., [0, 2]]
+    road_polys = shapely.polygons(road_plan)
+    cap_polys = shapely.polygons(cap_plan)
+    cap, road = shapely.STRtree(road_polys).query(cap_polys, predicate="intersects")
+    overlap = shapely.intersection(cap_polys[cap], road_polys[road])
+    area = shapely.area(overlap)
+    positive = area > 1e-10
+    cap, road, area = cap[positive], road[positive], area[positive]
+    if not len(cap):
+        return roads, colors, caps[:0], colors[:0]
+
+    # In a grade-separated crossing, overlapping projections can have
+    # different heights. The difference is affine on each intersection,
+    # so its extrema occur at the vertices.
+    points, pairs = shapely.get_coordinates(overlap[positive], return_index=True)
+    cap_y = _height_on_triangles(cap_plan[cap[pairs]], caps[cap[pairs], :, 1], points)
+    road_y = _height_on_triangles(road_plan[road[pairs]], roads[refs[road[pairs]], :, 1], points)
+    deviation = np.zeros(len(area))
+    np.maximum.at(deviation, pairs, abs(cap_y - road_y))
+    same_grade = deviation < .002
+    cap, road, area = cap[same_grade], road[same_grade], area[same_grade]
+    if not len(cap):
+        return roads, colors, caps[:0], colors[:0]
+
+    # Take the material from the source with the largest shared area.
+    materials = np.full(len(caps), -1)
+    cuts = {}
+    for pair in np.argsort(area, kind="stable"):
+        c, r = cap[pair], road[pair]
+        materials[c] = refs[r]
+        cuts.setdefault(r, []).append(c)
+    covered = materials >= 0
+    cut_roads = np.array(list(cuts))
+    remainder = shapely.difference(road_polys[cut_roads], [shapely.union_all(cap_polys[cs]) for cs in cuts.values()])
+    parts, sources = _parts(remainder, refs[cut_roads])
+    pieces, parents = shapely.get_parts(shapely.constrained_delaunay_triangles(parts), return_index=True)
+    sources = sources[parents]
+    coords = shapely.get_coordinates(pieces).reshape(-1, 4, 2)[:, :3]
+    keep = np.ones(len(roads), dtype=bool)
+    keep[refs[cut_roads]] = False
+    triangles = [roads[keep]]
+    paint = [colors[keep]]
+    if len(coords):
+        y = _height_on_triangles(roads[sources][..., [0, 2]], roads[sources, :, 1], coords)
+        triangles.append(np.stack((coords[..., 0], y, coords[..., 1]), axis=-1))
+        paint.append(colors[sources])
+    return np.concatenate(triangles), np.concatenate(paint), caps[covered], colors[materials[covered]]
 
 
 def _parts(geometries, owners):

@@ -338,14 +338,25 @@ class Terrain:
 
             from contravia.stream.structures import cut_ground
 
+            embankment = structures.embankment(level, a, b)
+            if embankment is not None:
+                mesh = embankment[0]
+                positions, normals, faces = mesh.positions, mesh.normals, mesh.indices
+                if cover:
+                    colors, surf, weights = mesh.colors, mesh.surfaces, mesh.facade
+                else:
+                    colors = shade(np.tile(np.asarray(GROUND, np.float32), (len(positions), 1)), normals, level)
+                    surf, weights = np.zeros(len(positions), np.int32), None
             radius = width + 0.001
-            opening = structures.opening((x0 - radius, z0 - radius, x0 + side + radius, z0 + side + radius), level)
-            if not opening.is_empty:
+            bounds = (x0 - radius, z0 - radius, x0 + side + radius, z0 + side + radius)
+            opening = structures.opening(bounds, level)
+            roofs = structures.ceiling_faces(bounds, level)
+            if not opening.is_empty or len(roofs):
                 channels = dict(positions=positions, normals=normals, colors=colors, surfaces=surf)
                 if weights is not None:
                     channels["weights"] = weights
                 opening = shapely.transform(opening, lambda xz: xz - [x0, z0])
-                channels, faces = cut_ground(opening, channels, faces)
+                channels, faces = cut_ground(opening, channels, faces, roofs=roofs - [x0, 0, z0])
                 positions, normals, colors, surf = (channels[k] for k in ("positions", "normals", "colors", "surfaces"))
                 weights = channels.get("weights")
 
