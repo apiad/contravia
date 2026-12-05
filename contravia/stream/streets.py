@@ -603,7 +603,14 @@ class StreetSurface(StreetContact):
         """The cached block-face builder; its work belongs to a tile builder, never to a frame."""
         return self._blocks
 
-    def _top(self, level, a, b, structures):
+    def _top(self, level, a, b):
+        """Return the rendered road and sidewalk top, including oriented caps."""
+        triangles, colors, _, caps, cap_colors = self._mesh_parts(level, a, b, True)
+        if caps is not None:
+            return np.concatenate((triangles, caps)), np.concatenate((colors, cap_colors))
+        return triangles, colors
+
+    def _mesh_parts(self, level, a, b, structures):
         """Share each rendered top even when the floor and street builders miss together."""
         with self._top_locks[hash((level, a, b)) % len(self._top_locks)]:
             return self._cached_top(level, a, b, structures)
@@ -643,9 +650,7 @@ class StreetSurface(StreetContact):
         x, z, side = self.terrain.node_box(level, a, b)
         block = shapely.union_all([face.polygon for face in faces])
         block = block.intersection(shapely.box(x, z, x + side, z + side))
-        triangles, _, _, asphalt, _ = self._top(level, a, b, True)
-        if asphalt is not None:
-            triangles = np.concatenate((triangles, asphalt))
+        triangles, _ = self._top(level, a, b)
         road = shapely.polygons(triangles[..., [0, 2]])
         road = road[shapely.relate_pattern(road, block, "2********")]
         floor = block.difference(shapely.union_all(road))
@@ -655,7 +660,7 @@ class StreetSurface(StreetContact):
         """Return triangles with node-local x/z and absolute y."""
         x, z, side = self.terrain.node_box(level, a, b)
         bounds = (x, z, x + side, z + side)
-        triangles, colors, support, asphalt, cap_colors = self._top(level, a, b, structures)
+        triangles, colors, support, asphalt, cap_colors = self._mesh_parts(level, a, b, structures)
         triangles = triangles.copy()
         if not len(triangles) and not structures:
             return None
