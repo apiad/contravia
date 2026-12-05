@@ -52,13 +52,75 @@ def _footprints(left, right, mask):
     return shapely.make_valid(shapely.polygons(rows[mask]))
 
 
+def _height_on_triangles(plan, elevations, xy):
+    """Sample affine heights on triangles, once per point or triangle vertex."""
+    origin, b, c = np.moveaxis(plan, 1, 0)
+    a, b = b - origin, c - origin
+    matrix = np.stack((a, b), axis=-1)
+    if xy.ndim == 3:
+        weights = np.linalg.solve(matrix, np.swapaxes(xy - origin[:, None], 1, 2))
+        return elevations[:, :1] + np.einsum("ni,nij->nj", elevations[:, 1:] - elevations[:, :1], weights)
+    weights = np.linalg.solve(matrix, (xy - origin)[..., None])[..., 0]
+    return elevations[:, 0] + np.sum((elevations[:, 1:] - elevations[:, :1]) * weights, axis=1)
+
+
+def _tunnel_liner(contours, floor, ceiling, wall_spans, portal_a, portal_b, *, solid=False):
+    """Use one occupied section around an empty bore on the packed contours."""
+    from manifoldx._core_native import contour_prism_shell
+
+    stations = len(contours)
+    origin = contours[0, 0]
+    plan = (contours - origin).reshape(-1, 2)
+    ceiling = np.broadcast_to(ceiling[:, None], floor.shape)
+    heights = np.stack((floor - rules.DECK, floor, ceiling, ceiling + rules.WALL), axis=-1)
+    triangles = []
+    cells = []
+    for station in range(stations - 1):
+        for strip in range(3):
+            a = station * 4 + strip
+            triangles.extend(([a, a + 4, a + 5], [a, a + 5, a + 1]))
+            # Surface 0 is the visible road deck, drawn by the street mesh.
+            # Surface 2 is the ceiling used by camera and contact queries.
+            retain_wall = wall_spans[station, strip]
+            floor_cell = [1, int(retain_wall), 1]
+            wall_cell = [1, 1, 1] if retain_wall else None
+            roof_cell = [1 if retain_wall else 2, 1, 1]
+            cells.extend((floor_cell, wall_cell, roof_cell) * 2)
+    vertices, faces, materials = contour_prism_shell(
+        plan.tolist(), triangles, 4, heights.ravel().tolist(), cells)
+    ids = np.asarray(faces)
+    materials = np.asarray(materials)
+    # The next ref supplies the continuation through an internal mouth.
+    stations_of_vertices = ids // 16
+    keep = materials != 0
+    if not portal_a:
+        keep &= ~(stations_of_vertices == 0).all(axis=1)
+    if not portal_b:
+        keep &= ~(stations_of_vertices == stations - 1).all(axis=1)
+    points = np.asarray(vertices) + [origin[0], 0, origin[1]]
+    face_points = points[ids[keep]]
+    ceiling_faces = face_points[materials[keep] == 2]
+    parts = (
+        (face_points[materials[keep] == 1], rules.CONCRETE_COLOR, True),
+        (ceiling_faces, rules.UNDERSIDE_COLOR, True),
+    )
+    if solid:
+        # A continuation face closes the Boolean operand only. It never
+        # becomes visible at a connection between alignments.
+        materials[~keep & (materials != 0)] = 3
+        return parts, ceiling_faces, (points, ids, materials)
+    return parts, ceiling_faces
+
+
 class Structures:
     """Share complete profiles between road, shells, openings and contact queries."""
 
     def __init__(self, surface):
         self.surface = surface
         self.profile = lru_cache(maxsize=256)(self.profile)
-        self.parts = lru_cache(maxsize=128)(self.parts)
+        self._parts = lru_cache(maxsize=128)(self._parts)
+        self._join_liners = lru_cache(maxsize=32)(self._join_liners)
+        self.embankment = lru_cache(maxsize=16)(self.embankment)
         self.approach = lru_cache(maxsize=128)(self.approach)
         self._near_tunnels = lru_cache(maxsize=64)(self._near_tunnels)
 
@@ -142,11 +204,24 @@ class Structures:
         portal_b = layer < 0 and not any(m != -ref and surface._layer(m) < 0 for m in ends)
         return starts, ends, portal_a, portal_b
 
+    def _portal_stations(self, ref, start, end):
+        """Sample the excavated throat on the same station grid as the road."""
+        from contravia.stream.streets import STEP
+
+        surface = self.surface
+        curve = surface._alignment(ref)
+        grade = surface._grade_ramp(ref, curve.length)
+        anchors = surface._ramp_anchors(curve.length, grade)
+        return sorted(set(curve.stations(STEP, start, end)).union(s for s in anchors if start < s < end))
+
     def parts(self, ref):
+        return self._parts(ref)[:4]
+
+    def _parts(self, ref):
         """Sweep the undersides, walls, roofs and portal faces over a single section."""
         profile = self.profile(ref)
         if profile is None:
-            return (), (), np.empty((0, 3, 3)), ()
+            return (), (), np.empty((0, 3, 3)), (), None
         surface = self.surface
         curve = surface._alignment(ref)
         starts, ends, portal_a, portal_b = self._structure_ends(ref)
@@ -168,6 +243,8 @@ class Structures:
         outer_l, outer_r = left - normal * rules.WALL, right + normal * rules.WALL
         parts = [(_sweep(bottom_r, bottom_l), rules.UNDERSIDE_COLOR)]
         if bridge:
+            closed_ends = tuple(i for i, mouths, signed_ref in ((0, starts, ref), (-1, ends, -ref))
+                                if not any(m != signed_ref and surface._layer(m) > 0 for m in mouths))
             for inner, outer, low in ((inner_l, outer_l, bottom_l), (inner_r, outer_r, bottom_r)):
                 top = inner.copy()
                 top[:, 1] += rules.PARAPET
@@ -176,36 +253,61 @@ class Structures:
                 keep = self._clear_side(ref, inner[:, [0, 2]], low[:, 1], top[:, 1])
                 parts.extend((_sweep(a, b).reshape(-1, 2, 3, 3)[keep].reshape(-1, 3, 3), rules.CONCRETE_COLOR)
                              for a, b in ((inner, top), (top, rim), (rim, foot), (foot, low)))
-            for i, mouths, signed_ref in ((0, starts, ref), (-1, ends, -ref)):
-                if not any(m != signed_ref and surface._layer(m) > 0 for m in mouths):
-                    parts.append((_quad(inner_l[i], inner_r[i], bottom_r[i], bottom_l[i]), rules.CONCRETE_COLOR))
+                for i in closed_ends:
+                    if keep[i]:
+                        # Split the cap at the deck edge so it joins both the
+                        # inboard parapet and the existing deck end face.
+                        cap = np.concatenate((_quad(inner[i], foot[i], rim[i], top[i]),
+                                              [[inner[i], low[i], foot[i]]]))
+                        parts.append((cap, rules.CONCRETE_COLOR))
+            for i in closed_ends:
+                parts.append((_quad(inner_l[i], inner_r[i], bottom_r[i], bottom_l[i]), rules.CONCRETE_COLOR))
             parts.extend(self.piers(ref, profile))
-            return tuple(parts), (), np.empty((0, 3, 3)), ()
+            return tuple(parts), (), np.empty((0, 3, 3)), (), None
         roof_y = np.maximum(ly, ry) + rules.ROOF
         roof_l, roof_r = _xyz(left, roof_y), _xyz(right, roof_y)
         top_l, top_r = _xyz(outer_l, roof_y + rules.WALL), _xyz(outer_r, roof_y + rules.WALL)
         roof = _sweep(roof_l, roof_r)
-        parts.append((roof, rules.UNDERSIDE_COLOR))
-        parts.append((_sweep(top_l, top_r), rules.CONCRETE_COLOR))
         sides_retained = []
+        side_parts = []
         for side, bottom, ceiling, outer, top in ((left, bottom_l, roof_l, outer_l, top_l),
-                                                  (right, bottom_r, roof_r, outer_r, top_r)):
+                                                   (right, bottom_r, roof_r, outer_r, top_r)):
             outer_bottom = _xyz(outer, bottom[:, 1])
             keep = (self._clear_side(ref, side, bottom[:, 1], ceiling[:, 1], open_cut=True)
                     & self._clear_side(ref, outer, bottom[:, 1], top[:, 1], open_cut=True))
             sides_retained.append(keep)
-            for a, b in ((bottom, ceiling), (top, outer_bottom)):
-                parts.append((_sweep(a, b).reshape(-1, 2, 3, 3)[keep].reshape(-1, 3, 3), rules.CONCRETE_COLOR))
+            if not surface._packed:
+                for a, b in ((bottom, ceiling), (top, outer_bottom)):
+                    side_parts.append(
+                        (_sweep(a, b).reshape(-1, 2, 3, 3)[keep].reshape(-1, 3, 3), rules.CONCRETE_COLOR))
+        solid = None
+        if surface._packed:
+            left_wall, right_wall = sides_retained
+            liner, roof, solid = _tunnel_liner(
+                np.stack((outer_l, left, right, outer_r), axis=1),
+                np.stack((ly, ly, ry, ry), axis=1),
+                roof_y,
+                np.column_stack((left_wall, np.zeros(len(left_wall), dtype=bool), right_wall)),
+                portal_a,
+                portal_b,
+                solid=True,
+            )
+            parts = list(liner)
+        else:
+            parts.extend(((roof, rules.UNDERSIDE_COLOR), (_sweep(top_l, top_r), rules.CONCRETE_COLOR)))
+            parts.extend(side_parts)
         gl, gr = surface.grade_at(outer_l), surface.grade_at(outer_r)
         cuts, water_cuts = [], []
         portals = [(i, a, b) for present, i, a, b in ((portal_a, 0, 0, transition_a),
                                                      (portal_b, -1, transition_b, curve.length)) if present]
         for i, a, b in portals:
             if b > a:
-                faces, opening, water = self.open_cut(ref, [a, b])
+                faces, opening, water = self.open_cut(ref, self._portal_stations(ref, a, b))
                 parts.extend(faces)
                 cuts.extend(opening)
                 water_cuts.extend(water)
+            if surface._packed:
+                continue  # the liner already closes its thickness around the opening
             # The façade closes the wall and roof thickness around the opening.
             l, r = top_l[i].copy(), top_r[i].copy()
             l[1] = max(l[1], gl[i] + rules.COPING)
@@ -220,7 +322,40 @@ class Structures:
         # of the terrain, the complete footprint removes any intersecting ground.
         exposed = roof_y + rules.WALL > np.minimum(gl, gr)
         cuts.extend(_footprints(outer_l, outer_r, exposed[:-1] | exposed[1:]))
-        return tuple(parts), tuple(cuts), roof, tuple(water_cuts)
+        return tuple(parts), tuple(cuts), roof, tuple(water_cuts), solid
+
+    def _join_liners(self, refs):
+        """Emit the exterior of neighboring liner volumes with source materials."""
+        solids = [self._parts(ref)[4] for ref in refs]
+        low = [points.min(axis=0) for points, _, _ in solids]
+        high = [points.max(axis=0) for points, _, _ in solids]
+        if not any((low[a] <= high[b]).all() and (low[b] <= high[a]).all()
+                   for a in range(len(refs)) for b in range(a)):
+            return tuple(part for ref in refs for part in self._parts(ref)[0][:2])
+        from manifoldx._core_native import contour_solid_union
+
+        points, faces, materials = contour_solid_union(
+            [(positions.tolist(), indices.tolist(), surfaces.tolist()) for positions, indices, surfaces in solids])
+        triangles = np.asarray(points)[np.asarray(faces)]
+        materials = np.asarray(materials)
+        return (
+            (triangles[materials == 1], rules.CONCRETE_COLOR, True),
+            (triangles[materials == 2], rules.UNDERSIDE_COLOR, True),
+        )
+
+    def draw_parts(self, bounds, level, *, retaining=None):
+        """Assemble packed liners before clipping the visible skin to a tile."""
+        parts, liners = [], []
+        for ref in self.refs(bounds, level):
+            section, _, _, _, solid = self._parts(ref)
+            if solid is None:
+                parts.extend(section)
+            else:
+                liners.append(ref)
+                _append_open_cut(section[2:], parts, retaining)
+        if liners:
+            parts.extend(self._join_liners(tuple(sorted(liners))))
+        return parts
 
     def _near_tunnels(self, a, b):
         x, z = a * 25, b * 25
@@ -267,6 +402,155 @@ class Structures:
             return (), (), ()
         return self.open_cut(ref, stations)
 
+    def fill(self, bounds, triangles, grade, elevation, eligible, *, solid=False, foundation=None):
+        """Return exterior fill walls under supported raised road patches.
+
+        The terrain union uses the complete solid. The standalone fallback
+        emits exterior walls and omits faces on shared tile boundaries.
+        """
+        from manifoldx._core_native import contour_column_union
+
+        empty = None if solid else np.empty((0, 3, 3))
+        selected = np.flatnonzero(eligible & (elevation.max(axis=1) > 1e-8))
+        if not len(selected):
+            return empty
+        origin = np.array(bounds[:2])
+        plan = triangles[..., [0, 2]] - origin
+        footprints = shapely.polygons(plan)
+        candidates = footprints[selected]
+        # Keep the positive part of each affine ramp patch, ending precisely
+        # on the line where its rise disappears.
+        for i in np.flatnonzero((elevation[selected] < 0).any(axis=1)):
+            ref = selected[i]
+            row, offsets = plan[ref], elevation[ref]
+            ring = []
+            for a, b, low, high in zip(row, np.roll(row, -1, axis=0), offsets, np.roll(offsets, -1)):
+                if low >= 0:
+                    ring.append(a)
+                if low * high < 0:
+                    ring.append(a + (b - a) * (low / (low - high)))
+            candidates[i] = shapely.Polygon(ring)
+        # Never put fill through another deck, including dips and untagged
+        # lower approaches. Intersect projected road patches before comparing
+        # their actual affine grades.
+        near, other = shapely.STRtree(footprints).query(candidates, predicate="intersects")
+        overlap = shapely.intersection(candidates[near], footprints[other])
+        positive = shapely.area(overlap) > 1e-8
+        near, other, overlap = near[positive], other[positive], overlap[positive]
+        probes, owners = shapely.get_coordinates(overlap, return_index=True)
+        above = (_height_on_triangles(plan[selected[near[owners]]], triangles[selected[near[owners]], :, 1], probes)
+                 - _height_on_triangles(plan[other[owners]], triangles[other[owners], :, 1], probes))
+        occluded = np.unique(owners[above > rules.FILL_MIN_RISE])
+        if len(occluded):
+            cuts = {}
+            for i in occluded:
+                cuts.setdefault(near[i], []).append(overlap[i])
+            for i, exclusions in cuts.items():
+                candidates[i] = shapely.difference(
+                    candidates[i], shapely.buffer(shapely.union_all(exclusions), rules.FILL_CLEARANCE))
+        valid = ~shapely.is_empty(candidates)
+        selected, candidates = selected[valid], candidates[valid]
+        if not len(selected):
+            return empty
+        # Union the support before triangulation so internal road bands
+        # do not contribute boundary walls.
+        area = shapely.union_all(shapely.set_precision(candidates, rules.FILL_SNAP))
+        rings = shapely.get_rings(shapely.get_parts(area))
+        ring_points = [shapely.get_coordinates(ring)[:-1] for ring in rings]
+        if not ring_points:
+            return empty
+        points, counts = np.unique(np.concatenate(ring_points), axis=0, return_counts=True)
+        # A point contact between boundary rings would extrude into an
+        # edge shared by four walls. Separate the footprints locally.
+        if (counts > 1).any():
+            contacts = shapely.points(points[counts > 1])
+            gap = shapely.union_all(shapely.buffer(contacts, rules.FILL_POINT_GAP, quad_segs=4))
+            area = shapely.difference(shapely.set_precision(area, 0), gap)
+        # The snapped outline removes slivers at the outside of the fill. Keep the
+        # original triangle underneath each clipped patch so its affine grade
+        # and creases agree with both the road mesh and wheel contact.
+        clipped = shapely.intersection(candidates, shapely.set_precision(area, 0), grid_size=0)
+        parts, parents = shapely.get_parts(shapely.constrained_delaunay_triangles(clipped), return_index=True)
+        coords = shapely.get_coordinates(parts).reshape(-1, 4, 2)[:, :3].astype(np.float32)
+        refs = selected[parents]
+        top = _height_on_triangles(plan[refs], triangles[refs, :, 1], coords)
+        base = _height_on_triangles(plan[refs], grade[refs], coords)
+        rise = np.maximum(0., top - base)
+        low = base - rules.FILL_EMBED * np.minimum(rise / rules.FILL_MIN_RISE, 1)
+        if foundation is not None:
+            low = np.full_like(low, foundation)
+        high = base + rise
+        edges = coords[:, 1:] - coords[:, :1]
+        projected_area = abs(edges[:, 0, 0] * edges[:, 1, 1] - edges[:, 0, 1] * edges[:, 1, 0])
+        keep = (projected_area > 1e-8) & ((high - low).max(axis=1) > 1e-5)
+        if not keep.any():
+            return empty
+        columns = np.concatenate((coords, low[..., None], high[..., None]), axis=2)
+        vertices, faces, materials = contour_column_union(columns[keep].tolist(), [0, 2, 1])
+        if not faces:
+            return empty
+        walls = np.asarray(vertices)[np.asarray(faces)]
+        materials = np.asarray(materials)
+        dimensions = np.asarray(bounds[2:]) - origin
+        for axis, extent in zip((0, 2), dimensions):
+            side = walls[:, :, axis]
+            seam = (np.abs(side) <= rules.FILL_SNAP).all(axis=1)
+            seam |= (np.abs(side - extent) <= rules.FILL_SNAP).all(axis=1)
+            materials[seam & (materials == 1)] = 3
+        if solid:
+            return vertices, faces, materials.tolist()
+        return walls[materials == 1] + [origin[0], 0, origin[1]]
+
+    def embankment(self, level, a, b):
+        """Return the exposed terrain, walls and asphalt from the same solid union."""
+        from contravia.stream.street_section import REACH
+        from contravia.stream.streets import _expand
+
+        surface = self.surface
+        terrain = surface.terrain
+        if not surface._packed or level > 1:
+            return None
+        x, z, side = terrain.node_box(level, a, b)
+        bounds = (x, z, x + side, z + side)
+        if not any(surface._layer(ref) > 0 for ref in surface.graph.query(_expand(bounds, REACH + 45), 0)):
+            return None
+        if level == 1:
+            shared = self._coarse_embankment(a, b, side)
+            if shared is not None:
+                return shared
+        fill = []
+        triangles, _ = surface._triangles(bounds, level, fill=fill)
+        if not fill or not len(triangles):
+            return None
+        ground = terrain.mesh(level, a, b)
+        if ground is None:
+            return None
+        # Run the columns below the actual terrain. A road's sampled grade
+        # can sit above the terrain triangles ultimately used for rendering.
+        foundation = min(ground.positions[:, 1].min(), triangles[..., 1].min()) - 1.
+        support = self.fill(bounds, triangles, *fill, solid=True, foundation=foundation)
+        if support is None:
+            return None
+        union = _terrain_fill_union(ground, side, support)
+        if union is None:
+            return None
+        terrain_mesh, walls, caps = union
+        return terrain_mesh, walls + [x, 0, z], caps + [x, 0, z]
+
+    def _coarse_embankment(self, a, b, side):
+        """Publish the same fine-tile bank and terrain faces in the parent tile."""
+        tiles = [(2 * a + dx, 2 * b + dz) for dz in range(2) for dx in range(2)]
+        banks = [self.embankment(0, *tile) for tile in tiles]
+        if not any(bank is not None for bank in banks):
+            return None
+        terrain = self.surface.terrain
+        meshes = [terrain.mesh(0, *tile) if bank is None else bank[0] for tile, bank in zip(tiles, banks)]
+        if any(mesh is None or mesh.facade is None for mesh in meshes):
+            return None
+        walls = np.concatenate([bank[1] for bank in banks if bank is not None])
+        caps = np.concatenate([bank[2] for bank in banks if bank is not None])
+        return _join_terrain_children(meshes, side), walls, caps
+
     def open_cut(self, ref, stations, *, water_only=False):
         """Sweep retaining walls along a ramp or the short road in front of a portal."""
         from contravia.rules.ground import WATER_Y
@@ -310,6 +594,11 @@ class Structures:
         footprints.extend(g for ref in self.approaches(bounds, level) for g in self.approach(ref)[1])
         return shapely.intersection(shapely.union_all(footprints), shapely.box(*bounds))
 
+    def ceiling_faces(self, bounds, level):
+        """Return the nearby bore ceilings, including those beneath intact terrain."""
+        roofs = [self.parts(ref)[2] for ref in self.refs(bounds, level) if self.surface._layer(ref) < 0]
+        return np.concatenate(roofs) if roofs else np.empty((0, 3, 3))
+
     def sea_opening(self, bounds):
         """Cut the sea plane where it crosses a low, open tunnel approach."""
         cuts = []
@@ -330,7 +619,7 @@ class Structures:
             length = self.surface._alignment(ref).length
             for present, a, b in ((portal_a, 0, start), (portal_b, end, length)):
                 if present and b > a:
-                    cuts.extend(self.open_cut(ref, [a, b], water_only=True)[2])
+                    cuts.extend(self.open_cut(ref, self._portal_stations(ref, a, b), water_only=True)[2])
         return shapely.union_all(cuts)
 
     def piers(self, ref, profile):
@@ -366,13 +655,95 @@ class Structures:
                 yield _sweep(low, high), rules.CONCRETE_COLOR
 
 
-def clip_sections(structures, bounds, level):
+def _append_open_cut(section, parts, retaining):
+    for part in section:
+        if not len(part[0]):
+            continue
+        target = retaining if retaining is not None and part[1] == rules.CONCRETE_COLOR else parts
+        target.append(part)
+
+
+def _portal_rim(structures, bounds, level, tile):
+    """Find the emitted terrain edges that define the actual opening rim."""
+    from contravia.stream.streets import _expand
+
+    opening = structures.opening(_expand(bounds, 0.001), level)
+    if opening.is_empty:
+        return np.empty((0, 2, 3))
+    ground = structures.surface.terrain.mesh(level, *tile, structures=structures)
+    if ground is None:
+        return np.empty((0, 2, 3))
+    x, z = bounds[:2]
+    triangles = ground.positions[ground.indices.reshape(-1, 3)] + [x, 0, z]
+    normal = np.cross(triangles[:, 1] - triangles[:, 0], triangles[:, 2] - triangles[:, 0])
+    edges = triangles[normal[:, 1] > 1e-8][:, [[0, 1], [1, 2], [2, 0]]].reshape(-1, 2, 3)
+    plan = edges[..., [0, 2]]
+    outline = opening.boundary
+    inside = ((plan >= np.asarray(bounds[:2]) - 0.0002) &
+              (plan <= np.asarray(bounds[2:]) + 0.0002)).all(axis=(1, 2))
+    on_rim = inside & (shapely.distance(shapely.points(plan), outline) < 0.0002).all(axis=1)
+    on_rim &= shapely.distance(shapely.points(plan.mean(axis=1)), outline) < 0.0002
+    return edges[on_rim & (plan[:, 0] != plan[:, 1]).any(axis=1)]
+
+
+def _join_retaining_rim(walls, rim):
+    """Use the ground's directed rim edge as the top of each matching wall span."""
+    lines = shapely.linestrings(rim[..., [0, 2]])
+    tree = shapely.STRtree(lines)
+    joined, untouched = [], []
+    for pair in walls.reshape(-1, 2, 3, 3):
+        foot_a, foot_b, top_b = pair[0]
+        top_a = pair[1, 2]
+        start, end = foot_a[[0, 2]], foot_b[[0, 2]]
+        along = end - start
+        run = np.linalg.norm(along)
+        if run == 0:
+            untouched.extend(pair)
+            continue
+        candidates = tree.query(shapely.LineString([start, end]), predicate="dwithin", distance=0.0002)
+        controls = {0.: top_a, 1.: top_b}
+        reverse = None
+        for edge in rim[np.sort(candidates)]:
+            xy = edge[:, [0, 2]] - start
+            station = xy @ along / run ** 2
+            if station.min() < -0.0002 / run or station.max() > 1 + 0.0002 / run:
+                continue
+            if np.linalg.norm(xy - station[:, None] * along, axis=1).max() > 0.0002:
+                continue
+            if (edge[:, 1] <= foot_a[1] + station * (foot_b[1] - foot_a[1])).any():
+                continue
+            reverse = station[0] > station[1]
+            for t, point in zip(station, edge):
+                key = round(float(np.clip(t, 0, 1)), 8)
+                controls[key] = point
+        if reverse is None:
+            untouched.extend(pair)
+            continue
+        stations = sorted(controls)
+        for low, high in zip(stations[:-1], stations[1:]):
+            top_a, top_b = controls[low], controls[high]
+            a, b = top_a.copy(), top_b.copy()
+            a[1] = foot_a[1] + low * (foot_b[1] - foot_a[1])
+            b[1] = foot_a[1] + high * (foot_b[1] - foot_a[1])
+            faces = _quad(a, b, top_b, top_a)
+            joined.extend(faces[:, [0, 2, 1]] if reverse else faces)
+    return np.asarray(untouched).reshape(-1, 3, 3), np.asarray(joined).reshape(-1, 3, 3)
+
+
+def clip_sections(structures, bounds, level, tile=None):
     """Clip shell triangles in 3D, including vertical faces on a node boundary."""
     x, z, u, v = bounds
     triangles, colors = [], []
-    parts = [part for ref in structures.refs(bounds, level) for part in structures.parts(ref)[0]]
-    parts.extend(part for ref in structures.approaches(bounds, level) for part in structures.approach(ref)[0])
-    for faces, color in parts:
+    retaining = [] if tile is not None and structures.surface._packed and level <= 1 else None
+    parts = structures.draw_parts(bounds, level, retaining=retaining)
+    for ref in structures.approaches(bounds, level):
+        _append_open_cut(structures.approach(ref)[0], parts, retaining)
+    if retaining:
+        rim = _portal_rim(structures, bounds, level, tile)
+        for walls, color in retaining:
+            untouched, joined = _join_retaining_rim(walls, rim)
+            parts.extend(((untouched, color), (joined, color, True)))
+    for faces, color, *oriented in parts:
         low, high = faces.min(axis=1), faces.max(axis=1)
         keep = (high[:, 0] >= x) & (high[:, 2] >= z) & (low[:, 0] < u) & (low[:, 2] < v)
         for face in faces[keep]:
@@ -389,20 +760,253 @@ def clip_sections(structures, bounds, level):
             for i in range(1, len(polygon) - 1):
                 a, b, c = polygon[0], polygon[i], polygon[i + 1]
                 if np.linalg.norm(np.cross(b - a, c - a)) > 1e-8:
-                    triangles.extend(((a, b, c), (a, c, b)))
-                    colors.extend((color, color))
+                    triangles.append((a, b, c))
+                    colors.append(color)
+                    if not oriented:
+                        triangles.append((a, c, b))
+                        colors.append(color)
     return np.asarray(triangles).reshape(-1, 3, 3), np.asarray(colors).reshape(-1, 3)
 
 
-def cut_ground(opening, channels, faces):
-    """Subtract the opening from terrain faces and interpolate their vertex data."""
-    from contravia.stream.streets import _cross, _parts
+def _join_terrain_children(meshes, side):
+    """Keep the parent perimeter apron and remove the aprons between children."""
+    from manifoldx.streaming import MeshData
+
+    child = side / 2
+    offsets = [(0, 0, 0), (child, 0, 0), (0, 0, child), (child, 0, child)]
+    positions, indices = [], []
+    start = 0
+    for mesh, offset in zip(meshes, offsets):
+        indices_ = mesh.indices.reshape(-1, 3)
+        plan = mesh.positions[indices_][..., [0, 2]]
+        inside = ((plan >= 0) & (plan <= child)).all(axis=(1, 2))
+        parent = plan + [offset[0], offset[2]]
+        child_edge = (plan == 0).all(axis=1) | (plan == child).all(axis=1)
+        internal_edge = child_edge & (parent[:, 0] > 0) & (parent[:, 0] < side)
+        inside &= ~internal_edge.any(axis=1)
+        perimeter = ((parent < 0) | (parent > side)).any(axis=(1, 2))
+        positions.append((mesh.positions + offset).astype(np.float32))
+        indices.append(indices_[inside | perimeter].ravel() + start)
+        start += len(mesh.positions)
+    return MeshData(
+        positions=np.concatenate(positions),
+        normals=np.concatenate([mesh.normals for mesh in meshes]),
+        colors=np.concatenate([mesh.colors for mesh in meshes]),
+        indices=np.concatenate(indices),
+        surfaces=np.concatenate([mesh.surfaces for mesh in meshes]),
+        facade=np.concatenate([mesh.facade for mesh in meshes]),
+    )
+
+
+def _terrain_fill_union(ground, side, support):
+    """Keep the original terrain attributes on the native union's exposed faces."""
+    from manifoldx._core_native import contour_prism_shell, contour_solid_union
+    from manifoldx.streaming import MeshData
+
+    indices = ground.indices.reshape(-1, 3)
+    points = ground.positions[indices]
+    plans = points[..., [0, 2]]
+    inside = ((plans >= 0) & (plans <= side)).all(axis=(1, 2))
+    # Only the upward terrain faces under the fill contribute to the union.
+    # A shoreline refines and splits these faces between dry and wet materials.
+    upward = np.cross(points[:, 1] - points[:, 0], points[:, 2] - points[:, 0])[:, 1] > 1e-8
+    outline = np.asarray(support[0])[:, [0, 2]]
+    lower, upper = outline.min(axis=0) - 0.001, outline.max(axis=0) + 0.001
+    inside &= upward & (plans.max(axis=1) >= lower).all(axis=1) & (plans.min(axis=1) <= upper).all(axis=1)
+    top = indices[inside]
+    # The native contour format reserves three material IDs before the face IDs.
+    if not len(top) or len(top) + 3 > np.iinfo(np.uint16).max:
+        return None
+    plan, first, ids = np.unique(plans[inside].reshape(-1, 2), axis=0, return_index=True, return_inverse=True)
+    top_y = points[inside, :, 1].ravel()[first]
+    if not np.array_equal(points[inside, :, 1].ravel(), top_y[ids.ravel()]):
+        return None  # Overhanging geometry has no single height in a terrain column.
+    base = min(top_y.min(), min(p[1] for p in support[0])) - 1
+    elevations = np.column_stack((np.full(len(plan), base), top_y))
+    materials = [[3, i + 4, 3] for i in range(len(top))]
+    soil = contour_prism_shell(plan.tolist(), ids.reshape(-1, 3).tolist(), 2,
+                               elevations.ravel().tolist(), materials)
+    positions, faces, materials = contour_solid_union([soil, support])
+    triangles = np.asarray(positions)[np.asarray(faces)]
+    materials = np.asarray(materials)
+    terrain_faces = triangles[materials >= 4]
+    source = top[materials[materials >= 4] - 4]
+    weights = _triangle_weights(ground.positions[source][..., [0, 2]], terrain_faces[..., [0, 2]])
+
+    def extend(values):
+        extra = (weights @ values[source]).reshape(-1, values.shape[1])
+        return np.concatenate((values, extra.astype(values.dtype)))
+
+    offset = len(ground.positions)
+    mesh = MeshData(
+        positions=np.concatenate((ground.positions, terrain_faces.reshape(-1, 3).astype(np.float32))),
+        normals=extend(ground.normals),
+        colors=extend(ground.colors),
+        indices=np.concatenate((indices[~inside].ravel(), np.arange(offset, offset + len(source) * 3, dtype=np.uint32))),
+        surfaces=np.concatenate((ground.surfaces, np.repeat(ground.surfaces[source[:, 0]], 3))),
+        facade=extend(ground.facade) if ground.facade is not None else None,
+    )
+    # Both sides of the joined edge enter their render buffers in tile-local float32.
+    walls = triangles[materials == 1].astype(mesh.positions.dtype)
+    asphalt = triangles[materials == 2].astype(mesh.positions.dtype)
+    return mesh, walls, asphalt
+
+
+def weld_fill_top(walls, road, ground):
+    """Share the road's exact vertices where its edge matches an exposed fill edge."""
+    from scipy.spatial import cKDTree
+
+    vertices, wall_ids = np.unique(walls.reshape(-1, 3), axis=0, return_inverse=True)
+    road_points, road_ids = np.unique(road.reshape(-1, 3), axis=0, return_inverse=True)
+    wall_sides = wall_ids.reshape(-1, 3)[:, [[0, 1], [1, 2], [2, 0]]].reshape(-1, 2)
+    road_sides = road_ids.reshape(-1, 3)[:, [[0, 1], [1, 2], [2, 0]]].reshape(-1, 2)
+    sides, incidence = np.unique(np.sort(wall_sides, axis=1), return_counts=True, axis=0)
+    road_edges = {tuple(edge) for edge in np.sort(road_sides, axis=1)}
+    distance, nearest = cKDTree(road_points).query(vertices, distance_upper_bound=rules.FILL_SNAP)
+    movable = np.isfinite(distance)
+    if ground is not None:
+        anchored, _ = cKDTree(ground).query(vertices, distance_upper_bound=rules.FILL_SNAP / 10)
+        movable &= ~np.isfinite(anchored)
+    for a, b in sides[incidence == 1]:
+        if not (movable[a] and movable[b]):
+            continue
+        edge = tuple(sorted((nearest[a], nearest[b])))
+        if edge in road_edges:
+            vertices[[a, b]] = road_points[nearest[[a, b]]]
+    welded = vertices[wall_ids].reshape(walls.shape)
+    before = np.cross(walls[:, 1] - walls[:, 0], walls[:, 2] - walls[:, 0])
+    after = np.cross(welded[:, 1] - welded[:, 0], welded[:, 2] - welded[:, 0])
+    if (np.einsum("ij,ij->i", before, after) < 0).any():
+        return walls
+    return welded[np.linalg.norm(after, axis=1) > 1e-8]
+
+
+def _triangle_weights(original, coords):
+    """Interpolate split faces on a two-dimensional chart of the original triangle."""
+    from contravia.stream.streets import _cross
+
+    a, b = original[:, 1] - original[:, 0], original[:, 2] - original[:, 0]
+    winding = _cross(a, b)
+    flip = _cross(coords[:, 1] - coords[:, 0], coords[:, 2] - coords[:, 0]) * winding < 0
+    coords[flip] = coords[flip][:, [0, 2, 1]]
+    delta = coords - original[:, :1]
+    u = _cross(delta, b[:, None]) / winding[:, None]
+    v = _cross(a[:, None], delta) / winding[:, None]
+    return np.stack((1 - u - v, u, v), axis=-1)
+
+
+def _cut_apron(opening, face, roofs, roof_polys, roof_tree):
+    """Split a vertical terrain face at openings and below covered bore ceilings."""
+    xz = face[:, [0, 2]]
+    starts, ends = xz, np.roll(xz, -1, axis=0)
+    lengths = np.linalg.norm(ends - starts, axis=1)
+    longest = np.argmax(lengths)
+    if lengths[longest] == 0:
+        return [] if opening.covers(shapely.Point(*xz[0])) else None
+    start, end = starts[longest], ends[longest]
+    line = shapely.LineString([start, end])
+    along = (end - start) / lengths[longest]
+    chart = np.column_stack(((xz - start) @ along, face[:, 1]))
+    polygon = shapely.Polygon(chart)
+    low, high = face[:, 1].min() - 1, face[:, 1].max() + 1
+    cuts = []
+    for segment in shapely.get_parts(line.intersection(opening)):
+        stations = (shapely.get_coordinates(segment) - start) @ along
+        if len(stations) >= 2:
+            cuts.append(shapely.box(stations.min(), low, stations.max(), high))
+    for i in roof_tree.query(line, predicate="intersects"):
+        coords = shapely.get_coordinates(line.intersection(roof_polys[i]))
+        if len(coords) == 2:
+            stations = (coords - start) @ along
+            ceiling = _height_on_triangles(
+                np.broadcast_to(roofs[i][:, [0, 2]], (2, 3, 2)),
+                np.broadcast_to(roofs[i, :, 1], (2, 3)),
+                coords,
+            )
+            if ceiling.max() > low + 1:
+                ceiling = np.maximum(ceiling, low)
+                cuts.append(shapely.Polygon([
+                    [stations[0], low], [stations[1], low],
+                    [stations[1], ceiling[1]], [stations[0], ceiling[0]],
+                ]))
+    if not cuts:
+        return None
+    if polygon.area == 0:
+        return []
+    pieces = polygon.difference(shapely.union_all(cuts))
+    tris = shapely.get_parts(shapely.constrained_delaunay_triangles(pieces))
+    coords = shapely.get_coordinates(tris).reshape(-1, 4, 2)[:, :3]
+    return _triangle_weights(np.broadcast_to(chart, coords.shape), coords)
+
+
+def cut_ground(opening, channels, faces, *, roofs=None, floor_color=None):
+    """Cut terrain openings or paint a grade-matched block floor."""
+    if floor_color is not None:
+        return _paint_ground_floor(opening, channels, faces, floor_color)
+    from contravia.stream.streets import _parts
+
+    faces = faces.reshape(-1, 3)
+    xz = channels['positions'][faces][..., [0, 2]]
+    if roofs is None:
+        roofs = np.empty((0, 3, 3))
+    roof_polys = shapely.polygons(roofs[..., [0, 2]])
+    valid_roof = shapely.area(roof_polys) > 1e-10
+    roofs, roof_polys = roofs[valid_roof], roof_polys[valid_roof]
+    roof_tree = shapely.STRtree(roof_polys)
+    bounds = shapely.total_bounds([opening, *roof_polys])
+    low, high = xz.min(axis=1), xz.max(axis=1)
+    candidates = np.flatnonzero(((high >= bounds[:2]) & (low <= bounds[2:])).all(axis=1))
+    if not len(candidates):
+        return channels, faces
+    polys = shapely.polygons(xz[candidates])
+    planar = shapely.area(polys) > 1e-10
+    meets = planar & shapely.intersects(polys, opening)
+    cut = candidates[meets]
+    keep = np.ones(len(faces), dtype=bool)
+    keep[cut] = False
+    apron_weights, apron_source = [], []
+    for i in candidates[~planar]:
+        weights = _cut_apron(opening, channels['positions'][faces[i]], roofs, roof_polys, roof_tree)
+        if weights is not None:
+            keep[i] = False
+            if len(weights):
+                apron_weights.append(weights)
+                apron_source.extend([i] * len(weights))
+    if keep.all():
+        return channels, faces
+    difference = shapely.difference(polys[meets], opening)
+    parts, parents = _parts(difference, cut)
+    tris, owners = shapely.get_parts(shapely.constrained_delaunay_triangles(parts), return_index=True)
+    coords = shapely.get_coordinates(tris).reshape(-1, 4, 2)[:, :3]
+    source = parents[owners]
+    weights = np.concatenate((_triangle_weights(xz[source], coords), *apron_weights))
+    source = np.concatenate((source, np.asarray(apron_source, dtype=source.dtype)))
+    if not len(source):
+        return channels, faces[keep]
+    offset = len(channels['positions'])
+    result = {}
+    for key, values in channels.items():
+        sampled = values[faces[source]]
+        if values.ndim == 1:
+            extra = np.repeat(sampled[:, 0], 3)
+        else:
+            extra = (weights @ sampled).reshape(-1, values.shape[1])
+        result[key] = np.concatenate((values, extra.astype(values.dtype)))
+    return result, np.concatenate((faces[keep], np.arange(offset, offset + len(source) * 3).reshape(-1, 3)))
+
+
+def _paint_ground_floor(opening, channels, faces, floor_color):
+    """Paint the inside of a block without changing the grade of the terrain."""
+    from manifoldx.resources import SURFACE_WATER
+
+    from contravia.stream.streets import _parts
 
     faces = faces.reshape(-1, 3)
     xz = channels['positions'][faces][..., [0, 2]]
     bounds = np.array(opening.bounds)
     low, high = xz.min(axis=1), xz.max(axis=1)
     candidates = np.flatnonzero(((high >= bounds[:2]) & (low <= bounds[2:])).all(axis=1))
+    candidates = candidates[channels["surfaces"][faces[candidates, 0]] != SURFACE_WATER]
     if not len(candidates):
         return channels, faces
     polys = shapely.polygons(xz[candidates])
@@ -412,23 +1016,19 @@ def cut_ground(opening, channels, faces):
         return channels, faces
     keep = np.ones(len(faces), dtype=bool)
     keep[cut] = False
-    difference = shapely.difference(polys[meets], opening)
-    parts, parents = _parts(difference, cut)
+    outside = shapely.difference(polys[meets], opening)
+    inside = shapely.intersection(polys[meets], opening)
+    shapes = np.concatenate((outside, inside))
+    source_faces = np.tile(cut, 2)
+    parts, parents = _parts(shapes, np.arange(len(shapes)))
     tris, owners = shapely.get_parts(shapely.constrained_delaunay_triangles(parts), return_index=True)
     if not len(tris):
         return channels, faces[keep]
     coords = shapely.get_coordinates(tris).reshape(-1, 4, 2)[:, :3]
-    source = parents[owners]
-    original = xz[source]
-    a, b = original[:, 1] - original[:, 0], original[:, 2] - original[:, 0]
-    winding = _cross(a, b)
-    flip = _cross(coords[:, 1] - coords[:, 0], coords[:, 2] - coords[:, 0]) * winding < 0
-    coords[flip] = coords[flip][:, [0, 2, 1]]
-    delta = coords - original[:, :1]
-    u = _cross(delta, b[:, None]) / winding[:, None]
-    v = _cross(a[:, None], delta) / winding[:, None]
-    weights = np.stack((1 - u - v, u, v), axis=-1)
+    source = source_faces[parents[owners]]
+    weights = _triangle_weights(xz[source], coords)
     offset = len(channels['positions'])
+    painted = np.repeat(parents[owners] >= len(cut), 3)
     result = {}
     for key, values in channels.items():
         sampled = values[faces[source]]
@@ -436,5 +1036,9 @@ def cut_ground(opening, channels, faces):
             extra = np.repeat(sampled[:, 0], 3)
         else:
             extra = (weights @ sampled).reshape(-1, values.shape[1])
+        if key == "colors":
+            extra[painted] = floor_color
+        elif key in ("surfaces", "weights"):
+            extra[painted] = 0
         result[key] = np.concatenate((values, extra.astype(values.dtype)))
     return result, np.concatenate((faces[keep], np.arange(offset, offset + coords.size // 2).reshape(-1, 3)))

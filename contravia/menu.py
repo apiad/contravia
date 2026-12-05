@@ -288,6 +288,10 @@ class PauseScreen(ListScreen):
         return [Panel([], anchor="top-left", style_overrides={"bg": ui.alpha("#000000", 0.72), "width": int(width),
                                                                "height": ui.DESIGN_H})]
 
+    def location(self):
+        area = self.menu.game.area
+        return area or "La Habana", "La Habana" if area else ""
+
     def extra(self, width):
         """The card on the right: where the car is, the time, the weather and the kilometres driven."""
         from manifoldx.gui import Image, Panel
@@ -295,7 +299,7 @@ class PauseScreen(ListScreen):
         g = self.menu.game
         when = g.clock.now()
         state = getattr(g, "weather_state", None)
-        area = g.area or "La Habana"
+        area, city = self.location()
         line = Panel([Image(ui.icon("reloj"), style_overrides={"width": 20, "height": 20}),
                       _text(f"{DAY_NAMES[when.weekday()].capitalize()} {when:%H:%M}", ui.BOLD, 17, ui.PAPER),
                       Image(ui.icon(WEATHER_ICON.get(state, "sol")), style_overrides={"width": 20, "height": 20}),
@@ -303,7 +307,7 @@ class PauseScreen(ListScreen):
                      style_overrides={**CLEAR, "direction": "h", "gap": 10, "padding": "8 0 0 0"})
         card = Panel([Panel([], style_overrides={"bg": ui.YELLOW, "height": 4, "padding": 0}),
                       Panel([_text(area.upper(), ui.TITLE, 30, ui.PAPER),
-                             _text("La Habana" if g.area else "", ui.BOLD, 14, ui.PAPER), line],
+                             _text(city, ui.BOLD, 14, ui.PAPER), line],
                             style_overrides={**CLEAR, "padding": "12 16 16 16", "gap": 2})],
                      anchor="top-right", offset=(56, 150),
                      style_overrides={"padding": 0, "gap": 0, "bg": ui.alpha(ui.INK, 0.92), "width": 400})
@@ -1426,9 +1430,15 @@ KEY_NAMES = set(KEYS) | {"l"}  # L, while driving, turns the driving help to its
 class Menu:
     """The menus over a Game: which screen shows, the keys, and the moves between menus and driving."""
 
-    def __init__(self, engine, game, free: FreeDrive, options: Options, screen: str | None = "main"):
+    screen_types = SCREENS
+
+    def __init__(self, engine, game, free: FreeDrive, options: Options, screen: str | None = "main",
+                 *, register_update: bool = True, hosted: bool = False):
         self.engine, self.game, self.free, self.options = engine, game, free, options
         self.screens, self.current, self.current_before, self._size = {}, None, None, None
+        self.hosted = hosted
+        self.presentation_panels = [] if hosted else engine.gui
+        self.presentation_size = None
         # The Garaje: what is driven (None: the sedan the game starts with), what the Taller edits, what the
         # game shows now and what it should show, and the player's saved designs.
         self.builder = garage.Builder()
@@ -1446,8 +1456,10 @@ class Menu:
         if screen:
             game.to_menu()
         engine.on("startup")(self._startup)
-        engine.on("map")(self._map_event)
-        engine.system(self.update)
+        if not hosted:
+            engine.on("map")(self._map_event)
+            if register_update:
+                engine.system(self.update)
 
     def _map_event(self, p: dict) -> None:
         """Open the map (over the pause when driving) with its camera over (x, z) or (lat, lon), h metres up
@@ -1475,23 +1487,24 @@ class Menu:
 
     def width(self) -> float:
         """The window's width in UI pixels."""
-        return ui.DESIGN_H * self.engine.w / max(self.engine.h, 1)
+        w, h = self.presentation_size or (self.engine.w, self.engine.h)
+        return ui.DESIGN_H * w / max(h, 1)
 
     def show(self, name: str | None) -> None:
         """Take the current screen off and put `name` on; None leaves no menu."""
         if name == "card" and getattr(self.game, "sound", None) is not None:
             self.game.sound.ui("card")
-        g = self.engine.gui
+        g = self.presentation_panels
         if self.current is not None:
             for p in self.screens[self.current].panels:
                 g.remove(p)
         self.current_before, self.current = self.current, name
         if name is None:
             return
-        screen = self.screens.get(name) or SCREENS[name](self)
+        screen = self.screens.get(name) or self.screen_types[name](self)
         self.screens[name] = screen
         screen.build(self.width())
-        self._size = (self.engine.w, self.engine.h)
+        self._size = self.presentation_size or (self.engine.w, self.engine.h)
         for p in screen.panels:
             g.append(p if p.anchor != "top-left" and not any(hasattr(c, "children") for c in p.children)
                      else ui.fit(p))

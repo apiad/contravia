@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import math
+import os
 from functools import lru_cache
 from pathlib import Path
 from time import perf_counter
@@ -15,6 +16,7 @@ from contravia.car import CarState, Driven
 from contravia.geo import to_local
 from contravia.input import Driver
 from contravia.rules import handling
+from contravia.stream.contact import ContactWorker, ResidentContact
 from contravia.stream.forest import Forest
 from contravia.stream.layers import COVER, NATURE, REGISTERED, STREETS, TERRAIN, Layers
 from contravia.stream.materials import ground_material, sea_mesh, street_material, upload_ground_tiles
@@ -28,6 +30,7 @@ TAU = 1.5  # pixels of screen error a node may show before it splits
 FAR_DRIVE = 15_000.0  # metres, as the old game's clear-weather fog
 FPS_SMOOTH = 0.1
 SEA_OPENING_CELL = 200
+CONTACT_RADIUS = 12.0  # chase eye (at most 10.64 m) and the vehicle footprint
 RECENTRE = 2_000.0  # metres from the engine's origin before it moves to the camera
 
 
@@ -35,11 +38,12 @@ class StreamApp:
     """The streaming app: the terrain cut, the car on it, the map, and the layer switch."""
 
     def __init__(self, engine, data: str | Path, at: tuple[float, float] | None = None, layers: str = "all",
-                 screen: str = "drive", height: float | None = None, yaw: float = 0.0, *, surface_factory=None):
+                 screen: str = "drive", height: float | None = None, yaw: float = 0.0, *, surface_factory=None, host_terrain=False, desktop_feedback=None):
         from manifoldx.modeling.assets.car import CarParams, build_car, spawn_car
         from manifoldx.resources import DirectionalLight
 
         self.engine = engine
+        self._host_terrain = (host_terrain or desktop_feedback is not None) and hasattr(engine, "host_terrain_selector")
         # Slice 0 has no atmosphere yet: one sky fill and one sun light the car and the grey ground.
         engine.set_environment("sky")
         engine.set_sun(DirectionalLight(color="#fff3dc", intensity=3.2, direction=(0.4, -0.8, 0.3)))
@@ -48,7 +52,6 @@ class StreamApp:
         self.layers = Layers(REGISTERED, layers)
         self.graph = self.terrain.streets
         self.street_surface = None
-        self._contact_warmup = None
         self._sea_warmup = None
         self.street_map = None
         self.navigation = None
@@ -56,10 +59,9 @@ class StreamApp:
             from contravia.stream.street_map import StreetMap
 
             if surface_factory is None:
-                from contravia.stream.streets import ContactWarmup, StreetSurface
+                from contravia.stream.streets import StreetSurface
 
                 self.street_surface = StreetSurface(self.terrain, self.graph)
-                self._contact_warmup = ContactWarmup(self.street_surface)
             else:
                 self.street_surface = surface_factory(self.terrain, self.graph)
             structures = getattr(self.street_surface, "structures", None)
@@ -72,12 +74,19 @@ class StreamApp:
                     bounds = ((a - 2) * size, (b - 2) * size, (a + 3) * size, (b + 3) * size)
                     return structures.sea_opening(bounds)
 
-                self._sea_opening_at = sea_opening_at
                 self._sea_warmup = NearbyWarmup(sea_opening_at, SEA_OPENING_CELL, "sea-opening")
             self.street_map = StreetMap(self.terrain, self.graph,
                                         grade_offset=getattr(self.street_surface, "grade_offset", None))
-            self.navigation = Navigation(engine, self.terrain, self.graph, self.street_surface)
+            self.navigation = Navigation(engine, self.terrain, self.graph, self.street_surface,
+                                         host_lines=self._host_terrain)
         self.surface = self.terrain if self.street_surface is None else self.street_surface
+        self._contact = ContactWorker(self.terrain, self.street_surface, feedback=desktop_feedback) if surface_factory is None else None
+        self._contact_generation = 0
+        self._pending_place = None
+        self._pending_descent = False
+        self.contact_status = "ready"
+        self.contact_version = None
+        self._coverage = None
         self.street_streamer = None
         self._street_staging = None
         self.nav_panel = self.nav_text = self.nav_cross = None
@@ -85,11 +94,22 @@ class StreamApp:
         self.forest = Forest(engine, self.terrain, scatter_clear=self.scatter_clear)
         self.material = ground_material(engine)
         self.streamer = None
+        self._floor_worker = None
+        if desktop_feedback is not None and hasattr(self.street_surface, "block_floor"):
+            from contravia.stream.block_floor_stream import FloorBuilder
+
+            self._floor_worker = FloorBuilder()
         self.sea = None
+        self._native_sea = None
         self._sea_cell = None
         self._sea_has_opening = False
         self._show_streamer()
-        self._show_sea()
+        if desktop_feedback is None:
+            self._show_sea()
+        elif self.layers.enabled(TERRAIN):
+            from contravia.stream.sea import SeaStream
+
+            self._native_sea = SeaStream(engine, self.material, self.terrain.centre, self._sea_warmup, SEA_OPENING_CELL)
         self._show_streets()
         # the car: the game's own model and handling, on the terrain as its ground
         self.model = build_car(CarParams())
@@ -100,10 +120,16 @@ class StreamApp:
             if spawn is not None:
                 (x, z), (dx, dz) = spawn
                 heading = math.atan2(dz, dx)
-        state = CarState(x, z, heading, 0.0, float(self.surface.height(x, z)))
-        self.driven = Driven(handling.spec_for(self.model.params, "moderno"), state, self.surface)
-        self.car = self.driven.state
-        self.handles = spawn_car(engine, self.model)
+        self.spec = handling.spec_for(self.model.params, "moderno")
+        self.car = CarState(x, z, heading, 0.0, 0.0)
+        self.driven = self.handles = None
+        if self._contact is None:
+            self.car.y = float(self.surface.height(x, z))
+            self.driven = Driven(self.spec, self.car, self.surface)
+            self.car = self.driven.state
+            self.handles = spawn_car(engine, self.model)
+        else:
+            self._queue_place(x, z, heading, None)
         self.driver = Driver()
         self.autopilot = None
         self.rig = None
@@ -122,16 +148,29 @@ class StreamApp:
         self.fps = 0.0
         self._frame = 0
         # the camera starts where the car is, so the first frame does not look at the origin
-        _, self.eye, self.target = chase(None, self.car, 0.0, self.surface)
-        if self.mode == "drive" and self._contact_warmup is not None:
-            self._contact_warmup.focus(x, z)
+        _, self.eye, self.target = chase(None, self.car, 0.0, self.surface if self.driven else None)
         self._place_camera(self.eye, self.target, FAR_DRIVE)
-        engine.on("startup")(self._started)
-        engine.on("teleport")(self._teleport_event)
-        engine.on("layers")(self._layers_event)
+        if desktop_feedback is None:
+            engine.on("startup")(self._started)
+            engine.on("teleport")(self._teleport_event)
+            engine.on("layers")(self._layers_event)
+            engine.system(self.frame)
+        else:
+            engine.on("startup")(lambda _: self._start_native_scene(desktop_feedback))
         engine.on("shutdown")(self.close)
-        engine.system(self.frame)
         self._publish()
+
+    def _start_native_scene(self, feedback):
+        from contravia.stream.coverage import CoverageProducer
+        from contravia.stream.forest import ForestPublisher
+
+        upload_ground_tiles(self.engine, self.material.baked)
+        self.forest = ForestPublisher(self.forest)
+        if self._native_sea is not None:
+            self._native_sea.start()
+        self._coverage = CoverageProducer(self, feedback)
+        self.engine.manage_stream_producer(self.forest.close)
+        self.engine.manage_stream_producer(self._coverage.close)
 
     def _position(self, at) -> tuple[float, float]:
         """The car's world (x, z): a --at point, else the Malecón."""
@@ -151,14 +190,24 @@ class StreamApp:
         if self.streamer is not None:
             self.streamer.close()
         self.streamer = None
-        self.forest.reset()
         if not self.layers.enabled(TERRAIN):
+            if self._host_terrain:
+                self.engine.host_terrain_selector(None)
             return
         self.streamer = TerrainStreamer(
             self.engine, self.terrain.cell, self.terrain.origin, self.terrain.levels,
             self.terrain.exists, self._node, error=self.terrain.error, tau=TAU,
             workers="thread", builders=2, material=self.material, crossfade=0.25, focus_radius=600.0,
+            native_cut_keys=self.terrain._native_cut_keys,
+            floor_worker=self._floor_worker if self.layers.enabled(STREETS) else None,
+            floor_build=self._floor_node,
         )
+
+        if self._host_terrain:
+            self.engine.host_terrain_selector(
+                self.streamer._cut_selector,
+                native_rules=(self.streamer.tau, self.streamer.merge, self.streamer.refine_ms),
+            )
 
     def _show_streets(self) -> None:
         visible = self.street_surface is not None and self.layers.enabled(STREETS)
@@ -173,11 +222,13 @@ class StreamApp:
     def _new_street_streamer(self, style):
         from contravia.stream.quadtree import StreetStreamer
 
+        crossfade = 0.25 if hasattr(getattr(self.engine, "_graphics", None), "stream_transition") else None
         return StreetStreamer(
             self.engine, self.terrain.cell, self.terrain.origin, self.terrain.levels,
             self.terrain.exists, lambda level, a, b: self._street_node(level, a, b, style=style),
             error=self.terrain.error, tau=TAU, workers="thread", builders=2, cache=64,
-            material=street_material(), focus_radius=600.0, style=style,
+            material=street_material(faded=crossfade is not None), crossfade=crossfade,
+            focus_radius=600.0, style=style,
         )
 
     def _street_node(self, level, a, b, *, style=0):
@@ -196,11 +247,19 @@ class StreamApp:
         if self.layers.enabled(TERRAIN) and self._sea_warmup is not None:
             a, b = math.floor(x / SEA_OPENING_CELL), math.floor(z / SEA_OPENING_CELL)
             if self._sea_cell != (a, b):
-                self._sea_cell = (a, b)
-                opening = self._sea_opening_at(a, b)
-                if not opening.is_empty or self._sea_has_opening:
-                    self._show_sea(opening)
-            self._sea_warmup.focus(x, z)
+                opening = self._sea_warmup.focus(x, z)
+                if opening is not None:
+                    self._sea_cell = (a, b)
+                    if not opening.is_empty or self._sea_has_opening:
+                        self._show_sea(opening)
+        if self._coverage is None:
+            self._focus_coverage(x, z, height, map_scale)
+        else:
+            self._coverage.focus(x, z, height, map_scale)
+
+    def _focus_coverage(self, x, z, height, map_scale, view=None):
+        if self._native_sea is not None:
+            self._native_sea.focus(x, z)
         if self.street_streamer is not None:
             from contravia.stream.street_map import map_style
 
@@ -210,19 +269,19 @@ class StreamApp:
                 active.close()
                 self.street_streamer = self._new_street_streamer(style)
         if self.streamer is not None:
-            self.streamer.focus(x, z, height, streets=self.street_streamer)
+            self.streamer.focus(x, z, height, streets=self.street_streamer, view=view)
         if self.street_streamer is not None:
             started = perf_counter()
-            self.street_streamer.follow(self.streamer, x, z, height)
-            self._update_street_style(style, x, z, height)
+            self.street_streamer.follow(self.streamer, x, z, height, view=view)
+            self._update_street_style(style, x, z, height, view)
             self.layers.cost[STREETS] = (perf_counter() - started) * 1000
 
-    def _update_street_style(self, style, x, z, height):
+    def _update_street_style(self, style, x, z, height, view=None):
         active = self.street_streamer
         pending = self._street_staging
         if pending is not None and pending.style != style:
             # Drop queued work and let running builds finish before creating another pool.
-            pending.stage(set(), x, z, height)
+            pending.stage(set(), x, z, height, view=view)
             if pending.drained:
                 self._clear_street_staging()
                 pending = None
@@ -231,25 +290,41 @@ class StreamApp:
         cut = active.drawn() if self.streamer is None else self.streamer.drawn()
         if pending is None:
             pending = self._street_staging = self._new_street_streamer(style)
-        if pending.stage(cut, x, z, height):
+        if pending.stage(cut, x, z, height, view=view):
             active.close()
             self.street_streamer = pending
             self._street_staging = None
-            pending.follow(self.streamer, x, z, height)
+            pending.follow(self.streamer, x, z, height, view=view)
 
     def _apply_layers(self, previous):
-        if any(self.layers.enabled(k) != previous[k] for k in (TERRAIN, COVER, NATURE)):
-            self._show_streamer()
+        terrain_changed = any(self.layers.enabled(k) != previous[k] for k in (TERRAIN, COVER, NATURE, STREETS))
+        if terrain_changed:
+            self.forest.reset()
         if self.layers.enabled(TERRAIN) != previous[TERRAIN]:
             self._show_sea()
-        self._show_streets()
+        if self._coverage is None:
+            self._apply_coverage_layers(terrain_changed)
+        else:
+            self._coverage.change(lambda: self._apply_coverage_layers(terrain_changed))
         self._publish()
 
-    def _node(self, level: int, a: int, b: int):
+    def _apply_coverage_layers(self, terrain_changed):
+        if terrain_changed:
+            self._show_streamer()
+        self._show_streets()
+
+    def _floor_node(self, level, a, b):
+        floor = self.street_surface.block_floor(level, a, b)
+        if not floor.is_empty:
+            return self._node(level, a, b, floor=floor)
+        return None
+
+    def _node(self, level: int, a: int, b: int, *, floor=None):
         """A node's mesh: the cover's tones and materials only while that layer is on."""
         return self.terrain.mesh(level, a, b, cover=self.layers.enabled(COVER),
                                  nature=self.layers.enabled(NATURE), scatter_clear=self.scatter_clear,
-                                 structures=getattr(self.street_surface, "structures", None))
+                                 structures=getattr(self.street_surface, "structures", None),
+                                 block_floor=floor)
 
 
     def _show_sea(self, opening=None) -> None:
@@ -290,11 +365,25 @@ class StreamApp:
         self.layers.toggle(name)
         self._apply_layers(previous)
 
+    def _streams_settled(self):
+        return self._street_staging is None and all(
+            streamer is None or streamer.settled for streamer in (self.streamer, self.street_streamer))
+
+    def _coverage_settled(self):
+        return self._streams_settled() if self._coverage is None else self._coverage.settled
+
+    def _stream_snapshot(self):
+        drawn = self.streamer.drawn() if self.streamer is not None else set()
+        streets = self.street_streamer.visible_levels() if self.street_streamer is not None else {}
+        return drawn, streets
+
+    def _coverage_snapshot(self):
+        return self._stream_snapshot() if self._coverage is None else self._coverage.snapshot()
+
     def waiting(self) -> bool:
         """Whether the camera's nodes or trees are still building."""
-        return (self._street_staging is not None
-                or any(s is not None and not s.settled for s in (self.streamer, self.street_streamer))
-                or bool(self.forest.waiting()))
+        return ((self.mode == "drive" and self.contact_status != "ready")
+                or not self._coverage_settled() or bool(self.forest.waiting()))
 
     # ------------------------------------------------------------ the frame
 
@@ -306,6 +395,25 @@ class StreamApp:
             self.fps += (1.0 / max(dt, 1e-6) - self.fps) * FPS_SMOOTH
         else:
             self.fps = 1.0 / max(dt, 1e-6)
+        self._step_view(dt)
+        if self.navigation is not None:
+            self._update_navigation()
+        if self.camera_override is not None:
+            self._place_camera(*self.camera_override)
+        if self.layers.enabled(TERRAIN) and self.layers.enabled(NATURE):
+            started = perf_counter()
+            drawn, _ = self._coverage_snapshot()
+            self.forest.update(drawn, self.eye)
+            self.layers.cost[NATURE] = getattr(self.forest, "cost", (perf_counter() - started) * 1000)
+        else:
+            self.forest.update((), self.eye)
+            self.layers.cost[NATURE] = 0.0
+        if self._frame % 10 == 0:
+            self._publish()
+            self._update_overlay()
+
+    def _step_view(self, dt: float) -> None:
+        """Advance the view and handle direct-drive input."""
         inp = self.engine.input
         if inp.just_pressed("F1"):
             self._toggle_overlay()
@@ -314,29 +422,29 @@ class StreamApp:
                 self._toggle_layer(number)
         if inp.just_pressed("m"):
             self._toggle_map()
+        if self._pending_descent:
+            self._fly_down()
         if self.flight is not None:
             self._flight_frame(dt)
         elif self.mode == "map":
             self._map_frame(dt)
         else:
             self._drive_frame(dt)
-        if self.navigation is not None:
-            self._update_navigation()
-        if self.camera_override is not None:
-            self._place_camera(*self.camera_override)
-        if self.streamer is not None and self.layers.enabled(NATURE):
-            started = perf_counter()
-            self.forest.update(self.streamer.drawn(), self.eye)
-            self.layers.cost[NATURE] = (perf_counter() - started) * 1000
-        else:
-            self.layers.cost[NATURE] = 0.0
-        if self._frame % 10 == 0:
-            self._publish()
-            self._update_overlay()
 
     def _drive_frame(self, dt: float) -> None:
         from manifoldx.modeling.assets.car import place_car
 
+        if not self._complete_pending_place():
+            return
+        velocity = self.driven.velocity
+        travel = math.hypot(float(velocity[0]), float(velocity[2])) * dt + 1.0
+        surface = self._resident(self.car.x, self.car.z, self.car.yaw, self.car.speed, travel)
+        if surface is None:
+            self.driven.substeps = 0
+            self._focus(self.car.x, self.car.z, self.car.y)
+            return
+        if self._contact is not None:
+            self.driven.set_ground(surface)
         inp = self.engine.input
         if self.autopilot is not None:
             from contravia.bench import autopilot
@@ -351,14 +459,12 @@ class StreamApp:
                                           inp.is_pressed("ArrowDown") or inp.is_pressed("s"),
                                           inp.is_pressed("Space"), dt)
         if inp.just_pressed("r"):  # right the car where it stands
-            y = float(self.surface.height(self.car.x, self.car.z, near=self.car.y))
+            y = float(surface.height(self.car.x, self.car.z, near=self.car.y))
             self.driven.place(self.car.x, self.car.z, self.car.yaw, y)
             self.car = self.driven.state
-        if self._contact_warmup is not None:
-            self._contact_warmup.focus(self.car.x, self.car.z)
         self.car = self.driven.step(controls, dt, np.zeros((0, 2, 2), np.float32))
         place_car(self.handles, self.model, **self.driven.pose())
-        self.rig, self.eye, self.target = chase(self.rig, self.driven.seen(), dt, self.surface)
+        self.rig, self.eye, self.target = chase(self.rig, self.driven.seen(), dt, surface)
         self._place_camera(self.eye, self.target, FAR_DRIVE)
         self.engine.camera.vertical_scale = 1.0
         self._focus(self.car.x, self.car.z, self.car.y)
@@ -393,6 +499,16 @@ class StreamApp:
             move /= np.linalg.norm(move)
             self.map = mapview.MapCam(self.map.x + move[0] * step, self.map.z + move[1] * step,
                                       self.map.h, self.map.yaw)
+        if self._map_actions(inp) or self.flight is not None:
+            return
+        eye, target = mapview.pose(self.map)
+        far, _ = mapview.far_and_fog(self.map)
+        self._place_camera(eye, target, max(50_000.0, far))
+        self.engine.camera.vertical_scale = mapview.exaggeration(self.map.h)
+        self._focus(self.map.x, self.map.z, self.map.h, map_scale=mapview.metres_per_pixel(self.map, self.engine.h))
+
+    def _map_actions(self, inp) -> bool:
+        """Handle direct-map routing and landing keys."""
         if self.navigation is not None:
             if inp.just_pressed("p"):
                 self.navigation.request((self.car.x, self.car.z), (self.map.x, self.map.z))
@@ -400,12 +516,8 @@ class StreamApp:
                 self.navigation.clear()
         if inp.just_pressed("g") or inp.just_pressed("Enter"):
             self._fly_down()
-            return
-        eye, target = mapview.pose(self.map)
-        far, _ = mapview.far_and_fog(self.map)
-        self._place_camera(eye, target, max(50_000.0, far))
-        self.engine.camera.vertical_scale = mapview.exaggeration(self.map.h)
-        self._focus(self.map.x, self.map.z, self.map.h, map_scale=mapview.metres_per_pixel(self.map, self.engine.h))
+            return True
+        return False
 
     # ------------------------------------------------------------ the camera's flights
 
@@ -425,27 +537,39 @@ class StreamApp:
         self.flight = flight.up((self.eye.copy(), self.target.copy()), mapview.pose(self.map))
         self._publish()
 
-    def _fly_down(self) -> None:
+    def _fly_down(self, *, start=None) -> None:
         """Leave the map for the ground under its centre: the camera descends and the car goes down on landing."""
         x, z = self.map.x, self.map.z
         yaw = -math.pi / 2 - self.map.yaw
-        car = CarState(x, z, yaw, 0.0, float(self.surface.height(x, z)))
-        _, eye, target = chase(None, car, 0.0, self.surface)
-        self.flight = flight.down(mapview.pose(self.map), (eye, target), (x, z))
+        self._pending_place = None
+        surface = self._resident(x, z, yaw)
+        if surface is None:
+            self._pending_descent = True
+            return
+        self._pending_descent = False
+        car = CarState(x, z, yaw, 0.0, float(surface.height(x, z)))
+        _, eye, target = chase(None, car, 0.0, surface)
+        self.flight = flight.down(mapview.pose(self.map) if start is None else start, (eye, target), (x, z))
         self._yaw = yaw
         self.mode = "drive"
         self.map = None
         self._publish()
 
-    def _flight_frame(self, dt: float) -> None:
+    def _flight_frame(self, dt: float, *, move_car=True) -> None:
         """This frame's pose on the flight; a descent slows while the ground under it is still building."""
         f = self.flight
         end = mapview.pose(self.map) if f.dest is None and self.map is not None else None
-        ready = f.dest is None or (self._street_staging is None and
-                                  all(s is None or s.settled for s in (self.streamer, self.street_streamer)))
+        ready = f.dest is None or self._coverage_settled()
         self.flight = flight.step(f, dt, ready=ready)
         eye, target = self.flight.pose(end)
-        eye[1] = max(float(eye[1]), float(self.surface.height(eye[0], eye[2])) + 1.5)
+        if self._contact is None:
+            surface = self.surface
+        else:
+            snapshot = self._contact.snapshot
+            surface = (ResidentContact(snapshot)
+                       if snapshot.covers(eye[0], eye[2], 0.0) else None)
+        if surface is not None:
+            eye[1] = max(float(eye[1]), float(surface.height(eye[0], eye[2])) + 1.5)
         view = flight.view((eye, target))
         far, _ = mapview.far_and_fog(view)
         self._place_camera(eye, target, max(far, FAR_DRIVE))
@@ -457,7 +581,12 @@ class StreamApp:
                 self.flight = None
             else:
                 dest, self.flight = self.flight.dest, None
-                self._place_car(dest[0], dest[1], self._yaw, reset=False)
+                if move_car:
+                    resident = self._resident(*dest, self._yaw)
+                    if resident is None:
+                        self._queue_place(*dest, self._yaw, None)
+                    else:
+                        self._finish_place(*dest, self._yaw, None, resident)
                 self._publish()
 
     def _drop_car(self) -> None:
@@ -466,29 +595,81 @@ class StreamApp:
 
     def _place_car(self, x: float, z: float, yaw: float, near=None, *, reset=True) -> None:
         """Stand the car on the decoded ground at (x, z) and let the chase camera start from there."""
-        from manifoldx.modeling.assets.car import place_car
+        if reset:
+            self._reset_location()
+        if self._contact is None:
+            self._finish_place(x, z, yaw, near, self.surface)
+        else:
+            self._queue_place(x, z, yaw, near)
 
-        y = float(self.surface.height(x, z, near=near))
-        self.driven.place(x, z, yaw, y)
+    def _complete_pending_place(self):
+        if self._pending_place is None:
+            return True
+        x, z, yaw, near = self._pending_place
+        surface = self._resident(x, z, yaw)
+        if surface is None:
+            self._focus(x, z, 0.0)
+            return False
+        self._pending_place = None
+        self._finish_place(x, z, yaw, near, surface)
+        return True
+
+    def _queue_place(self, x, z, yaw, near):
+        self._contact_generation += 1
+        self._pending_place = (x, z, yaw, near)
+        self._resident(x, z, yaw)
+
+    def _resident(self, x, z, yaw, speed=0.0, travel=0.0):
+        if self._contact is None:
+            return self.surface
+        radius = CONTACT_RADIUS + travel
+        generation = self._contact_generation
+        self._contact.focus(generation, x, z, yaw, speed, radius)
+        snapshot = self._contact.snapshot
+        if snapshot.generation != generation or not snapshot.covers(x, z, radius):
+            self.contact_status = snapshot.error or "loading contact"
+            self.contact_version = None
+            return None
+        self.contact_status = "ready"
+        self.contact_version = snapshot.version
+        return ResidentContact(snapshot)
+
+    def _new_drive(self, state, surface):
+        return Driven(self.spec, state, surface)
+
+    def _finish_place(self, x, z, yaw, near, surface):
+        from manifoldx.modeling.assets.car import place_car, spawn_car
+
+        y = float(surface.height(x, z, near=near))
+        if self.driven is None:
+            self.driven = self._new_drive(CarState(x, z, yaw, 0.0, y), surface)
+            if self.handles is None:
+                self.handles = spawn_car(self.engine, self.model)
+        else:
+            if self._contact is not None:
+                self.driven.set_ground(surface)
+            self.driven.place(x, z, yaw, y)
         self.car = self.driven.state
         place_car(self.handles, self.model, **self.driven.pose())
         self.rig = None
-        _, self.eye, self.target = chase(None, self.car, 0.0, self.surface)
-        if self._contact_warmup is not None:
-            self._contact_warmup.focus(x, z)
-        if reset:
-            self._reset_location()
+        _, self.eye, self.target = chase(None, self.car, 0.0, surface)
         self.engine.state.teleport = {"to": [x, z], "error": None}
 
     def _reset_location(self):
+        if self._coverage is None:
+            self._reset_coverage()
+        else:
+            self._coverage.change(self._reset_coverage)
+        self.forest.reset()
+        if self.navigation is not None:
+            self.navigation.clear()
+
+    def _reset_coverage(self):
         if self.streamer is not None:
             self.streamer.cancel()
         if self.street_streamer is not None:
             self.street_streamer.clear_visible()
         self._clear_street_staging()
-        self.forest.reset()
-        if self.navigation is not None:
-            self.navigation.clear()
 
     def _place_camera(self, eye, target, far: float) -> None:
         """Put the camera at a world pose, moving the engine's origin with it so float32 stays precise."""
@@ -517,9 +698,14 @@ class StreamApp:
         else:
             x, z = float(payload["x"]), float(payload["z"])
         self.flight = None
+        self._pending_descent = False
         altitude = payload.get("altitude", payload.get("height"))
         if altitude is not None and float(altitude) > 100.0:
             self.mode = "map"
+            self._pending_place = None
+            if self._contact is not None:
+                self._contact_generation += 1
+                self._contact.cancel()
             self.map = mapview.MapCam(x, z, float(altitude), 0.0)
             self._reset_location()
         else:
@@ -573,17 +759,17 @@ class StreamApp:
         """Refresh the panel's lines: the mode, the frame, the nodes and each layer's state and cost."""
         if not self.overlay_on or not self.overlay:
             return
-        drawn = len(self.streamer.drawn()) if self.streamer is not None else 0
+        drawn, streets = self._coverage_snapshot()
         where = self.map if self.mode == "map" else self.car
         nature = self.forest.counts()
         height = self.map.h if self.mode == "map" else self.car.y
-        lines = [f"stream · {self.mode} · {self.fps:4.0f} fps · {drawn} nodes",
+        lines = [f"stream · {self.mode} · {self.fps:4.0f} fps · {len(drawn)} nodes",
                  f"x {where.x:9.0f}  z {where.z:9.0f}  h {height:8.0f} m",
                  f"M map · G ground · F1 this panel · 1-{len(self.layers.names)} layers",
                  f"{nature['trees']} árboles · {nature['mangroves']} mangles · {nature['grass']} matas",
                  f"LOD {' / '.join(map(str, nature['lod']))} · {nature['leaves']} grupos de hojas · {nature['waiting']} pendientes",
-                 f"{sum(self.street_streamer.visible_levels().values()) if self.street_streamer else 0} street nodes",
-                 "layers"]
+                 f"{sum(streets.values())} street nodes",
+                 self.contact_status if self.contact_status != "ready" else "layers"]
         for number, row in enumerate(self.layers.state(), 1):
             lines.append(f"  {number} {row['name']:<10} {'on ' if row['on'] else 'off'} {row['ms']:6.2f} ms")
         for text, line in zip(self.overlay, lines, strict=False):
@@ -591,17 +777,17 @@ class StreamApp:
 
     def _publish(self) -> None:
         """What an agent or a bench asks the running app: where it is, what it draws, which layers are on."""
-        drawn = self.streamer.drawn() if self.streamer is not None else set()
+        drawn, street_levels = self._coverage_snapshot()
         by_level: dict[int, int] = {}
         for level, _a, _b in drawn:
             by_level[level] = by_level.get(level, 0) + 1
-        street_levels = self.street_streamer.visible_levels() if self.street_streamer is not None else {}
         self.engine.state.stream = {
             "mode": self.mode, "x": round(self.car.x, 2), "z": round(self.car.z, 2),
             "y": round(self.car.y, 2), "speed": round(self.car.speed, 2), "fps": round(self.fps, 1),
             "nodes": len(drawn), "by_level": {str(k): v for k, v in sorted(by_level.items())},
             "streets": {"available": self.graph is not None, "nodes": sum(street_levels.values()),
                         "by_level": {str(k): v for k, v in sorted(street_levels.items())}},
+            "contact": self.contact_status, "contact_version": self.contact_version,
             "gps": None if self.navigation is None else self.navigation.state(),
             "layers": self.layers.state(), "nature": self.forest.counts(), "waiting": self.waiting(),
             "flight": None if self.flight is None else {
@@ -616,6 +802,10 @@ class StreamApp:
         if getattr(self, "_closed", False):
             return
         self._closed = True
+        if self._coverage is not None:
+            self._coverage.close()
+        if self._native_sea is not None:
+            self._native_sea.close()
         if self.sea is not None:
             self.sea.destroy()
             self.sea = None
@@ -634,9 +824,23 @@ class StreamApp:
         self.forest.close()
         if self._sea_warmup is not None:
             self._sea_warmup.close()
-        if self._contact_warmup is not None:
-            self._contact_warmup.close()
+        if self._contact is not None:
+            self._contact.close()
+        if self._floor_worker is not None:
+            self._floor_worker.close()
         self.terrain.close()
+
+
+def _native_session():
+    """The native interactive session, imported only when the packed play actually opens one."""
+    from contravia.stream.native_session import NativeFreeDrive
+
+    return NativeFreeDrive
+
+
+def _reference_core() -> bool:
+    """Whether `CONTRAVIA_CORE=python` asked for the documented reference engine."""
+    return os.environ.get("CONTRAVIA_CORE", "rust").strip().lower() == "python"
 
 
 def main(data: str = "data/stream", at: tuple[float, float] | None = None, layers: str = "all",
@@ -647,7 +851,23 @@ def main(data: str = "data/stream", at: tuple[float, float] | None = None, layer
 
     engine = mx.Engine("contravia", width=size[0], height=size[1])
     engine.background_color = (0.42, 0.62, 0.82)
-    app = StreamApp(engine, data, at=at, layers=layers, screen=screen, height=height, yaw=yaw)
+    if shot is None and screen in ("main", "drive", "map") and not _reference_core():
+        if not hasattr(engine, "run_native"):
+            raise RuntimeError("packed interactive play requires the native manifoldx engine; "
+                               "set CONTRAVIA_CORE=python for the reference path")
+        app = _native_session()(engine, data, at=at, layers=layers, screen=screen,
+                                height=height, yaw=yaw)
+        try:
+            app.run()
+        finally:
+            app.close()
+        return
+    if screen == "main":
+        from contravia.stream.free_drive import FreeDriveApp
+
+        app = FreeDriveApp(engine, data, at=at, layers=layers)
+    else:
+        app = StreamApp(engine, data, at=at, layers=layers, screen=screen, height=height, yaw=yaw)
     try:
         if shot:
             import time
@@ -656,7 +876,7 @@ def main(data: str = "data/stream", at: tuple[float, float] | None = None, layer
 
             started = time.monotonic()
             n = 0
-            while n < frames or (app.waiting() and time.monotonic() - started < 120):
+            while n < frames or (screen != "main" and app.waiting() and time.monotonic() - started < 120):
                 image = engine.render_frame(supersample=1)
                 n += 1
             for _ in range(20):  # a moment for the crossfade and the uploads to land
