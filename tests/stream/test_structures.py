@@ -33,6 +33,20 @@ def test_bridge_deck_and_shell_cross_the_same_cell_edge():
     assert wheel_steps(surface, 1) < 0.05
 
 
+def test_bridge_parapets_close_at_both_exposed_ends():
+    graph = Graph([(5, 10), (77, 10)], [(0, 1, [], {"layer": 1})])
+    surface = StreetSurface(Flat(), graph)
+    parts, _, _, _ = surface.structures.parts(1)
+    faces = np.concatenate([faces for faces, _ in parts])
+    for end in (5, 77):
+        caps = faces[np.isclose(faces[:, :, 0], end).all(axis=1)]
+        for side in (-1, 1):
+            # The central deck cap reaches only up to the driving surface.
+            parapet = caps[(side * (caps[:, :, 2].mean(axis=1) - 10) > 0) &
+                           (caps[:, :, 1].max(axis=1) > surface.structures.profile(1).heights[0])]
+            assert len(parapet) == 2
+
+
 def test_two_tunnel_mouths_join_the_approaches_and_open_the_ground():
     graph = Graph([(-50, 10), (5, 10), (77, 10), (140, 10)],
                   [(0, 1, [], {}), (1, 2, [], {"layer": -1}), (2, 3, [], {})])

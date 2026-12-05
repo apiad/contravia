@@ -243,6 +243,8 @@ class Structures:
         outer_l, outer_r = left - normal * rules.WALL, right + normal * rules.WALL
         parts = [(_sweep(bottom_r, bottom_l), rules.UNDERSIDE_COLOR)]
         if bridge:
+            closed_ends = tuple(i for i, mouths, signed_ref in ((0, starts, ref), (-1, ends, -ref))
+                                if not any(m != signed_ref and surface._layer(m) > 0 for m in mouths))
             for inner, outer, low in ((inner_l, outer_l, bottom_l), (inner_r, outer_r, bottom_r)):
                 top = inner.copy()
                 top[:, 1] += rules.PARAPET
@@ -251,9 +253,15 @@ class Structures:
                 keep = self._clear_side(ref, inner[:, [0, 2]], low[:, 1], top[:, 1])
                 parts.extend((_sweep(a, b).reshape(-1, 2, 3, 3)[keep].reshape(-1, 3, 3), rules.CONCRETE_COLOR)
                              for a, b in ((inner, top), (top, rim), (rim, foot), (foot, low)))
-            for i, mouths, signed_ref in ((0, starts, ref), (-1, ends, -ref)):
-                if not any(m != signed_ref and surface._layer(m) > 0 for m in mouths):
-                    parts.append((_quad(inner_l[i], inner_r[i], bottom_r[i], bottom_l[i]), rules.CONCRETE_COLOR))
+                for i in closed_ends:
+                    if keep[i]:
+                        # Split the cap at the deck edge so it joins both the
+                        # inboard parapet and the existing deck end face.
+                        cap = np.concatenate((_quad(inner[i], foot[i], rim[i], top[i]),
+                                              [[inner[i], low[i], foot[i]]]))
+                        parts.append((cap, rules.CONCRETE_COLOR))
+            for i in closed_ends:
+                parts.append((_quad(inner_l[i], inner_r[i], bottom_r[i], bottom_l[i]), rules.CONCRETE_COLOR))
             parts.extend(self.piers(ref, profile))
             return tuple(parts), (), np.empty((0, 3, 3)), (), None
         roof_y = np.maximum(ly, ry) + rules.ROOF
