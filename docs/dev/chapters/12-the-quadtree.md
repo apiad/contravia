@@ -183,7 +183,18 @@ contravia stream pack --out data/stream/island.ctr --osm cuba-latest.osm.pbf --s
 
 Install `streets.ctg` next to `island.ctr` in the directory passed to `contravia stream play --data`.
 Play and bench both stream the road meshes against the resident terrain cut and use the same road height
-sampler for vehicle contact. A terrain-only pack still runs. Press `4` to hide or show street meshes while
+sampler for vehicle contact. A terrain-only pack still runs.
+
+`contravia stream play --data data/stream` opens the main menu. Choose a vehicle and starting
+place in **Modo libre**, or pick a design in **Garaje**. In the drive, **M** opens the map over
+the car. Use the wheel to zoom, drag to move, and press **Enter** to route from the car to the
+crosshair. Press **T** to teleport the car to the exact crosshair, including off-road, and clear the
+old route. On the main menu’s **Mapa de Cuba**, **T** starts a free drive at that point. **Esc** returns to the previous screen without moving the car. **Esc** while driving
+pauses the session, where the player can change units, hide the minimap, or return to the menu.
+The HUD and maps read street names from the installed graph.
+
+For direct driving, use `contravia stream play --screen drive`. An explicit `--at` or offscreen
+`--shot` also defaults to direct drive. In direct mode, press `4` to hide or show street meshes while
 keeping vehicle contact and navigation. Press `M` to open the map, pan its center cross to a destination and
 press `P` to route there over public motor roads. `Backspace` clears the route, and `G` or `Enter` lands at the
 map center. The `F1` panel shows the visible street node count. The bench reports the resident street LODs

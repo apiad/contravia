@@ -105,7 +105,7 @@ class Terrain:
         """The ground at (x, z) in metres, bilinear from the finest level; 0 outside the island."""
         return self._sample(0, x, z)
 
-    def _sample(self, level: int, x, z) -> np.ndarray:
+    def _sample(self, level: int, x, z, *, resident=None) -> np.ndarray:
         """Bilinear heights at world positions, from one level of the pyramid."""
         x = np.asarray(x, float)
         z = np.asarray(z, float)
@@ -116,10 +116,13 @@ class Terrain:
         inside = (u >= 0) & (u <= cols - 1) & (v >= 0) & (v <= rows - 1)
         u = np.clip(u, 0.0, cols - 1.0)
         v = np.clip(v, 0.0, rows - 1.0)
-        r0, c0 = math.floor(v.min()), math.floor(u.min())
-        r1 = min(rows, math.floor(v.max()) + 2)
-        c1 = min(cols, math.floor(u.max()) + 2)
-        window = self.store.window(level, r0, c0, r1, c1).astype(np.float32) / 10.0
+        if resident is None:
+            r0, c0 = math.floor(v.min()), math.floor(u.min())
+            r1 = min(rows, math.floor(v.max()) + 2)
+            c1 = min(cols, math.floor(u.max()) + 2)
+            window = self.store.window(level, r0, c0, r1, c1).astype(np.float32) / 10.0
+        else:
+            r0, c0, window = resident
         i0 = np.clip(np.floor(v).astype(int) - r0, 0, window.shape[0] - 1)
         j0 = np.clip(np.floor(u).astype(int) - c0, 0, window.shape[1] - 1)
         i1 = np.minimum(i0 + 1, window.shape[0] - 1)
@@ -143,6 +146,25 @@ class Terrain:
         x0, z0, side = self.node_box(level, a, b)
         return (x0 <= self.x1 + self.step and x0 + side >= self.ox - self.step
                 and z0 <= self.z1 + self.step and z0 + side >= self.oz - self.step)
+
+    def _native_cut_keys(self) -> tuple[np.ndarray, list[int]]:
+        """Pack the same rectangles as exists(), clipped to the root, in level order."""
+        axes, offsets = [], [0]
+        for level in range(self.levels + 1):
+            span = 1 << level
+            side = self.cell * span
+            indices = np.arange(1 << (self.levels - level))
+            x0 = (self.origin[0] + indices * span) * self.cell
+            z0 = (self.origin[1] + indices * span) * self.cell
+            a = indices[(x0 <= self.x1 + self.step) & (x0 + side >= self.ox - self.step)].astype(np.uint64)
+            b = indices[(z0 <= self.z1 + self.step) & (z0 + side >= self.oz - self.step)].astype(np.uint64)
+            axes.append((a << 32, b))
+            offsets.append(offsets[-1] + a.size * b.size)
+        keys = np.empty(offsets[-1], np.uint64)
+        for level, (a, b) in enumerate(axes):
+            nodes = keys[offsets[level]:offsets[level + 1]].reshape(a.size, b.size)
+            np.bitwise_or(a[:, None], b, out=nodes)
+        return keys, offsets
 
     def _classes(self, x, z):
         """The class and minority byte of the level-0 cell nearest each point."""
@@ -316,14 +338,25 @@ class Terrain:
 
             from contravia.stream.structures import cut_ground
 
+            embankment = structures.embankment(level, a, b)
+            if embankment is not None:
+                mesh = embankment[0]
+                positions, normals, faces = mesh.positions, mesh.normals, mesh.indices
+                if cover:
+                    colors, surf, weights = mesh.colors, mesh.surfaces, mesh.facade
+                else:
+                    colors = shade(np.tile(np.asarray(GROUND, np.float32), (len(positions), 1)), normals, level)
+                    surf, weights = np.zeros(len(positions), np.int32), None
             radius = width + 0.001
-            opening = structures.opening((x0 - radius, z0 - radius, x0 + side + radius, z0 + side + radius), level)
-            if not opening.is_empty:
+            bounds = (x0 - radius, z0 - radius, x0 + side + radius, z0 + side + radius)
+            opening = structures.opening(bounds, level)
+            roofs = structures.ceiling_faces(bounds, level)
+            if not opening.is_empty or len(roofs):
                 channels = dict(positions=positions, normals=normals, colors=colors, surfaces=surf)
                 if weights is not None:
                     channels["weights"] = weights
                 opening = shapely.transform(opening, lambda xz: xz - [x0, z0])
-                channels, faces = cut_ground(opening, channels, faces)
+                channels, faces = cut_ground(opening, channels, faces, roofs=roofs - [x0, 0, z0])
                 positions, normals, colors, surf = (channels[k] for k in ("positions", "normals", "colors", "surfaces"))
                 weights = channels.get("weights")
 

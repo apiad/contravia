@@ -3,10 +3,10 @@
 from __future__ import annotations
 
 from collections import defaultdict
-from concurrent.futures import ThreadPoolExecutor
 from functools import lru_cache
 from itertools import pairwise
 from math import atan2, ceil, floor, isfinite, pi, tan
+from threading import Event, Thread
 
 import numpy as np
 import shapely
@@ -60,45 +60,124 @@ class NearbyWarmup:
     def __init__(self, tile, size, name):
         self._tile = tile
         self._size = size
-        self._worker = ThreadPoolExecutor(max_workers=1, thread_name_prefix=name)
-        self._pending = None
-        self._center = None
-        self._neighbors = set()
+        self._requested = None
+        self._ready = None
+        self._stop = Event()
+        self._worker = Thread(target=self._run, name=name, daemon=True)
+        self._worker.start()
+
+    def _run(self):
+        previous = None
+        while not self._stop.is_set():
+            key = self._requested
+            if key is None or key == previous:
+                self._stop.wait(0.005)
+                continue
+            try:
+                result = self._tile(*key)
+            except Exception as exc:
+                result = exc
+            self._ready = key, result
+            previous = key
 
     def focus(self, x, z):
-        x, z = x / self._size, z / self._size
-        a, b = center = floor(x), floor(z)
-        if center != self._center:
-            self._center = center
-            # The prior tile used by the car is still cached. Retain the list
-            # only for this neighborhood so a teleport replaces it immediately.
-            self._neighbors = {(a + u, b + v) for u in (-1, 0, 1) for v in (-1, 0, 1)} - {center}
-        if self._pending is not None:
-            if not self._pending.done():
-                return
-            self._pending.result()
-            self._pending = None
-        if self._neighbors:
-            u, v = min(self._neighbors, key=lambda tile: (
-                max(tile[0] - x, x - tile[0] - 1, 0) ** 2 + max(tile[1] - z, z - tile[1] - 1, 0) ** 2,
-                tile,
-            ))
-            self._neighbors.remove((u, v))
-            self._pending = self._worker.submit(self._tile, u, v)
+        key = floor(x / self._size), floor(z / self._size)
+        self._requested = key
+        ready = self._ready
+        if ready is not None and ready[0] == key:
+            if isinstance(ready[1], Exception):
+                raise ready[1]
+            return ready[1]
+        return None
 
     def close(self):
         """Join any active build before the terrain and graph are unmapped."""
-        self._worker.shutdown(wait=True, cancel_futures=True)
+        self._stop.set()
+        self._worker.join()
 
 
-class ContactWarmup(NearbyWarmup):
-    """Prepare exact contact tiles just ahead of the car."""
+class StreetContact:
+    """Resolve contact using the supplied triangle and terrain lookups."""
 
-    def __init__(self, surface):
-        super().__init__(surface._height_tile, HEIGHT_TILE, "street-contact")
+    def _road_height(self, x, z, hint):
+        if not (isfinite(x) and isfinite(z)):
+            return None
+        a, b = floor(x / HEIGHT_TILE), floor(z / HEIGHT_TILE)
+        point = (x, z)
+        heights = self._height_tile(a, b).hits(point)
+        # A road boundary at a tile edge can belong only to the preceding tile.
+        on_x = x == a * HEIGHT_TILE
+        on_z = z == b * HEIGHT_TILE
+        if not len(heights) and (on_x or on_z):
+            xs = (a, a - 1) if on_x else (a,)
+            zs = (b, b - 1) if on_z else (b,)
+            heights = np.concatenate([self._height_tile(u, v).hits(point)
+                                      for u in xs for v in zs if (u, v) != (a, b)])
+        if not len(heights):
+            return None
+        if hint is not None and isfinite(hint):
+            return heights[np.argmin(np.abs(heights - hint))]
+        return heights.max()
+
+    def _contact_height(self, x, z, hint):
+        y = self._road_height(x, z, hint)
+        if y is None or hint is None or not isfinite(hint) or hint - y <= 0.5:
+            return y
+        # A wheel on the bank can extend over a cut several metres below it.
+        # Keep an upper wheel on the bank only while its hint is at bank
+        # height. A body corner inside the opening can be nearer the upper
+        # terrain even while it is completely below it.
+        ground = np.asarray(self.terrain.height(np.array([x]), np.array([z]))).item()
+        if ground - y > 1.0 and hint >= ground - CLEARANCE:
+            return ground
+        return y
+
+    def height(self, x, z, near=None):
+        """Sample the rendered top, preferring the closest deck to a vertical hint."""
+        x, z = np.broadcast_arrays(np.asarray(x, dtype=float), np.asarray(z, dtype=float))
+        hints = None if near is None else np.broadcast_to(near, x.shape)
+        if not x.ndim:
+            y = self._contact_height(x.item(), z.item(), None if hints is None else hints.item())
+            if y is not None:
+                return float(y)
+            fallback = self.terrain.height(x.reshape(1), z.reshape(1),
+                                           near=None if hints is None else hints.reshape(1))
+            return np.asarray(fallback).item()
+        shape = x.shape
+        x, z = x.ravel(), z.ravel()
+        hints = np.full(len(x), np.nan) if hints is None else hints.ravel()
+        result = np.full(len(x), np.nan)
+        tiles = defaultdict(list)
+        for i, (px, pz) in enumerate(zip(x, z)):
+            if isfinite(px) and isfinite(pz):
+                tiles[floor(px / HEIGHT_TILE), floor(pz / HEIGHT_TILE)].append(i)
+        for (a, b), indices in tiles.items():
+            tile = self._height_tile(a, b)
+            for start in range(0, len(indices), 128):
+                batch = indices[start:start + 128]
+                points = np.column_stack((x[batch], z[batch]))
+                result[batch] = tile.closest(points, hints[batch])
+
+        misses = np.isnan(result)
+        seams = (i for i in np.flatnonzero(misses) if x[i] % HEIGHT_TILE == 0 or z[i] % HEIGHT_TILE == 0)
+        for i in seams:
+            sample = self._road_height(x[i], z[i], hints[i])
+            if sample is not None:
+                result[i] = sample
+                misses[i] = False
+        upper = np.isfinite(hints) & (hints - result > 0.5)
+        if np.any(upper):
+            indices = np.flatnonzero(upper)
+            ground = self.terrain.height(x[indices], z[indices])
+            keep = (ground - result[indices] > 1.0) & (hints[indices] >= ground - CLEARANCE)
+            result[indices[keep]] = ground[keep]
+        if np.any(misses):
+            hint = None if near is None else hints[misses]
+            result[misses] = self.terrain.height(x[misses], z[misses], near=hint)
+        return result.reshape(shape)
 
 
-class StreetSurface:
+class StreetSurface(StreetContact):
     """Supply node-local meshes and heights from one world-space road surface."""
 
     def __init__(self, terrain, graph):
@@ -295,6 +374,9 @@ class StreetSurface:
         walk_sides = self._sidewalk_sides(abs(ref)) if sidewalk_edges is not None else (False, False)
         profile = self.structures.profile(ref) if layer else None
         grade = self._grade_ramp(ref, curve.length)
+        # Decks and their ramps keep the detailed section's boundary vertices
+        # at every LOD so that a neighbor can share each edge.
+        merge_bands = not layer and not any(grade[:2])
         split_shoulders = ramp_shoulders is not None and (grade[0] or grade[1])
         half_width = self.graph.profile(ref)["width_m"] / 2 if split_shoulders else 0
 
@@ -316,7 +398,7 @@ class StreetSurface:
             if not detailed:
                 reduced = []
                 for band in bands:
-                    if (not any(band.rise) and reduced and not any(reduced[-1].rise)
+                    if (merge_bands and not any(band.rise) and reduced and not any(reduced[-1].rise)
                             and shoulder(reduced[-1]) == shoulder(band)):
                         reduced[-1] = Band(reduced[-1].left, band.right, road)
                     else:
@@ -345,20 +427,31 @@ class StreetSurface:
                     patches.extend(_raised_pieces(quads[:, corners], heights[:, corners], band.color, layer))
         return result
 
-    def _pieces(self, bounds, level, *, detailed=True, sidewalk_edges=None, sidewalk_nodes=None):
+    def _pieces(self, bounds, level, *, detailed=True, sidewalk_edges=None, sidewalk_nodes=None,
+                fill_pieces=None):
         refs = self.graph.query(_expand(bounds, REACH * 2), level)
         patches, ramp_shoulders = [], []
         nodes = set()
         for ref in refs:
             edge = self._edge(abs(ref))
             nodes.update((edge["a"], edge["b"]))
-            patches.extend(self._ribbon(ref, bounds, detailed=detailed and level == 0,
-                                        ramp_shoulders=ramp_shoulders, sidewalk_edges=sidewalk_edges))
+            mark = len(ramp_shoulders)
+            ribbon = self._ribbon(ref, bounds, detailed=detailed and level == 0,
+                                  ramp_shoulders=ramp_shoulders, sidewalk_edges=sidewalk_edges)
+            if fill_pieces is not None and not self._layer(ref):
+                fill_pieces.update(id(piece) for piece in ribbon if piece[3] is not None)
+                fill_pieces.update(id(piece) for piece in ramp_shoulders[mark:] if piece[3] is not None)
+            patches.extend(ribbon)
         for node in sorted(nodes):
             x, z = self.graph.nodes[node]["xz"]
             x0, z0, x1, z1 = _expand(bounds, REACH * 2)
             if x0 <= x <= x1 and z0 <= z <= z1:
-                patches.extend(self._junction(node)[1])
+                junction = self._junction(node)[1]
+                if fill_pieces is not None and self._node_layer(node) > 0 and any(
+                    not self._layer(ref) for ref in self.graph.nodes[node]["mouths"]
+                ):
+                    fill_pieces.update(id(piece) for piece in junction)
+                patches.extend(junction)
         # A shoulder can overlap the adjacent bore's driving lane on a
         # skew approach. Let the carriageway retain its own grade.
         if sidewalk_nodes is not None:
@@ -395,9 +488,10 @@ class StreetSurface:
         keep[plant[hit]] = False
         return keep
 
-    def _triangles(self, bounds, level, *, contact=False):
+    def _triangles(self, bounds, level, *, contact=False, fill=None):
         """Assign same-grade overlaps once, then cut on the shared terrain planes."""
-        pieces = self._pieces(bounds, level)
+        fill_pieces = set() if fill is not None else None
+        pieces = self._pieces(bounds, level, fill_pieces=fill_pieces)
         if not pieces:
             return np.empty((0, 3, 3)), np.empty((0, 3))
         # At a grade-separated fork a sidewalk may overlap the diverging lane.
@@ -440,9 +534,14 @@ class StreetSurface:
         if not len(xz):
             return np.empty((0, 3, 3)), np.empty((0, 3))
         owners = owners[parents]
-        y = self._grade(xz, cells[parents]) + _layer_height(layers[owners, None])
+        grade = self._grade(xz, cells[parents])
         rises = np.asarray([(*piece[3][0], piece[3][1]) if piece[3] is not None else (0, 0, 0) for piece in pieces])
-        y += np.sum(xz * rises[owners, None, :2], axis=-1) + rises[owners, None, 2]
+        elevation = (_layer_height(layers[owners, None])
+                     + np.sum(xz * rises[owners, None, :2], axis=-1) + rises[owners, None, 2])
+        y = grade + elevation
+        if fill is not None:
+            eligible = np.asarray([id(piece) in fill_pieces for piece in pieces])[owners]
+            fill.extend((grade, elevation, eligible))
         colors = np.asarray([piece[1] for piece in pieces])
         return np.stack((xz[..., 0], y, xz[..., 1]), axis=-1), colors[owners]
 
@@ -497,7 +596,22 @@ class StreetSurface:
     def mesh(self, level, a, b, *, structures=True):
         """Return triangles with node-local x/z and absolute y."""
         x, z, side = self.terrain.node_box(level, a, b)
-        triangles, colors = self._triangles((x, z, x + side, z + side), level)
+        bounds = (x, z, x + side, z + side)
+        fill = [] if structures and self._packed else None
+        triangles, colors = self._triangles(bounds, level, fill=fill)
+        support = None
+        asphalt = None
+        if fill:
+            embankment = self.structures.embankment(level, a, b)
+            if embankment is None:
+                from contravia.stream.structures import weld_fill_top
+
+                support = self.structures.fill(bounds, triangles, *fill)
+                if len(support):
+                    support = weld_fill_top(support, triangles, None)
+            else:
+                _, support, caps = embankment
+                triangles, colors, asphalt, cap_colors = _replace_supported_asphalt(triangles, colors, fill[-1], caps)
         if self._packed and level <= 1:
             pavement, paint = self._sidewalk_triangles((x, z, x + side, z + side))
             if pavement is not None:
@@ -510,14 +624,28 @@ class StreetSurface:
         triangles[flip] = triangles[flip][:, [0, 2, 1]]
         normals[flip] *= -1
         if structures:
-            bounds = (x, z, x + side, z + side)
-            shell, paint = clip_sections(self.structures, bounds, level)
+            shell, paint = clip_sections(self.structures, bounds, level, (a, b))
+            # Caps and retaining walls are faces of one oriented solid. An
+            # almost collinear cap can change projected sign at float32
+            # precision. Flipping it would reverse its edge against the wall.
+            if asphalt is not None and len(asphalt):
+                shell = np.concatenate((shell, asphalt))
+                paint = np.concatenate((paint, cap_colors))
+            if support is not None and len(support):
+                from contravia.stream.rules.structures import FILL_COLOR
+
+                shell = np.concatenate((shell, support))
+                paint = np.concatenate((paint, np.broadcast_to(FILL_COLOR, (len(support), 3))))
             triangles = np.concatenate((triangles, shell))
             colors = np.concatenate((colors, paint))
             normals = np.concatenate((normals, np.cross(shell[:, 1] - shell[:, 0], shell[:, 2] - shell[:, 0])))
         if not len(triangles):
             return None
-        normals /= np.linalg.norm(normals, axis=1)[:, None]
+        lengths = np.linalg.norm(normals, axis=1)
+        valid = lengths > 0
+        if not valid.all():
+            triangles, normals, colors, lengths = triangles[valid], normals[valid], colors[valid], lengths[valid]
+        normals /= lengths[:, None]
         positions = (triangles - [x, 0, z]).reshape(-1, 3).astype(np.float32)
         return MeshData(positions, np.repeat(normals, 3, axis=0).astype(np.float32),
                         np.repeat(colors, 3, axis=0).astype(np.float32),
@@ -644,87 +772,67 @@ class StreetSurface:
         triangles, _ = self._triangles((x, z, x + HEIGHT_TILE, z + HEIGHT_TILE), 0, contact=True)
         return _HeightTriangles(triangles)
 
-    def _road_height(self, x, z, hint):
-        if not (isfinite(x) and isfinite(z)):
-            return None
-        a, b = floor(x / HEIGHT_TILE), floor(z / HEIGHT_TILE)
-        point = (x, z)
-        heights = self._height_tile(a, b).hits(point)
-        # A road boundary at a tile edge can belong only to the preceding tile.
-        on_x = x == a * HEIGHT_TILE
-        on_z = z == b * HEIGHT_TILE
-        if not len(heights) and (on_x or on_z):
-            xs = (a, a - 1) if on_x else (a,)
-            zs = (b, b - 1) if on_z else (b,)
-            heights = np.concatenate([self._height_tile(u, v).hits(point)
-                                      for u in xs for v in zs if (u, v) != (a, b)])
-        if not len(heights):
-            return None
-        if hint is not None and isfinite(hint):
-            return heights[np.argmin(np.abs(heights - hint))]
-        return heights.max()
-
     def roof(self, x, z, above):
         """Keep the driving camera in the bore at grade-separated crossings."""
         return self.structures.roof(x, z, above)
 
-    def _contact_height(self, x, z, hint):
-        y = self._road_height(x, z, hint)
-        if y is None or hint is None or not isfinite(hint) or hint - y <= 0.5:
-            return y
-        # A wheel on the bank can extend over a cut several metres below it.
-        # Keep an upper wheel on the bank only while its hint is at bank
-        # height. A body corner inside the opening can be nearer the upper
-        # terrain even while it is completely below it.
-        ground = np.asarray(self.terrain.height(np.array([x]), np.array([z]))).item()
-        if ground - y > 1.0 and hint >= ground - CLEARANCE:
-            return ground
-        return y
 
-    def height(self, x, z, near=None):
-        """Sample the rendered top, preferring the closest deck to a vertical hint."""
-        x, z = np.broadcast_arrays(np.asarray(x, dtype=float), np.asarray(z, dtype=float))
-        hints = None if near is None else np.broadcast_to(near, x.shape)
-        if not x.ndim:
-            y = self._contact_height(x.item(), z.item(), None if hints is None else hints.item())
-            if y is not None:
-                return float(y)
-            fallback = self.terrain.height(x.reshape(1), z.reshape(1),
-                                           near=None if hints is None else hints.reshape(1))
-            return np.asarray(fallback).item()
-        shape = x.shape
-        x, z = x.ravel(), z.ravel()
-        hints = np.full(len(x), np.nan) if hints is None else hints.ravel()
-        result = np.full(len(x), np.nan)
-        tiles = defaultdict(list)
-        for i, (px, pz) in enumerate(zip(x, z)):
-            if isfinite(px) and isfinite(pz):
-                tiles[floor(px / HEIGHT_TILE), floor(pz / HEIGHT_TILE)].append(i)
-        for (a, b), indices in tiles.items():
-            tile = self._height_tile(a, b)
-            for start in range(0, len(indices), 128):
-                batch = indices[start:start + 128]
-                points = np.column_stack((x[batch], z[batch]))
-                result[batch] = tile.closest(points, hints[batch])
 
-        misses = np.isnan(result)
-        seams = (i for i in np.flatnonzero(misses) if x[i] % HEIGHT_TILE == 0 or z[i] % HEIGHT_TILE == 0)
-        for i in seams:
-            sample = self._road_height(x[i], z[i], hints[i])
-            if sample is not None:
-                result[i] = sample
-                misses[i] = False
-        upper = np.isfinite(hints) & (hints - result > 0.5)
-        if np.any(upper):
-            indices = np.flatnonzero(upper)
-            ground = self.terrain.height(x[indices], z[indices])
-            keep = (ground - result[indices] > 1.0) & (hints[indices] >= ground - CLEARANCE)
-            result[indices[keep]] = ground[keep]
-        if np.any(misses):
-            hint = None if near is None else hints[misses]
-            result[misses] = self.terrain.height(x[misses], z[misses], near=hint)
-        return result.reshape(shape)
+def _replace_supported_asphalt(roads, colors, eligible, caps):
+    """Draw the solid's top in place of the matching road patches."""
+    from contravia.stream.structures import _height_on_triangles
 
+    if not len(caps) or not np.any(eligible):
+        return roads, colors, caps[:0], colors[:0]
+    refs = np.flatnonzero(eligible)
+    road_plan = roads[refs][..., [0, 2]]
+    cap_plan = caps[..., [0, 2]]
+    road_polys = shapely.polygons(road_plan)
+    cap_polys = shapely.polygons(cap_plan)
+    cap, road = shapely.STRtree(road_polys).query(cap_polys, predicate="intersects")
+    overlap = shapely.intersection(cap_polys[cap], road_polys[road])
+    area = shapely.area(overlap)
+    positive = area > 1e-10
+    cap, road, area = cap[positive], road[positive], area[positive]
+    if not len(cap):
+        return roads, colors, caps[:0], colors[:0]
+
+    # In a grade-separated crossing, overlapping projections can have
+    # different heights. The difference is affine on each intersection,
+    # so its extrema occur at the vertices.
+    points, pairs = shapely.get_coordinates(overlap[positive], return_index=True)
+    cap_y = _height_on_triangles(cap_plan[cap[pairs]], caps[cap[pairs], :, 1], points)
+    road_y = _height_on_triangles(road_plan[road[pairs]], roads[refs[road[pairs]], :, 1], points)
+    deviation = np.zeros(len(area))
+    np.maximum.at(deviation, pairs, abs(cap_y - road_y))
+    same_grade = deviation < .002
+    cap, road, area = cap[same_grade], road[same_grade], area[same_grade]
+    if not len(cap):
+        return roads, colors, caps[:0], colors[:0]
+
+    # Take the material from the source with the largest shared area.
+    materials = np.full(len(caps), -1)
+    cuts = {}
+    for pair in np.argsort(area, kind="stable"):
+        c, r = cap[pair], road[pair]
+        materials[c] = refs[r]
+        cuts.setdefault(r, []).append(c)
+    covered = materials >= 0
+    cut_roads = np.array(list(cuts))
+    remainder = shapely.difference(road_polys[cut_roads], [shapely.union_all(cap_polys[cs]) for cs in cuts.values()])
+    parts, sources = _parts(remainder, refs[cut_roads])
+    pieces, parents = shapely.get_parts(shapely.constrained_delaunay_triangles(parts), return_index=True)
+    sources = sources[parents]
+    coords = shapely.get_coordinates(pieces).reshape(-1, 4, 2)[:, :3]
+    keep = np.ones(len(roads), dtype=bool)
+    keep[refs[cut_roads]] = False
+    triangles = [roads[keep]]
+    paint = [colors[keep]]
+    if len(coords):
+        y = _height_on_triangles(roads[sources][..., [0, 2]], roads[sources, :, 1], coords)
+        triangles.append(np.stack((coords[..., 0], y, coords[..., 1]), axis=-1))
+        paint.append(colors[sources])
+    return np.concatenate(triangles), np.concatenate(paint), caps[covered], colors[materials[covered]]
 
 
 def _parts(geometries, owners):

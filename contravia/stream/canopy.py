@@ -170,7 +170,7 @@ def palette(tint, tone):
     return np.rint(255 * srgb / (0.85 + 0.3 * tone[:, None])).clip(0, 255).astype(np.uint8)
 
 
-def material(engine, tile, rgb, moving):
+def material(engine, tile, rgb, moving, *, faded=False):
     """Upload each scanned tile and seasonal colour only when the forest first draws it."""
     from manifoldx.resources import StandardMaterial
     from manifoldx.textures import load_texture, texture_from_array
@@ -185,5 +185,5 @@ def material(engine, tile, rgb, moving):
         rgba[:, :, :3] = np.clip(rgba[:, :, :1].astype(float) * np.asarray(rgb) / 112, 0, 255)
         texture = texture_from_array(engine, rgba)
     return StandardMaterial(
-        "#ffffff", roughness=0.87, albedo_map=texture, sway=0.025 if moving else 0.0, sway_reach=2.5
+        "#ffffff", roughness=0.87, albedo_map=texture, faded=faded, sway=0.025 if moving else 0.0, sway_reach=2.5
     )
