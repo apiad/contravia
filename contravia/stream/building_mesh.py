@@ -11,6 +11,17 @@ from contravia.stream.quadtree import StreetStreamer
 
 MAX_LEVEL = 2
 
+# Aperture width, sill and head as fractions of a bay or storey, and trim brightness.
+APERTURES = {
+    "colonial": (0.46, 0.14, 0.80, 1.24),
+    "eclectic": (0.44, 0.16, 0.78, 1.28),
+    "vedado": (0.56, 0.25, 0.75, 1.15),
+    "tower": (0.92, 0.27, 0.82, 1.07),
+    "prefab": (0.42, 0.30, 0.72, 1.10),
+    "suburban": (0.42, 0.30, 0.75, 1.18),
+    "warehouse": (0.55, 0.76, 0.88, 1.10),
+}
+
 
 class BuildingStreamer(StreetStreamer):
     """Follow the close terrain cut and leave more distant nodes to the map."""
@@ -27,7 +38,7 @@ class BuildingStreamer(StreetStreamer):
 def contours(building, terrain):
     """Yield each closed component and the vertical spans of its wall edges."""
     base = building.ground_m + building.base_m
-    roof = base + building.height_m
+    top = base + (building.height_m if building.facade_top is None else building.facade_top)
     for polygon in building.polygons:
         rings = [np.asarray(ring, dtype=float) * (1, -1) + building.origin for ring in polygon]
         for ring in rings:
@@ -35,7 +46,7 @@ def contours(building, terrain):
             if building.base_m <= 0:
                 ground = terrain.height(ring[:, 0], ring[:, 1]) - 0.05
                 bottom = np.minimum(bottom, ground)
-            yield ring, bottom, base, roof
+            yield ring, bottom, base, top
 
 
 def mesh(records, terrain, level, a, b):
@@ -43,7 +54,7 @@ def mesh(records, terrain, level, a, b):
     size = terrain.cell * (1 << level)
     x0, z0 = (terrain.origin[0] * terrain.cell, terrain.origin[1] * terrain.cell)
     offset = np.array([x0 + a * size, z0 + b * size])
-    positions, colours = [], []
+    positions, colours, planned = [], [], []
 
     def add(xz, y, colour):
         local = xz - offset
@@ -55,6 +66,9 @@ def mesh(records, terrain, level, a, b):
         if (floor((x - x0) / size), floor((z - z0) / size)) != (a, b):
             continue
         rings = iter(contours(building, terrain))
+        if building.facade is not None:
+            planned.append(_planned(building, rings, offset))
+            continue
         variant = sum(building.id.encode()) % 7
         wall = np.array((0.69, 0.56, 0.42)) + variant * 0.028
         for polygon in building.polygons:
@@ -73,16 +87,48 @@ def mesh(records, terrain, level, a, b):
                     skirt = np.column_stack((bottom[:-1], bottom[1:], np.full(len(edge), base),
                                              bottom[:-1], np.full(len(edge), base), np.full(len(edge), base)))
                     add(xz, skirt.ravel(), wall * 0.68)
-    if not positions:
+    vertices, normals, colors = [], [], []
+    if positions:
+        vertices.append(np.concatenate(positions).astype(np.float32))
+        triangles = vertices[-1].reshape(-1, 3, 3)
+        normal = np.cross(triangles[:, 1] - triangles[:, 0], triangles[:, 2] - triangles[:, 0])
+        length = np.linalg.norm(normal, axis=1)
+        np.divide(normal, length[:, None], out=normal, where=length[:, None] > 0)
+        normals.append(np.repeat(normal, 3, axis=0))
+        colors.append(np.concatenate(colours).astype(np.float32))
+    if planned:
+        from contravia._contravia_frame import facade_vertices
+
+        data = np.frombuffer(facade_vertices(planned), dtype="<f4").reshape(-1, 9)
+        vertices.append(data[:, :3])
+        normals.append(data[:, 3:6])
+        colors.append(data[:, 6:])
+    if not vertices:
         return None
-    vertices = np.concatenate(positions).astype(np.float32)
-    triangles = vertices.reshape(-1, 3, 3)
-    normals = np.cross(triangles[:, 1] - triangles[:, 0], triangles[:, 2] - triangles[:, 0])
-    length = np.linalg.norm(normals, axis=1)
-    np.divide(normals, length[:, None], out=normals, where=length[:, None] > 0)
-    return MeshData(positions=vertices, normals=np.repeat(normals, 3, axis=0),
-                colors=np.concatenate(colours).astype(np.float32),
-                indices=np.arange(len(vertices), dtype=np.uint32))
+    positions_out = np.concatenate(vertices)
+    return MeshData(positions=positions_out, normals=np.concatenate(normals), colors=np.concatenate(colors),
+                    indices=np.arange(len(positions_out), dtype=np.uint32))
+
+
+def _planned(building, rings, offset):
+    """Prepare roof topology and foundation samples for one batched native worker call."""
+    plan = building.facade
+    base = building.ground_m + building.base_m
+    roof_faces, walls = [], []
+    for polygon, sides in zip(building.polygons, plan["sides"], strict=True):
+        contours_local = [next(rings) for _ in polygon]
+        outer, *holes = [ring - offset for ring, _, _, _ in contours_local]
+        faces = shapely.orient_polygons(
+            shapely.constrained_delaunay_triangles(Polygon(outer, holes)), exterior_cw=True)
+        roof_faces.extend(shapely.get_coordinates(faces).reshape(-1, 4, 2)[:, :3].reshape(-1, 2).tolist())
+        for (ring, bottom, _, _), spans in zip(contours_local, sides, strict=True):
+            points = (ring - offset).tolist()
+            for a, b, foot_a, foot_b, (_, bays, kind) in zip(
+                    points[:-1], points[1:], bottom[:-1], bottom[1:], spans, strict=True):
+                walls.append((a, b, foot_a, foot_b, bays, kind == "street"))
+    return (plan["color"], plan["roof_color"], base, base + plan["ground"],
+            base + building.facade_roof, base + building.facade_top, plan["storeys"],
+            APERTURES[plan["type"]], plan["type"] in ("colonial", "eclectic"), roof_faces, walls)
 
 
 def node_mesh(folder, terrain, level, a, b):

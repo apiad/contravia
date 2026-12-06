@@ -1,14 +1,14 @@
 """Pack mapped OSM building areas against the installed streaming street geometry."""
 
-from collections import Counter
-from contextlib import closing
-from functools import lru_cache
 import json
 import math
 import os
-from pathlib import Path
 import re
 import sqlite3
+from collections import Counter
+from contextlib import closing
+from functools import lru_cache
+from pathlib import Path
 from tempfile import NamedTemporaryFile, TemporaryDirectory
 
 import numpy as np
@@ -18,9 +18,9 @@ from contravia import buildingtags
 from contravia.geo import to_local
 from contravia.landmarks import capitolio, focsa, gran_teatro, habana_libre, morro, nacional, plaza
 from contravia.prepare import GREEN, NO_PARK, NOT_BUILT
-from contravia.stream.sidewalk_profile import VERSION as SIDEWALK_VERSION
 from contravia.stream import sidewalks
 from contravia.stream.building_store import FILENAME, VERSION
+from contravia.stream.sidewalk_profile import VERSION as SIDEWALK_VERSION
 from contravia.stream.streets import StreetSurface, _expand
 from contravia.stream.world import Terrain
 
@@ -111,7 +111,7 @@ def _mask(surface, bounds):
     )
 
 
-def build(pbf, terrain_folder, out_folder, *, around=None):
+def build(pbf, terrain_folder, out_folder, *, around=None, facades=False):
     """Write an atomic building layer, optionally limited to a pilot cell neighborhood."""
     import osmium
 
@@ -129,12 +129,12 @@ def build(pbf, terrain_folder, out_folder, *, around=None):
         try:
             if terrain.streets is None or not terrain.streets.road_rules:
                 raise ValueError("the building layer requires a normalized streets.ctg")
-            return _build(osmium, pbf, terrain, output, around)
+            return _build(osmium, pbf, terrain, output, around, facades)
         finally:
             terrain.close()
 
 
-def _build(osmium, pbf, terrain, folder, around):
+def _build(osmium, pbf, terrain, folder, around, facades):
     surface = StreetSurface(terrain, terrain.streets)
     origin = tuple(value * terrain.cell for value in terrain.origin)
     pilot = None
@@ -256,6 +256,10 @@ def _build(osmium, pbf, terrain, folder, around):
                 write_record(db, key)
                 if index % 10_000 == 0:
                     print(f"Processed {index} / {len(keys)} building footprints", flush=True)
+            if facades:
+                from contravia.stream.facade_pack import compile_plans
+
+                counts["facades"] = compile_plans(db, pbf, terrain.path.parent / "streets.ctg")
         os.replace(path, folder / FILENAME)
     finally:
         path.unlink(missing_ok=True)

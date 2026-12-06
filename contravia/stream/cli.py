@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import argparse
 import os
+from pathlib import Path
 
 CORE = "rust"
 
@@ -45,6 +46,8 @@ def main(argv: list[str] | None = None) -> None:
     p.add_argument("--osm", required=True, help="the whole-island OSM PBF")
     p.add_argument("--data", default="data/stream", help="read-only folder holding island.ctr and streets.ctg")
     p.add_argument("--out", default="data/stream", help="folder to write buildings.sqlite to")
+    p.add_argument("--facades", action="store_true", help="compile facade plans into the new layer")
+    p.add_argument("--facades-from", type=Path, help="derive plans from an existing buildings.sqlite")
     p.add_argument("--around", type=_point, help="limit to a 3 by 3 cell pilot centered on LAT,LON")
 
     p = sub.add_parser("play", help="drive the island built from packed terrain and streets",
@@ -85,7 +88,6 @@ def main(argv: list[str] | None = None) -> None:
         if args.streets_only:
             if not args.osm:
                 parser.error("--streets-only requires --osm")
-            from pathlib import Path
 
             from contravia.stream.pack import pack_streets
 
@@ -97,7 +99,13 @@ def main(argv: list[str] | None = None) -> None:
 
         from contravia.stream.building_pack import build
 
-        print(json.dumps(build(args.osm, args.data, args.out, around=args.around), sort_keys=True))
+        if args.facades_from is not None:
+            from contravia.stream.facade_pack import derive
+
+            report = derive(args.osm, Path(args.data) / "streets.ctg", args.facades_from, args.out)
+        else:
+            report = build(args.osm, args.data, args.out, around=args.around, facades=args.facades)
+        print(json.dumps(report, sort_keys=True))
     elif args.command == "probe":
         from contravia.stream.probe import run
 

@@ -1,15 +1,16 @@
 """Read the optional indexed layer of mapped building footprints."""
 
-from dataclasses import dataclass
-from pathlib import Path
 import json
 import math
 import sqlite3
+from dataclasses import dataclass
+from pathlib import Path
 
 import shapely
 
 FILENAME = "buildings.sqlite"
 VERSION = 1
+FACADE_VERSION = 1
 
 
 @dataclass(frozen=True)
@@ -25,6 +26,9 @@ class Building:
     provenance: dict
     style: str
     landmark: str | None
+    facade: dict | None = None
+    facade_roof: float | None = None
+    facade_top: float | None = None
 
 
 class BuildingStore:
@@ -50,6 +54,9 @@ class BuildingStore:
         except Exception:
             db.close()
             raise
+        self._facades = db.execute(
+            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'facade_plans'"
+        ).fetchone() is not None
         self._grid, = grid
         self._db = db
 
@@ -94,14 +101,18 @@ class BuildingStore:
         if self._db is None:
             return ()
         x0, z0, x1, z1 = frame.bounds
-        rows = self._db.execute("""
-            SELECT id, x, z, ground, base, height, shape, provenance, style, landmark
-            FROM bounds i JOIN buildings b ON b.rowid = i.rowid
+        fields, join = "NULL, NULL, NULL", ""
+        if self._facades:
+            fields = "f.plan, f.roof, f.top"
+            join = f"LEFT JOIN facade_plans f ON f.id = b.id AND f.version = {FACADE_VERSION}"
+        rows = self._db.execute(f"""
+            SELECT b.id, x, z, ground, base, height, shape, provenance, style, landmark, {fields}
+            FROM bounds i JOIN buildings b ON b.rowid = i.rowid {join}
             WHERE i.x0 <= ? AND i.x1 >= ? AND i.z0 <= ? AND i.z1 >= ?
             ORDER BY b.id
         """, (x1, x0, z1, z0))
         result = []
-        for ident, x, z, ground, base, height, wkb, provenance, style, landmark in rows:
+        for ident, x, z, ground, base, height, wkb, provenance, style, landmark, plan, roof, top in rows:
             shape = shapely.from_wkb(wkb)
             if shape.intersects(frame):
                 polygons = tuple(
@@ -110,5 +121,6 @@ class BuildingStore:
                     for poly in shape.geoms
                 )
                 result.append(Building(ident, (x, z), polygons, ground, base, height,
-                                       json.loads(provenance), style, landmark))
+                                       json.loads(provenance), style, landmark,
+                                       json.loads(plan) if plan is not None else None, roof, top))
         return tuple(result)

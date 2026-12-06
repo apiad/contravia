@@ -291,3 +291,20 @@ the full-edge origin and includes the cuts. `position(station)` evaluates a worl
 `sample(stations)` batches evaluation and returns two N×2 arrays containing positions and unit
 tangents in original OSM direction. For a zero-length edge it returns zero tangents.
 Reversing travel changes the order of samples, while the origin stays attached to the OSM start.
+
+To compile facade plans while creating the mapped building layer, add
+`--facades` to `contravia stream buildings`. To derive a new layer from an
+existing one, use the same whole-island extract and normalized street pack:
+
+```bash
+contravia stream buildings --osm cuba-latest.osm.pbf --data pack \
+  --facades-from pack/buildings.sqlite --out facade-pack
+```
+
+Use the resulting `facade-pack/buildings.sqlite` alongside the original
+terrain and street files. The plan table stores the grammar's storeys,
+colors, bands and bay counts by typed building ID. Each exterior or
+courtyard span keeps its component, ring and edge identity. A native game
+mesh builder consumes those plans on the building stream workers, and the
+contact worker reads the same parapet height. Packs without a supported
+plan table keep the original solid volumes.
