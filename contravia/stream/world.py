@@ -233,9 +233,9 @@ class Terrain:
         with it on each vertex carries its two classes' blended tone and the surface its material needs.
         None when every triangle of it is under the sea: the streamer keeps the square as an empty cell."""
         x0, z0, side = self.node_box(level, a, b)
-        detail = structures is not None and structures.portal_fallback(level, a, b)
+        detail = structures is not None and structures.portal_fallback(level, a, b) is not None
         mesh_level = 1 if detail else level
-        detail_scale = 1 << (level - mesh_level)
+        detail_scale = min(4, 1 << (level - mesh_level))
         level_of_mip = self.mip(side / detail_scale)
         step = self.step * (1 << level_of_mip)
         rows, cols = self.store.dims(level_of_mip)

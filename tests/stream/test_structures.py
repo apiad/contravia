@@ -92,9 +92,10 @@ def test_sea_aperture_covers_the_lower_shoulder_of_a_dry_ramp():
 def test_packed_portal_junction_closes_the_lateral_gap_through_coarse_fallback(tmp_path):
     from types import SimpleNamespace
 
+    from manifoldx.streaming import MeshData
+
     from contravia.stream.ctr import Writer
     from contravia.stream.entry import StreamApp
-    from contravia.stream.street_map import StreetMap
     from contravia.stream.world import Terrain
     from tests.stream.test_blocks import packed
 
@@ -109,14 +110,22 @@ def test_packed_portal_junction_closes_the_lateral_gap_through_coarse_fallback(t
         mouths = shapely.union_all([shapely.LineString(mouth[4:]) for mouth in junction["mouths"]])
         rim = max(shapely.get_parts(deck.boundary.difference(mouths)), key=lambda edge: edge.length)
         points = shapely.get_coordinates(shapely.line_interpolate_point(rim, [0.2, 0.5, 0.8], normalized=True))
-        app = SimpleNamespace(street_surface=surface, street_map=StreetMap(terrain, surface.graph))
-        for level in (0, 1, 2, 3):
+        distant_road = MeshData(
+            np.array([[190, 5, 85], [190, 5, 95], [210, 5, 85]], dtype=np.float32),
+            np.tile([0., 1., 0.], (3, 1)).astype(np.float32),
+            np.ones((3, 3), dtype=np.float32), np.arange(3, dtype=np.uint32),
+        )
+        app = SimpleNamespace(street_surface=surface,
+                              street_map=SimpleNamespace(mesh=lambda *args, **kwargs: distant_road))
+        for level in (0, 1, 2, 3, 4):
             ground = terrain.mesh(level, 0, 0, structures=surface.structures)
             soil = ground.positions[ground.indices.reshape(-1, 3)]
             deck_center = deck.representative_point().coords[0]
             assert not _hits(soil, deck_center).size
             mesh = StreamApp._street_node(app, level, 0, 0)
             walls = mesh.positions[mesh.indices].reshape(-1, 3, 3)
+            if level >= 2:
+                assert np.any(np.all(walls == distant_road.positions, axis=(1, 2)))
             walls = walls[np.ptp(walls[..., 1], axis=1) > 5]
             edges = shapely.linestrings(walls[:, [[0, 2], [1, 2], [2, 0]]][..., [0, 2]].reshape(-1, 2, 2))
             assert (shapely.distance(shapely.points(points[:, None]), edges).min(axis=1) < 1e-4).all()

@@ -621,8 +621,7 @@ class StreetSurface(StreetContact):
         x, z, side = self.terrain.node_box(level, a, b)
         bounds = (x, z, x + side, z + side)
         fill = [] if structures and self._packed else None
-        mesh_level = 1 if structures and self.structures.portal_fallback(level, a, b) else level
-        triangles, colors = self._triangles(bounds, mesh_level, fill=fill)
+        triangles, colors = self._triangles(bounds, level, fill=fill)
         support = None
         asphalt = cap_colors = None
         if fill:
@@ -636,7 +635,7 @@ class StreetSurface(StreetContact):
             else:
                 _, support, caps = embankment
                 triangles, colors, asphalt, cap_colors = _replace_supported_asphalt(triangles, colors, fill[-1], caps)
-        if self._packed and mesh_level <= 1:
+        if self._packed and level <= 1:
             pavement, paint = self._sidewalk_triangles((x, z, x + side, z + side))
             if pavement is not None:
                 triangles = np.concatenate((triangles, pavement))
@@ -698,6 +697,34 @@ class StreetSurface(StreetContact):
         return MeshData(positions, np.repeat(normals, 3, axis=0).astype(np.float32),
                         np.repeat(colors, 3, axis=0).astype(np.float32),
                         np.arange(len(positions), dtype=np.uint32))
+
+    def portal_mesh(self, level, a, b, coarse, footprint):
+        """Replace only the excavated corridor in a coarse physical-width mesh."""
+        from contravia.stream.structures import cut_ground
+
+        x, z, side = self.terrain.node_box(level, a, b)
+        offset = np.array([x, 0, z])
+        bounds = (x, z, x + side, z + side)
+        parts = []
+        if coarse is not None:
+            local = shapely.transform(footprint, lambda points: points - [x, z])
+            channels = dict(positions=coarse.positions, normals=coarse.normals, colors=coarse.colors)
+            channels, faces = cut_ground(local, channels, coarse.indices)
+            parts.append({name: values[faces.ravel()] for name, values in channels.items()})
+        for shape in shapely.get_parts(footprint):
+            if shape.geom_type != "Polygon" or shape.area == 0:
+                continue
+            triangles, colors = self._triangles(shape.bounds, 1)
+            part = _portal_channels(triangles, colors, offset, upward=True)
+            outside = shapely.transform(shapely.box(*shape.bounds).difference(shape),
+                                        lambda points: points - [x, z])
+            channels, faces = cut_ground(outside, part, np.arange(len(part["positions"])))
+            parts.append({name: values[faces.ravel()] for name, values in channels.items()})
+        shell, colors = clip_sections(self.structures, bounds, level, (a, b))
+        parts.append(_portal_channels(shell, colors, offset))
+        positions, normals, colors = (np.concatenate([part[key] for part in parts]).astype(np.float32)
+                                      for key in ("positions", "normals", "colors"))
+        return MeshData(positions, normals, colors, np.arange(len(positions), dtype=np.uint32))
 
     def grade_offset(self, ref, stations, length):
         """Return the edge's vertical offset at original-direction stations.
@@ -962,6 +989,20 @@ class _HeightTriangles:
         rank = np.where(np.isfinite(hints[:, None]), np.abs(heights - hints[:, None]), -heights)
         best = np.where(inside, rank, np.inf).argmin(axis=1)
         return np.where(np.any(inside, axis=1), heights[np.arange(len(points)), best], np.nan)
+
+
+def _portal_channels(triangles, colors, offset, *, upward=False):
+    normals = np.cross(triangles[:, 1] - triangles[:, 0], triangles[:, 2] - triangles[:, 0])
+    lengths = np.linalg.norm(normals, axis=1)
+    valid = lengths > 0
+    triangles, normals, colors = triangles[valid], normals[valid], colors[valid]
+    normals /= lengths[valid, None]
+    if upward:
+        flip = normals[:, 1] < 0
+        triangles[flip] = triangles[flip][:, [0, 2, 1]]
+        normals[flip] *= -1
+    return dict(positions=(triangles - offset).reshape(-1, 3),
+                normals=np.repeat(normals, 3, axis=0), colors=np.repeat(colors, 3, axis=0))
 
 
 def _hits(triangles, point):

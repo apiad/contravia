@@ -258,9 +258,15 @@ class StreamApp:
     def _street_node(self, level, a, b, *, style=0):
         from contravia.stream.street_map import MIN_LEVEL
 
-        if level >= MIN_LEVEL and (style or not self.street_surface.structures.portal_fallback(level, a, b)):
-            return self.street_map.mesh(level, a, b, style=style)
-        return self.street_surface.mesh(level, a, b)
+        if level < MIN_LEVEL:
+            return self.street_surface.mesh(level, a, b)
+        coarse = self.street_map.mesh(level, a, b, style=style)
+        if style:
+            return coarse
+        footprint = self.street_surface.structures.portal_fallback(level, a, b)
+        if footprint is None:
+            return coarse
+        return self.street_surface.portal_mesh(level, a, b, coarse, footprint)
 
     def _clear_street_staging(self):
         if self._street_staging is not None:
