@@ -77,6 +77,18 @@ def test_sea_opening_reaches_the_bore_but_leaves_water_outside_and_over_it():
     assert not opening.covers(shapely.Point(15, 10))
 
 
+def test_sea_aperture_covers_the_lower_shoulder_of_a_dry_ramp():
+    class Crossfall(Ground):
+        def height(self, x, z, near=None):
+            return 8.7 + (np.asarray(z) - 10) * 0.2 + np.zeros_like(x)
+
+    graph = Graph([(5, 10), (77, 10), (137, 10)], [(0, 1, [], {"layer": -1}), (1, 2, [], {})])
+    surface = StreetSurface(Crossfall(), graph)
+    opening = surface.structures.sea_opening((70, 0, 100, 20))
+    assert opening.covers(shapely.Point(80, 7.5))
+    assert not opening.covers(shapely.Point(80, 0))
+
+
 def test_packed_portal_junction_closes_the_lateral_gap_at_both_terrain_lods(tmp_path):
     from contravia.stream.ctr import Writer
     from contravia.stream.world import Terrain

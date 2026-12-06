@@ -616,8 +616,6 @@ class Structures:
 
     def open_cut(self, ref, stations, *, water_only=False):
         """Sweep retaining walls along a ramp or the short road in front of a portal."""
-        from contravia.rules.ground import WATER_Y
-
         surface = self.surface
         curve = surface._alignment(ref)
         points, tangent = curve.sample(stations)
@@ -627,11 +625,11 @@ class Structures:
         right = points + normal * bands[-1].right
         offset = surface.grade_offset(ref, stations, curve.length)
         opened = (offset[:-1] < -0.02) | (offset[1:] < -0.02)
-        floor = surface.grade_at(points) + offset
-        submerged = (floor[:-1] < WATER_Y) | (floor[1:] < WATER_Y)
-        water = tuple(_footprints(left, right, opened & submerged))
+        # A dry excavation excludes the sea for its full width. The centre
+        # can rise above the plane while the lower shoulder still crosses it.
+        opening = tuple(_footprints(left, right, opened))
         if water_only:
-            return (), (), water
+            return (), (), opening
         parts = []
         floors = []
         for side, outward in ((left, -normal), (right, normal)):
@@ -648,7 +646,7 @@ class Structures:
             floors.append(_xyz(floor_edge, bottom[:, 1] - rules.WALL))
         slab = _sweep(*floors).reshape(-1, 2, 3, 3)[opened].reshape(-1, 3, 3)
         parts.append((slab, rules.UNDERSIDE_COLOR))
-        return tuple(parts), tuple(_footprints(left, right, opened)), water
+        return tuple(parts), opening, opening
 
     def opening(self, bounds, level):
         """Union the local portal and approach footprints used to cut the ground."""
