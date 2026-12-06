@@ -63,6 +63,45 @@ def test_two_tunnel_mouths_join_the_approaches_and_open_the_ground():
         assert not opening.covers(shapely.Point(x, 16))
 
 
+def test_sea_opening_reaches_the_bore_but_leaves_water_outside_and_over_it():
+    class Shore(Ground):
+        def height(self, x, z, near=None):
+            return np.clip(np.asarray(x) / 10 - 1, 0, 5) + np.zeros_like(z)
+
+    graph = Graph([(5, 10), (77, 10)], [(0, 1, [], {"layer": -1})])
+    surface = StreetSurface(Shore(), graph)
+    opening = surface.structures.sea_opening((0, 0, 80, 20))
+    assert opening.covers(shapely.Point(60, 10))
+    assert not opening.covers(shapely.Point(60, 18))
+    assert not opening.covers(shapely.Point(15, 10))
+
+
+def test_packed_portal_junction_closes_the_lateral_gap_at_both_terrain_lods(tmp_path):
+    from contravia.stream.ctr import Writer
+    from contravia.stream.world import Terrain
+    from tests.stream.test_blocks import packed
+
+    surface = packed([(10, 30), (55, 30), (120, 60)], [(0, 1, [], {"layer": -1}), (1, 2, [], {})])
+    path = tmp_path / "island.ctr"
+    Writer((0., 0.), 10., [np.full((32, 32), 50, np.int16)]).run(path, jobs=1)
+    terrain = Terrain(path, cell=100., levels=2)
+    try:
+        surface.terrain = terrain
+        junction = surface.graph.nodes["1"]["junction"]
+        deck = shapely.union_all([piece[0] for piece in surface._junction("1")[1]])
+        mouths = shapely.union_all([shapely.LineString(mouth[4:]) for mouth in junction["mouths"]])
+        rim = max(shapely.get_parts(deck.boundary.difference(mouths)), key=lambda edge: edge.length)
+        points = shapely.get_coordinates(shapely.line_interpolate_point(rim, [0.2, 0.5, 0.8], normalized=True))
+        for level in (0, 1):
+            mesh = surface.mesh(level, 0, 0)
+            walls = mesh.positions[mesh.indices].reshape(-1, 3, 3)
+            walls = walls[np.ptp(walls[..., 1], axis=1) > 5]
+            edges = shapely.linestrings(walls[:, [[0, 2], [1, 2], [2, 0]]][..., [0, 2]].reshape(-1, 2, 2))
+            assert (shapely.distance(shapely.points(points[:, None]), edges).min(axis=1) < 1e-4).all()
+    finally:
+        terrain.close()
+
+
 def test_curved_portal_excavation_tracks_the_road_stations(monkeypatch):
     graph = Graph([(5, 10), (77, 30)], [(0, 1, [(12, 14), (16, 23)], {"layer": -1})])
     surface = StreetSurface(Flat(), graph)

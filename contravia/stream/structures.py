@@ -122,6 +122,7 @@ class Structures:
         self._join_liners = lru_cache(maxsize=32)(self._join_liners)
         self.embankment = lru_cache(maxsize=16)(self.embankment)
         self.approach = lru_cache(maxsize=128)(self.approach)
+        self._portal_junction = lru_cache(maxsize=128)(self._portal_junction)
         self._near_tunnels = lru_cache(maxsize=64)(self._near_tunnels)
 
     def profile(self, ref):
@@ -301,7 +302,8 @@ class Structures:
         portals = [(i, a, b) for present, i, a, b in ((portal_a, 0, 0, transition_a),
                                                      (portal_b, -1, transition_b, curve.length)) if present]
         for i, a, b in portals:
-            if b > a:
+            node = surface._edge(ref)["a" if i == 0 else "b"]
+            if b > a and not self._has_portal_junction(node):
                 faces, opening, water = self.open_cut(ref, self._portal_stations(ref, a, b))
                 parts.extend(faces)
                 cuts.extend(opening)
@@ -393,7 +395,78 @@ class Structures:
         if curve.length <= EPS:
             return None
         grade = surface._grade_ramp(ref, curve.length)
-        return np.asarray(sorted(set(curve.stations(STEP)).union(surface._ramp_anchors(curve.length, grade))))
+        start, end = 0., curve.length
+        if surface._packed:
+            start, end = surface._cut(ref), end - surface._cut(-ref)
+        if end - start <= EPS:
+            return None
+        anchors = (s for s in surface._ramp_anchors(curve.length, grade) if start < s < end)
+        return np.asarray(sorted(set(curve.stations(STEP, start, end)).union(anchors)))
+
+    def _has_portal_junction(self, node):
+        surface = self.surface
+        junction = surface.graph.nodes[node]
+        if not surface._packed or not junction.get("junction"):
+            return False
+        layers = [surface._layer(ref) for ref in junction["mouths"]]
+        return 0 in layers and sum(layer < 0 for layer in layers) == 1 and surface._node_layer(node) < 0
+
+    def portal_junctions(self, bounds, level):
+        """Use the packed junction deck in the gap between the liner and ramp ribbons."""
+        surface = self.surface
+        nodes = set()
+        for ref in self.refs(bounds, level):
+            if surface._layer(ref) < 0:
+                edge = surface._edge(ref)
+                nodes.update((edge["a"], edge["b"]))
+        return [self._portal_junction(node) for node in sorted(nodes) if self._has_portal_junction(node)]
+
+    def _portal_junction(self, node):
+        from contravia.rules.ground import WATER_Y
+        from contravia.stream.streets import _layer_height
+
+        surface = self.surface
+        junction = surface.graph.nodes[node]["junction"]
+        deck = list(surface._junction(node)[1])
+        opening = shapely.union_all([piece[0] for piece in deck])
+        mouths = shapely.union_all([shapely.LineString([left, right])
+                                    for _, _, _, _, left, right in junction["mouths"]])
+        sides = opening.boundary.difference(mouths)
+        roofs = self.ceiling_faces(opening.bounds, 0)
+        cover = shapely.union_all(shapely.polygons(roofs[..., [0, 2]]))
+        for shape, color, layer, rise in surface._pieces(opening.bounds, 0, detailed=False):
+            if layer >= 0 and rise is None:
+                continue
+            shape = shapely.make_valid(shape)
+            overlap = shape.buffer(-0.001).intersection(sides)
+            if overlap.length <= 0.001:
+                continue
+            point = shapely.get_coordinates(overlap.interpolate(0.5, normalized=True))[0]
+            offset = _layer_height(layer) + (0. if rise is None else point @ rise[0] + rise[1])
+            if offset < -0.02:
+                for part in shapely.get_parts(shape.difference(cover)):
+                    if part.geom_type == "Polygon" and not part.is_empty:
+                        deck.append((part, color, layer, rise))
+        opening = shapely.union_all([piece[0] for piece in deck])
+        walls, water = [], []
+        for shape, _, layer, rise in deck:
+            points = np.asarray(shape.exterior.coords)[:-1]
+            floor = surface.grade_at(points) + _layer_height(layer)
+            if rise is not None:
+                floor += points @ rise[0] + rise[1]
+            if floor.min() < WATER_Y:
+                water.append(shape)
+            boundary = shape.boundary.intersection(opening.boundary).difference(mouths)
+            for side in shapely.get_parts(boundary):
+                if side.geom_type != "LineString" or side.is_empty:
+                    continue
+                points = np.asarray(side.coords)
+                land = surface.grade_at(points)
+                floor = land + _layer_height(layer)
+                if rise is not None:
+                    floor += points @ rise[0] + rise[1]
+                walls.append(_sweep(_xyz(points, floor), _xyz(points, land + rules.COPING)))
+        return opening, water, np.concatenate(walls) if walls else np.empty((0, 3, 3))
 
     def approach(self, ref):
         """Construct the open cut using the road's own ramp and width."""
@@ -592,6 +665,7 @@ class Structures:
         footprints = [g for ref in self.refs(bounds, level) if self.surface._layer(ref) < 0
                       for g in self.parts(ref)[1]]
         footprints.extend(g for ref in self.approaches(bounds, level) for g in self.approach(ref)[1])
+        footprints.extend(opening for opening, _, _ in self.portal_junctions(bounds, level))
         return shapely.intersection(shapely.union_all(footprints), shapely.box(*bounds))
 
     def ceiling_faces(self, bounds, level):
@@ -600,7 +674,7 @@ class Structures:
         return np.concatenate(roofs) if roofs else np.empty((0, 3, 3))
 
     def sea_opening(self, bounds):
-        """Cut the sea plane where it crosses a low, open tunnel approach."""
+        """Keep the sea outside the exposed approaches and the dry bore."""
         cuts = []
         for ref in self.approaches(bounds, 0):
             stations = self._approach_stations(ref)
@@ -609,6 +683,7 @@ class Structures:
         for ref in self.refs(bounds):
             if self.surface._layer(ref) >= 0:
                 continue
+            cuts.extend(_bore_water_opening(self.parts(ref)[2]))
             _, _, portal_a, portal_b = self._structure_ends(ref)
             if not (portal_a or portal_b):
                 continue
@@ -617,9 +692,11 @@ class Structures:
                 continue
             start, end = profile.stations[[0, -1]]
             length = self.surface._alignment(ref).length
-            for present, a, b in ((portal_a, 0, start), (portal_b, end, length)):
-                if present and b > a:
+            edge = self.surface._edge(ref)
+            for present, a, b, node in ((portal_a, 0, start, edge["a"]), (portal_b, end, length, edge["b"])):
+                if present and b > a and not self._has_portal_junction(node):
                     cuts.extend(self.open_cut(ref, self._portal_stations(ref, a, b), water_only=True)[2])
+        cuts.extend(shape for _, wet, _ in self.portal_junctions(bounds, 0) for shape in wet)
         return shapely.union_all(cuts)
 
     def piers(self, ref, profile):
@@ -655,6 +732,23 @@ class Structures:
                 yield _sweep(low, high), rules.CONCRETE_COLOR
 
 
+def _bore_water_opening(roof):
+    """Project the bore ceiling above sea level, which hides the opening from above."""
+    from contravia.rules.ground import WATER_Y
+    from contravia.stream.world import clip
+
+    positions = roof.reshape(-1, 3)
+    if not len(positions) or positions[:, 1].max() <= WATER_Y:
+        return []
+    faces = np.arange(len(positions)).reshape(-1, 3)
+    channels, faces = clip(
+        {"positions": positions, "normals": np.broadcast_to([0., -1., 0.], positions.shape)},
+        faces, WATER_Y,
+    )
+    footprints = shapely.polygons(channels["positions"][faces][..., [0, 2]])
+    return footprints[shapely.area(footprints) > 0]
+
+
 def _append_open_cut(section, parts, retaining):
     for part in section:
         if not len(part[0]):
@@ -686,7 +780,7 @@ def _portal_rim(structures, bounds, level, tile):
     return edges[on_rim & (plan[:, 0] != plan[:, 1]).any(axis=1)]
 
 
-def _join_retaining_rim(walls, rim):
+def _join_retaining_rim(walls, rim, *, rim_only=False):
     """Use the ground's directed rim edge as the top of each matching wall span."""
     lines = shapely.linestrings(rim[..., [0, 2]])
     tree = shapely.STRtree(lines)
@@ -711,6 +805,13 @@ def _join_retaining_rim(walls, rim):
             if np.linalg.norm(xy - station[:, None] * along, axis=1).max() > 0.0002:
                 continue
             if (edge[:, 1] <= foot_a[1] + station * (foot_b[1] - foot_a[1])).any():
+                continue
+            if rim_only:
+                # The junction deck can overlap an adjacent cut. Only close
+                # edges that still bound the emitted terrain after the union.
+                floor = edge.copy()
+                floor[:, 1] = foot_a[1] + station * (foot_b[1] - foot_a[1])
+                joined.extend(_quad(floor[1], floor[0], edge[0], edge[1]))
                 continue
             reverse = station[0] > station[1]
             for t, point in zip(station, edge):
@@ -738,11 +839,15 @@ def clip_sections(structures, bounds, level, tile=None):
     parts = structures.draw_parts(bounds, level, retaining=retaining)
     for ref in structures.approaches(bounds, level):
         _append_open_cut(structures.approach(ref)[0], parts, retaining)
-    if retaining:
+    junctions = structures.portal_junctions(bounds, level) if retaining is not None else []
+    if retaining or junctions:
         rim = _portal_rim(structures, bounds, level, tile)
         for walls, color in retaining:
             untouched, joined = _join_retaining_rim(walls, rim)
             parts.extend(((untouched, color), (joined, color, True)))
+        for _, _, walls in junctions:
+            _, joined = _join_retaining_rim(walls, rim, rim_only=True)
+            parts.append((joined, rules.CONCRETE_COLOR, True))
     for faces, color, *oriented in parts:
         low, high = faces.min(axis=1), faces.max(axis=1)
         keep = (high[:, 0] >= x) & (high[:, 2] >= z) & (low[:, 0] < u) & (low[:, 2] < v)

@@ -469,11 +469,13 @@ class StreetSurface(StreetContact):
         if not len(xz):
             return keep
         bounds = (*xz.min(axis=0), *xz.max(axis=0))
+        points = shapely.points(xz)
+        opening = self.structures.opening(_expand(bounds, 0.001), 0)
+        keep &= ~shapely.covers(opening, points)
         pieces = self._pieces(_expand(bounds, np.max(radius)), level=0, detailed=False)
         if not pieces:
             return keep
         shapes = shapely.make_valid(np.asarray([piece[0] for piece in pieces]))
-        points = shapely.points(xz)
         plant, patch = shapely.STRtree(shapes).query(points, predicate="dwithin", distance=radius)
         if not len(plant):
             return keep
