@@ -40,6 +40,9 @@ rules per zone, on manifoldx, for the desktop. It is a technical demo for studen
   `contravia stream bench` times the three scenes of `bench/stream.json` and appends them to `bench/history.jsonl`.
   The port's slices are `docs/superpowers/plans/2026-11-29-runtime-streaming.html`; while it runs, `main` takes fixes
   only and the old `play` path stays whole until slice 10 deletes it.
+- `contravia stream buildings --osm <cuba-latest.osm.pbf> --data PACK --out PACK` writes the optional
+  `buildings.sqlite` layer against the installed normalized terrain and streets. Use `--around LAT,LON`
+  for a nine-cell pilot.
 - Add `--osm <cuba-latest.osm.pbf>` to `contravia stream pack` to write the physical street graph as
   `streets.ctg` beside `island.ctr`. `--streets-only` adds it to an existing terrain pack.
 - The old game (`contravia play`, which the port's slice 10 deletes) runs on manifoldx's Python reference
