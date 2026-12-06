@@ -259,7 +259,7 @@ def _build(osmium, pbf, terrain, folder, around, facades):
             if facades:
                 from contravia.stream.facade_pack import compile_plans
 
-                counts["facades"] = compile_plans(db, pbf, terrain.path.parent / "streets.ctg")
+                counts["facades"] = compile_plans(db, pbf, terrain.path.parent / "streets.ctg", mask)
         os.replace(path, folder / FILENAME)
     finally:
         path.unlink(missing_ok=True)

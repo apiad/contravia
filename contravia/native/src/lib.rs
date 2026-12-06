@@ -1,6 +1,8 @@
 //! Game-owned input policy for the streaming free-drive desktop window.
 mod camera;
 mod facade;
+mod facade_detail;
+mod facade_portal;
 mod menu;
 
 use std::ffi::c_void;
@@ -534,6 +536,7 @@ fn frame_policy<'py>(
 fn _contravia_frame(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_class::<menu::MenuFeed>()?;
     module.add_function(wrap_pyfunction!(facade::facade_vertices, module)?)?;
+    module.add_function(wrap_pyfunction!(facade_portal::portal_contact, module)?)?;
     module.add_function(wrap_pyfunction!(frame_policy, module)?)
 }
 

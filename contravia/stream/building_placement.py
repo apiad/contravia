@@ -3,11 +3,12 @@
 from math import cos, hypot, pi, sin
 
 import numpy as np
+import shapely
 from shapely.geometry import Polygon
 
 from contravia.car import G
 from contravia.rules.ground import WATER_Y
-from contravia.stream.building_mesh import contours
+from contravia.stream.building_mesh import contours, portal_lines
 
 SEARCH_RADIUS = 48.0
 PLACEMENT_MARGIN = 0.06
@@ -44,10 +45,28 @@ def clear_position(folder, terrain, surface, spec, x, z, yaw):
         records = store.around((x - distance, z - distance, x + distance, z + distance))
         for record in records:
             edges = iter(contours(record, terrain))
-            for component in record.polygons:
+            plan = getattr(record, "facade", None) or {}
+            for part, component in enumerate(record.polygons):
                 rings = [next(edges) for _ in component]
                 outer, *holes = [ring for ring, _, _, _ in rings]
-                yield Polygon(outer, holes), min(bottom.min() for _, bottom, _, _ in rings), rings[0][3]
+                footprint = Polygon(outer, holes)
+                foot = min(bottom.min() for _, bottom, _, _ in rings)
+                _, _, base, roof = rings[0]
+                recesses, columns = [], []
+                if plan.get("portal"):
+                    for i, span in enumerate(plan["sides"][part][0]):
+                        if span[4]:
+                            lines = portal_lines(outer[i], outer[i + 1], span[1])
+                            recesses.append(Polygon([lines[2, 0], *lines[3], lines[4, 1]]).buffer(1e-6))
+                            columns.extend(Polygon(block[:, 0]) for block in lines[5:].reshape(-1, 4, 2, 2))
+                if recesses:
+                    ceiling = base + plan["ground"]
+                    yield footprint, ceiling, roof
+                    yield footprint.difference(shapely.union_all(recesses)), foot, ceiling
+                    for column in columns:
+                        yield column, foot, ceiling
+                else:
+                    yield footprint, foot, roof
 
     original = np.array([x, z])
     with BuildingStore.discover(folder) as store:
