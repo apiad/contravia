@@ -123,7 +123,8 @@ def plan(osm_id: int, attrs=None, params: Params | str | None = None, area: floa
                 tuple(float(c) for c in color), tuple(float(c) for c in roof), portal)
 
 
-def portal_walls(ring: np.ndarray, roads: np.ndarray, min_width: float = PORTAL_ROAD) -> np.ndarray:
+def portal_walls(ring: np.ndarray, roads: np.ndarray, min_width: float = PORTAL_ROAD,
+                 *, outward_only: bool = False) -> np.ndarray:
     """Which edges of a counter-clockwise or clockwise ring face a road at least min_width wide closely and run
     along it: one bool per edge (edge k joins corner k to k + 1). roads are (ax, az, bx, bz, width) rows."""
     ring = np.asarray(ring, float)
@@ -134,6 +135,7 @@ def portal_walls(ring: np.ndarray, roads: np.ndarray, min_width: float = PORTAL_
     a, b = main[:, 0:2].astype(float), main[:, 2:4].astype(float)
     ab = b - a
     ab_len = np.maximum(np.hypot(ab[:, 0], ab[:, 1]), 1e-9)
+    winding = np.sign(np.sum(ring[:, 0] * np.roll(ring[:, 1], -1) - ring[:, 1] * np.roll(ring[:, 0], -1))) if outward_only else 0
     for k in range(len(ring)):
         p0, p1 = ring[k], ring[(k + 1) % len(ring)]
         d = p1 - p0
@@ -142,9 +144,11 @@ def portal_walls(ring: np.ndarray, roads: np.ndarray, min_width: float = PORTAL_
             continue
         mid = (p0 + p1) / 2
         t = np.clip(np.einsum("ij,ij->i", mid - a, ab) / ab_len**2, 0, 1)
-        gap = np.hypot(*(a + ab * t[:, None] - mid).T) - main[:, 4] / 2
+        offset = a + ab * t[:, None] - mid
+        gap = np.hypot(*offset.T) - main[:, 4] / 2
         along = np.abs(ab @ d) / (ab_len * length)
-        out[k] = bool(np.any((gap < PORTAL_GAP) & (along > 0.94)))
+        facing = (offset @ np.array((d[1], -d[0]))) * winding > 0 if outward_only else True
+        out[k] = bool(np.any((gap < PORTAL_GAP) & (along > 0.94) & facing))
     return out
 
 

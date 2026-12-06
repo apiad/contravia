@@ -303,8 +303,20 @@ contravia stream buildings --osm cuba-latest.osm.pbf --data pack \
 
 Use the resulting `facade-pack/buildings.sqlite` alongside the original
 terrain and street files. The plan table stores the grammar's storeys,
-colors, bands and bay counts by typed building ID. Each exterior or
-courtyard span keeps its component, ring and edge identity. A native game
-mesh builder consumes those plans on the building stream workers, and the
-contact worker reads the same parapet height. Packs without a supported
-plan table keep the original solid volumes.
+colors, bands and bay counts by typed building ID. Each span keeps its
+component, ring and edge identity, with separate frontage, projection
+clearance and portal eligibility. The compiler tests the 8 m road-width
+rule using the original profile width. It checks projections against
+the clipped road and pavement geometry and nearby building footprints.
+
+Building stream workers batch the close cornices, balconies, railings,
+sills, coping, shutters and supported roof tanks in the native game mesh.
+Tank positions use the roof triangles and stay clear of all the footprint
+rings. The terrain cut fades the close mesh into the coarser one using
+the same footprint, roof and parapet. An eligible street edge keeps its
+recess and columns at all mapped building levels. Contact and vehicle
+placement use the native portal outline used to draw the recess.
+
+Recompile the plan table to enable the close details and portals. An
+older plan table still produces the original patterned solid facades.
+A building layer alone produces the original solid volumes.
