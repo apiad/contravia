@@ -448,7 +448,7 @@ class Structures:
                     if part.geom_type == "Polygon" and not part.is_empty:
                         deck.append((part, color, layer, rise))
         opening = shapely.union_all([piece[0] for piece in deck])
-        walls, water = [], []
+        water = []
         for shape, _, layer, rise in deck:
             points = np.asarray(shape.exterior.coords)[:-1]
             floor = surface.grade_at(points) + _layer_height(layer)
@@ -456,17 +456,7 @@ class Structures:
                 floor += points @ rise[0] + rise[1]
             if floor.min() < WATER_Y:
                 water.append(shape)
-            boundary = shape.boundary.intersection(opening.boundary).difference(mouths)
-            for side in shapely.get_parts(boundary):
-                if side.geom_type != "LineString" or side.is_empty:
-                    continue
-                points = np.asarray(side.coords)
-                land = surface.grade_at(points)
-                floor = land + _layer_height(layer)
-                if rise is not None:
-                    floor += points @ rise[0] + rise[1]
-                walls.append(_sweep(_xyz(points, floor), _xyz(points, land + rules.COPING)))
-        return opening, water, np.concatenate(walls) if walls else np.empty((0, 3, 3))
+        return opening, water, float(_layer_height(surface._node_layer(node)))
 
     def approach(self, ref):
         """Construct the open cut using the road's own ramp and width."""
@@ -780,7 +770,7 @@ def _portal_rim(structures, bounds, level, tile):
     return edges[on_rim & (plan[:, 0] != plan[:, 1]).any(axis=1)]
 
 
-def _join_retaining_rim(walls, rim, *, rim_only=False):
+def _join_retaining_rim(walls, rim):
     """Use the ground's directed rim edge as the top of each matching wall span."""
     lines = shapely.linestrings(rim[..., [0, 2]])
     tree = shapely.STRtree(lines)
@@ -806,13 +796,6 @@ def _join_retaining_rim(walls, rim, *, rim_only=False):
                 continue
             if (edge[:, 1] <= foot_a[1] + station * (foot_b[1] - foot_a[1])).any():
                 continue
-            if rim_only:
-                # The junction deck can overlap an adjacent cut. Only close
-                # edges that still bound the emitted terrain after the union.
-                floor = edge.copy()
-                floor[:, 1] = foot_a[1] + station * (foot_b[1] - foot_a[1])
-                joined.extend(_quad(floor[1], floor[0], edge[0], edge[1]))
-                continue
             reverse = station[0] > station[1]
             for t, point in zip(station, edge):
                 key = round(float(np.clip(t, 0, 1)), 8)
@@ -831,6 +814,30 @@ def _join_retaining_rim(walls, rim, *, rim_only=False):
     return np.asarray(untouched).reshape(-1, 3, 3), np.asarray(joined).reshape(-1, 3, 3)
 
 
+def _close_portal_rim(surface, rim, junctions):
+    """Close the terrain beside the lower deck wherever it has no continuation."""
+    plan = rim[..., [0, 2]]
+    middle = plan.mean(axis=1)
+    span = plan[:, 1] - plan[:, 0]
+    widths = np.linalg.norm(span, axis=1)
+    depth = min(offset for _, _, offset in junctions)
+    # The terrain's top winding points along the rim with the excavation on
+    # its left. A lower deck spanning both sides belongs to a shared passage.
+    inward = span[:, ::-1] * [-1, 1] * (0.05 / widths[:, None])
+    top = rim[..., 1].mean(axis=1)
+    inside = surface.height(*(middle + inward).T, near=top + depth)
+    outside = surface.height(*(middle - inward).T, near=top + depth)
+    lateral = (inside < top - rules.WALL) & (outside >= top - rules.WALL)
+    edges = rim[lateral]
+    floor = edges.copy()
+    floor[..., 1] = surface.height(
+        *(plan[lateral] + inward[lateral, None]).transpose(2, 0, 1), near=edges[..., 1] + depth)
+    floor[..., 1] = np.where(floor[..., 1] < edges[..., 1] - rules.WALL,
+                             floor[..., 1], inside[lateral, None])
+    return np.stack((floor[:, 0], floor[:, 1], edges[:, 1],
+                     floor[:, 0], edges[:, 1], edges[:, 0]), axis=1).reshape(-1, 3, 3)
+
+
 def clip_sections(structures, bounds, level, tile=None):
     """Clip shell triangles in 3D, including vertical faces on a node boundary."""
     x, z, u, v = bounds
@@ -845,9 +852,8 @@ def clip_sections(structures, bounds, level, tile=None):
         for walls, color in retaining:
             untouched, joined = _join_retaining_rim(walls, rim)
             parts.extend(((untouched, color), (joined, color, True)))
-        for _, _, walls in junctions:
-            _, joined = _join_retaining_rim(walls, rim, rim_only=True)
-            parts.append((joined, rules.CONCRETE_COLOR, True))
+        if junctions and len(rim):
+            parts.append((_close_portal_rim(structures.surface, rim, junctions), rules.CONCRETE_COLOR, True))
     for faces, color, *oriented in parts:
         low, high = faces.min(axis=1), faces.max(axis=1)
         keep = (high[:, 0] >= x) & (high[:, 2] >= z) & (low[:, 0] < u) & (low[:, 2] < v)

@@ -7,7 +7,8 @@ import shapely
 from contravia.stream.probe import wheel_steps
 from contravia.stream.streets import StreetSurface, _hits
 from contravia.stream.structures import (
-    _join_retaining_rim, _join_terrain_children, _quad, _terrain_fill_union, _tunnel_liner, cut_ground, weld_fill_top,
+    _close_portal_rim, _join_retaining_rim, _join_terrain_children, _quad, _terrain_fill_union, _tunnel_liner,
+    cut_ground, weld_fill_top,
 )
 from tests.stream.test_streets import Graph, Ground
 
@@ -341,6 +342,20 @@ def test_portal_retaining_wall_reuses_both_terrain_rim_edges():
     edges = {(tuple(a), tuple(b)) for face in joined for a, b in zip(face, np.roll(face, -1, axis=0))}
     assert all((tuple(b), tuple(a)) in edges for a, b in rim)
     assert joined[..., 1].max() == 3
+
+
+def test_portal_rim_closes_only_the_outer_edge_of_a_shared_passage():
+    class Decks:
+        def height(self, x, z, near):
+            return np.where((z > 0) | (x > 3), -6., 2.)
+
+    rim = np.array([[[0., 2., 0.], [2., 2., 0.]], [[4., 2., 0.], [6., 2., 0.]]])
+    wall = _close_portal_rim(Decks(), rim, [(None, (), -8.)])
+    assert wall.shape == (2, 3, 3)
+    assert (wall[..., 0] <= 2).all()
+    assert wall[..., 1].min() == -6
+    edges = {(tuple(a), tuple(b)) for face in wall for a, b in zip(face, np.roll(face, -1, axis=0))}
+    assert (tuple(rim[0, 1]), tuple(rim[0, 0])) in edges
 
 
 def test_fill_top_weld_keeps_the_terrain_vertices():
