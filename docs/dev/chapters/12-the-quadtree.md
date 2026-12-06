@@ -181,6 +181,25 @@ contravia stream pack --data data/cuba --out data/stream/island.ctr --osm cuba-l
 contravia stream pack --out data/stream/island.ctr --osm cuba-latest.osm.pbf --streets-only
 ```
 
+Build the optional mapped building layer after terrain and streets:
+
+```bash
+contravia stream buildings --osm cuba-latest.osm.pbf --data data/stream --out data/stream
+```
+
+The command reads the source pack and writes `buildings.sqlite` atomically. Use a separate output
+folder and `--around LAT,LON` to build a nine-cell pilot. The command reports OSM building counts
+and footprints affected by road, sidewalk and open portal masks. Land-use tags carry the existing
+park and cemetery policy. Only mapped areas are packed.
+
+A worker can open `BuildingStore.discover(folder)` as a context manager and call
+`at(level, a, b)` or `around((xmin, zmin, xmax, zmax))`. The reader returns whole footprints
+with stable typed OSM IDs, including across seams. An old pack gives empty results.
+Each ring explicitly closes and uses local east/north metres relative to the record's projected
+game-world origin. Exterior rings wind counterclockwise and inner rings wind clockwise in that
+frame. Convert local north to game z by subtraction. Ground Y is sampled from the packed
+terrain. Base is relative to that ground Y and roof height is relative to the base.
+
 Install `streets.ctg` next to `island.ctr` in the directory passed to `contravia stream play --data`.
 Play and bench both stream the road meshes against the resident terrain cut and use the same road height
 sampler for vehicle contact. A terrain-only pack still runs.
@@ -272,3 +291,20 @@ the full-edge origin and includes the cuts. `position(station)` evaluates a worl
 `sample(stations)` batches evaluation and returns two N×2 arrays containing positions and unit
 tangents in original OSM direction. For a zero-length edge it returns zero tangents.
 Reversing travel changes the order of samples, while the origin stays attached to the OSM start.
+
+To compile facade plans while creating the mapped building layer, add
+`--facades` to `contravia stream buildings`. To derive a new layer from an
+existing one, use the same whole-island extract and normalized street pack:
+
+```bash
+contravia stream buildings --osm cuba-latest.osm.pbf --data pack \
+  --facades-from pack/buildings.sqlite --out facade-pack
+```
+
+Use the resulting `facade-pack/buildings.sqlite` alongside the original
+terrain and street files. The plan table stores the grammar's storeys,
+colors, bands and bay counts by typed building ID. Each exterior or
+courtyard span keeps its component, ring and edge identity. A native game
+mesh builder consumes those plans on the building stream workers, and the
+contact worker reads the same parapet height. Packs without a supported
+plan table keep the original solid volumes.

@@ -11,7 +11,7 @@ from contravia.stream.building_mesh import contours, mesh
 
 def test_courtyard_and_slope_share_contours_at_a_seam():
     building = SimpleNamespace(
-        id="relation/1", origin=(199.0, 100.0), ground_m=10.0, base_m=0.0, height_m=8.0,
+        id="relation/1", origin=(199.0, 100.0), ground_m=10.0, base_m=0.0, height_m=8.0, facade=None, facade_top=None,
         polygons=((((-10, -10), (10, -10), (10, 10), (-10, 10), (-10, -10)),
                    ((-4, -4), (-4, 4), (4, 4), (4, -4), (-4, -4))),),
     )
@@ -35,7 +35,7 @@ def test_solid_placement_checks_the_oriented_hull_and_keeps_clear_off_road_poses
     from contravia.stream.building_placement import clear_position
 
     building = SimpleNamespace(
-        origin=(0.0, 0.0), base_m=0.0, height_m=7.0, ground_m=10.0,
+        origin=(0.0, 0.0), base_m=0.0, height_m=7.0, ground_m=10.0, facade_top=None,
         polygons=((((-4, -4), (4, -4), (4, 4), (-4, 4), (-4, -4)),),),
     )
 
