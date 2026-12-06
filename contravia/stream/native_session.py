@@ -13,6 +13,7 @@ from contravia.stream.contact import ResidentContact
 from contravia.stream.driving_hud import DRIVING_PAGE, DrivingHud
 from contravia.stream.entry import CONTACT_RADIUS, MAP_H, RECENTRE
 from contravia.stream.free_drive import PAUSE_PAGE, FreeDriveApp
+from contravia.stream.layers import BUILDINGS
 from contravia.stream.menu_paint import MAP_PAGE
 from contravia.stream.native_drive import NativeDrive
 from contravia.stream.native_menu import NativeMenuInput, NativeMenuPresenter
@@ -20,6 +21,7 @@ from contravia.stream.native_menu import NativeMenuInput, NativeMenuPresenter
 LOADING_PAGE = 5
 MAP_VIEW = 3
 PAUSE_VIEW = 2
+PREPARE_TELEPORT = 6
 
 
 class NativeFreeDrive(FreeDriveApp):
@@ -47,6 +49,7 @@ class NativeFreeDrive(FreeDriveApp):
         self._active = None
         self._next_candidate = None
         self._sequence = 0
+        self._checked_placement = 0
         self._view_tick = None
         self._motion_tick = None
         self._stop = Event()
@@ -105,7 +108,8 @@ class NativeFreeDrive(FreeDriveApp):
     def run(self):
         policy = _contravia_frame.frame_policy(driving=self._direct_screen is not None,
                                               pages=(DRIVING_PAGE, PAUSE_PAGE, 0, 0),
-                                              menu=self._menu_input.feed, map_page=MAP_PAGE)
+                                              menu=self._menu_input.feed, map_page=MAP_PAGE,
+                                              prepare_teleport=self.building_streamer is not None)
         self.engine.run_native(policy, vehicle_feed=self._vehicle_feed, feedback=self._feedback,
                                gui_feed=self._hud_feed, recenter=RECENTRE)
         if self._failure is not None:
@@ -178,6 +182,22 @@ class NativeFreeDrive(FreeDriveApp):
         self.km = 0.0
         self._pending_start = None
 
+    def _clear_position(self, spec, x, z, yaw):
+        if not self.layers.enabled(BUILDINGS) or self.building_streamer is None:
+            return x, z
+        from contravia.stream.building_placement import clear_position
+
+        return clear_position(self.data, self.terrain, self.surface, spec, x, z, yaw)
+
+    def _prepare_teleport(self):
+        action = self._feedback.pending_action()
+        if action is None or action[1] != PREPARE_TELEPORT:
+            return
+        serial, _, (x, z, yaw, _) = action
+        position = self._clear_position(self.spec, x, z, yaw)
+        self._menu_input.feed.publish_placement(serial, position)
+        self._feedback.acknowledge_action(serial)
+
     def _advance_rig(self):
         if self._candidate is None:
             return
@@ -185,6 +205,16 @@ class NativeFreeDrive(FreeDriveApp):
 
         model, palette, family, x, z, yaw, rig = self._candidate
         if rig is None:
+            if self._checked_placement != self._sequence:
+                spec = handling.spec_for(model.params, family)
+                position = self._clear_position(spec, x, z, yaw)
+                if position is None:
+                    raise RuntimeError("no supported vehicle pose clear of mapped buildings near the start")
+                if position != (x, z):
+                    x, z = position
+                    self._candidate = model, palette, family, x, z, yaw, None
+                    self._contact.prepare_placement(self._contact_generation, x, z, yaw, CONTACT_RADIUS)
+                self._checked_placement = self._sequence
             snapshot = self._contact.snapshot
             if snapshot.error is not None:
                 raise RuntimeError(snapshot.error)
@@ -244,6 +274,7 @@ class NativeFreeDrive(FreeDriveApp):
             while not self._stop.wait(1 / 90):
                 now = perf_counter()
                 self._menu_input.consume()
+                self._prepare_teleport()
                 self._read_motion()
                 self._read_view()
                 self._advance_start()

@@ -18,7 +18,7 @@ from contravia.input import Driver
 from contravia.rules import handling
 from contravia.stream.contact import ContactWorker, ResidentContact
 from contravia.stream.forest import Forest
-from contravia.stream.layers import COVER, NATURE, REGISTERED, STREETS, TERRAIN, Layers
+from contravia.stream.layers import BUILDINGS, COVER, NATURE, REGISTERED, STREETS, TERRAIN, Layers
 from contravia.stream.materials import ground_material, sea_mesh, street_material, upload_ground_tiles
 from contravia.stream.navigation import Navigation
 from contravia.stream.world import Terrain
@@ -88,6 +88,7 @@ class StreamApp:
         self.contact_version = None
         self._coverage = None
         self.street_streamer = None
+        self.building_streamer = None
         self._street_staging = None
         self.nav_panel = self.nav_text = self.nav_cross = None
         self.scatter_clear = getattr(self.street_surface, "scatter_clear", None)
@@ -111,6 +112,7 @@ class StreamApp:
 
             self._native_sea = SeaStream(engine, self.material, self.terrain.centre, self._sea_warmup, SEA_OPENING_CELL)
         self._show_streets()
+        self._show_buildings()
         # the car: the game's own model and handling, on the terrain as its ground
         self.model = build_car(CarParams())
         x, z = self._position(at)
@@ -219,6 +221,28 @@ class StreamApp:
         if visible and self.street_streamer is None:
             self.street_streamer = self._new_street_streamer(0)
 
+    def _show_buildings(self):
+        visible = self.layers.enabled(BUILDINGS) and (self.data / "buildings.sqlite").exists()
+        if self._contact is not None:
+            self._contact.buildings(visible)
+        if self.building_streamer is not None and not visible:
+            self.building_streamer.close()
+            self.building_streamer = None
+            self.layers.cost[BUILDINGS] = 0.0
+        if not visible or self.building_streamer is not None:
+            return
+
+        from contravia.stream.building_mesh import BuildingStreamer, node_mesh
+
+        crossfade = 0.25 if hasattr(getattr(self.engine, "_graphics", None), "stream_transition") else None
+        self.building_streamer = BuildingStreamer(
+            self.engine, self.terrain.cell, self.terrain.origin, self.terrain.levels,
+            self.terrain.exists, lambda level, a, b: node_mesh(self.data, self.terrain, level, a, b),
+            error=self.terrain.error, tau=TAU, workers="thread", builders=2, cache=64,
+            material=street_material(faded=crossfade is not None), crossfade=crossfade,
+            focus_radius=600.0, style=0,
+        )
+
     def _new_street_streamer(self, style):
         from contravia.stream.quadtree import StreetStreamer
 
@@ -275,6 +299,10 @@ class StreamApp:
             self.street_streamer.follow(self.streamer, x, z, height, view=view)
             self._update_street_style(style, x, z, height, view)
             self.layers.cost[STREETS] = (perf_counter() - started) * 1000
+        if self.building_streamer is not None:
+            started = perf_counter()
+            self.building_streamer.follow(self.streamer, x, z, height, view=view)
+            self.layers.cost[BUILDINGS] = (perf_counter() - started) * 1000
 
     def _update_street_style(self, style, x, z, height, view=None):
         active = self.street_streamer
@@ -312,6 +340,7 @@ class StreamApp:
         if terrain_changed:
             self._show_streamer()
         self._show_streets()
+        self._show_buildings()
 
     def _floor_node(self, level, a, b):
         floor = self.street_surface.block_floor(level, a, b)
@@ -367,7 +396,7 @@ class StreamApp:
 
     def _streams_settled(self):
         return self._street_staging is None and all(
-            streamer is None or streamer.settled for streamer in (self.streamer, self.street_streamer))
+            streamer is None or streamer.settled for streamer in (self.streamer, self.street_streamer, self.building_streamer))
 
     def _coverage_settled(self):
         return self._streams_settled() if self._coverage is None else self._coverage.settled
@@ -669,6 +698,8 @@ class StreamApp:
             self.streamer.cancel()
         if self.street_streamer is not None:
             self.street_streamer.clear_visible()
+        if self.building_streamer is not None:
+            self.building_streamer.clear_visible()
         self._clear_street_staging()
 
     def _place_camera(self, eye, target, far: float) -> None:
@@ -815,6 +846,9 @@ class StreamApp:
         if self.street_streamer is not None:
             self.street_streamer.close()
             self.street_streamer = None
+        if self.building_streamer is not None:
+            self.building_streamer.close()
+            self.building_streamer = None
         self._clear_street_staging()
         if self.navigation is not None:
             self.navigation.close()

@@ -53,6 +53,7 @@ const RIGHT_CAR: u64 = 1 << 21;
 const REQUEST_ROUTE: u32 = 1;
 const REMOVE_ROUTE: u32 = 2;
 const START_FROM_MAP: u32 = 5;
+const PREPARE_TELEPORT: u32 = 6;
 const DRIVE_VIEW: u32 = 1;
 const PAUSE_VIEW: u32 = 2;
 const MAP_VIEW: u32 = 3;
@@ -222,6 +223,8 @@ struct Policy {
     orbit_yaw: Option<f64>,
     relocation_serial: u64,
     relocation: Option<[f64; 4]>,
+    prepare_teleport: bool,
+    pending_teleport: Option<(f64, Option<u64>)>,
     // Driving page, pause page, pause button, resume button.
     pages: Option<(u32, u32, u64, u64)>,
     map_page: Option<u32>,
@@ -299,16 +302,35 @@ impl Policy {
                 view.close(chase);
             }
         }
-        let mut start_from_map = None;
         let mut clear_route = input.pressed & CLEAR_ROUTE != 0;
-        if input.pressed & TELEPORT != 0 && self.relocation.is_none() {
+        if let Some((yaw, Some(serial))) = self.pending_teleport {
+            if let Some(response) = self.menu.as_ref().and_then(|menu| menu.placement(serial)) {
+                self.pending_teleport = None;
+                if let Some([x, z]) = response {
+                    self.relocation_serial += 1;
+                    self.relocation = Some([x, z, f64::NAN, yaw]);
+                    clear_route = true;
+                }
+            }
+        }
+        let mut start_from_map = None;
+        let mut prepare_teleport = None;
+        if input.pressed & TELEPORT != 0
+            && self.relocation.is_none()
+            && self.pending_teleport.is_none()
+        {
             if let Some(map) = self.view.as_ref().and_then(|view| view.map) {
                 let [x, z] = map.centre;
                 let yaw = std::f64::consts::FRAC_PI_2 + map.yaw;
                 if input.vehicle_present != 0 {
-                    self.relocation_serial += 1;
-                    clear_route = true;
-                    self.relocation = Some([x, z, f64::NAN, yaw]);
+                    if self.prepare_teleport {
+                        self.pending_teleport = Some((yaw, None));
+                        prepare_teleport = Some((PREPARE_TELEPORT, [x, z, yaw, 0.0]));
+                    } else {
+                        self.relocation_serial += 1;
+                        clear_route = true;
+                        self.relocation = Some([x, z, f64::NAN, yaw]);
+                    }
                 } else {
                     start_from_map = Some((START_FROM_MAP, [x, z, yaw, map.height]));
                 }
@@ -316,10 +338,14 @@ impl Policy {
         }
         let map_open = self.view.as_ref().is_some_and(|view| view.map.is_some());
         let map_action = input.vehicle_present != 0 && input.pressed & MAP != 0;
-        if self.relocation.is_none() && map_open && (map_action || input.pressed & PAUSE != 0) {
+        if self.relocation.is_none()
+            && self.pending_teleport.is_none()
+            && map_open
+            && (map_action || input.pressed & PAUSE != 0)
+        {
             self.view.as_mut().unwrap().close(chase);
             input.pressed &= !PAUSE;
-        } else if self.relocation.is_none() && map_action {
+        } else if self.relocation.is_none() && self.pending_teleport.is_none() && map_action {
             let [x, _, z] = input.vehicle_position;
             self.view
                 .get_or_insert(View {
@@ -354,6 +380,8 @@ impl Policy {
         if let Some(relocation) = self.relocation {
             output.relocate = self.relocation_serial;
             output.relocation = relocation;
+        }
+        if self.relocation.is_some() || self.pending_teleport.is_some() {
             input.held = 0;
             input.wheel = [0.0; 2];
         }
@@ -377,8 +405,17 @@ impl Policy {
         } else {
             None
         };
-        self.actions
-            .write(input.action_ack, start_from_map.or(route), &mut output);
+        let next = if self.pending_teleport.is_some() {
+            prepare_teleport
+        } else {
+            start_from_map.or(route)
+        };
+        self.actions.write(input.action_ack, next, &mut output);
+        if output.action_kind == PREPARE_TELEPORT {
+            if let Some((_, serial)) = &mut self.pending_teleport {
+                *serial = Some(output.action_id);
+            }
+        }
         if output.set_camera != 0 {
             output.view_tag = if self.driver.driving {
                 DRIVE_VIEW
@@ -458,13 +495,14 @@ unsafe extern "C" fn release(capsule: *mut pyo3::ffi::PyObject) {
 }
 
 #[pyfunction]
-#[pyo3(signature = (driving=true, pages=None, menu=None, map_page=None))]
+#[pyo3(signature = (driving=true, pages=None, menu=None, map_page=None, prepare_teleport=false))]
 fn frame_policy<'py>(
     py: Python<'py>,
     driving: bool,
     pages: Option<(u32, u32, u64, u64)>,
     menu: Option<&menu::MenuFeed>,
     map_page: Option<u32>,
+    prepare_teleport: bool,
 ) -> PyResult<(Bound<'py, PyCapsule>, [&'static str; 24])> {
     let pointer = NonNull::new(reduce as *mut c_void).unwrap();
     let capsule = unsafe {
@@ -479,6 +517,8 @@ fn frame_policy<'py>(
         orbit_yaw: None,
         relocation_serial: 0,
         relocation: None,
+        prepare_teleport: prepare_teleport && menu.is_some(),
+        pending_teleport: None,
         pages,
         map_page,
     })));
@@ -510,6 +550,8 @@ mod tests {
             orbit_yaw: None,
             relocation_serial: 0,
             relocation: None,
+            prepare_teleport: false,
+            pending_teleport: None,
             pages: Some((1, 2, 10, 20)),
             map_page: None,
         };
@@ -542,6 +584,8 @@ mod tests {
             orbit_yaw: None,
             relocation_serial: 0,
             relocation: None,
+            prepare_teleport: false,
+            pending_teleport: None,
             pages: None,
             map_page: None,
         };
@@ -579,6 +623,53 @@ mod tests {
     }
 
     #[test]
+    fn mapped_solid_teleport_waits_for_the_worker_position() {
+        let feed = menu::MenuFeed::new();
+        let mut policy = Policy {
+            driver: Driver::new(true),
+            view: None,
+            chase: camera::Chase::default(),
+            actions: Actions::default(),
+            menu: Some(menu::MenuLane::new(&feed)),
+            orbit_yaw: None,
+            relocation_serial: 0,
+            relocation: None,
+            prepare_teleport: true,
+            pending_teleport: None,
+            pages: None,
+            map_page: None,
+        };
+        let mut input = FrameInput {
+            vehicle_present: 1,
+            size: [800, 600],
+            vehicle_position: [1.0, 0.0, 2.0],
+            vehicle_rotation: [0.0, 0.0, 0.0, 1.0],
+            pressed: MAP,
+            ..FrameInput::default()
+        };
+        policy.step(&input);
+        input.pressed = TELEPORT;
+        let request = policy.step(&input);
+        assert_eq!(
+            (request.action_kind, request.relocate),
+            (PREPARE_TELEPORT, 0)
+        );
+        input.pressed = MAP;
+        assert_eq!(policy.step(&input).view_tag, MAP_VIEW);
+        feed.publish_placement(request.action_id + 1, Some([500.0, 600.0]));
+        assert_eq!(policy.step(&input).relocate, 0);
+        feed.publish_placement(request.action_id, Some([4.0, 5.0]));
+        input.action_ack = request.action_id;
+        input.pressed = 0;
+        let resolved = policy.step(&input);
+        assert_eq!(resolved.relocate, 1);
+        assert_eq!(&resolved.relocation[..2], &[4.0, 5.0]);
+        assert_eq!(resolved.view_tag, MAP_VIEW);
+        input.relocation_complete = 1;
+        assert_eq!(policy.step(&input).relocate, 0);
+    }
+
+    #[test]
     fn righting_the_car_preserves_the_deck_height_and_chase_view() {
         let mut policy = Policy {
             driver: Driver::new(true),
@@ -589,6 +680,8 @@ mod tests {
             orbit_yaw: None,
             relocation_serial: 0,
             relocation: None,
+            prepare_teleport: false,
+            pending_teleport: None,
             pages: None,
             map_page: None,
         };
@@ -630,6 +723,8 @@ mod tests {
             orbit_yaw: None,
             relocation_serial: 0,
             relocation: None,
+            prepare_teleport: false,
+            pending_teleport: None,
             pages: None,
             map_page: Some(4),
         };
@@ -655,6 +750,8 @@ mod tests {
             orbit_yaw: None,
             relocation_serial: 0,
             relocation: None,
+            prepare_teleport: false,
+            pending_teleport: None,
             pages: None,
             map_page: None,
         };
