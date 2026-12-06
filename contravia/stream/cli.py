@@ -41,6 +41,12 @@ def main(argv: list[str] | None = None) -> None:
     p.add_argument("--osm", help="the whole-island OSM PBF to pack into streets.ctg beside the terrain")
     p.add_argument("--streets-only", action="store_true", help="write streets.ctg without rebuilding terrain")
 
+    p = sub.add_parser("buildings", help="pack mapped buildings against existing terrain and streets")
+    p.add_argument("--osm", required=True, help="the whole-island OSM PBF")
+    p.add_argument("--data", default="data/stream", help="read-only folder holding island.ctr and streets.ctg")
+    p.add_argument("--out", default="data/stream", help="folder to write buildings.sqlite to")
+    p.add_argument("--around", type=_point, help="limit to a 3 by 3 cell pilot centered on LAT,LON")
+
     p = sub.add_parser("play", help="drive the island built from packed terrain and streets",
                        epilog="M opens the map. Pan to your destination and press P to route there. "
                               "Backspace clears the route, G lands, and 4 toggles street visibility.")
@@ -86,6 +92,12 @@ def main(argv: list[str] | None = None) -> None:
             pack_streets(args.osm, Path(args.out).parent)
         else:
             pack(args.data, args.out, step=args.step, levels=args.levels, jobs=args.jobs, osm=args.osm)
+    elif args.command == "buildings":
+        import json
+
+        from contravia.stream.building_pack import build
+
+        print(json.dumps(build(args.osm, args.data, args.out, around=args.around), sort_keys=True))
     elif args.command == "probe":
         from contravia.stream.probe import run
 
