@@ -12,11 +12,15 @@ library's zstd instead of the command:
 A chunk, after zstd:
 
     u32 rows, u32 cols, u32 mask length, u32 escape bitmap length, u32 escape count, u32 residual count,
-    u32 class length, u8 kind (0 residual against the parent, 1 absolute), u8 has class, u16 pad
+    u32 class length, u8 kind (0 residual against the parent, 1 absolute), u8 has class, u8 has minority,
+    u8 pad
     then the land mask (RLE: the value bit, then LEB128 run lengths), the escape bitmap (one bit per
     stored cell), int8 residuals (one per stored cell), int16 escapes (one per set bit), and one uint8
     class per stored cell, at every level the file carries: the cover class of the ground, so a far node
-    colours itself without reading the finest level.
+    colours itself without reading the finest level. A minority byte follows the class when the file has
+    them: the second class of the cell in its high nibble (index into `cover.CLASSES` plus one) and its
+    share in the low nibble, so a node blends the two tones instead of stepping between them. A version 1
+    chunk has no minority; its pad byte is zero, which reads as `has minority = 0`.
 
 The land mask of a level is the cells of that level whose height is above zero; the sea is not stored.
 A residual is h(level) - parent((r >> 1, c >> 1)), the parent cell repeated 2 x 2, so the decoder
@@ -41,8 +45,8 @@ CODEC_RAW, CODEC_ZSTD = 0, 1
 KIND_RESIDUAL, KIND_ABSOLUTE = 0, 1
 ENTRY = struct.Struct("<BBHIIIIIIQIII")  # 48 bytes
 MAGIC = b"CTR1\0\0\0\0"
-VERSION = 1
-CHUNK = struct.Struct("<7I BBH")  # 32 bytes
+VERSION = 2  # 1 had no minority class byte
+CHUNK = struct.Struct("<7I BBBB")  # 32 bytes
 HEADER = struct.Struct("<8sIIqqIIIIIIIIIII")
 LEVEL = 19  # the zstd level the pack writes at: one run, not a frame
 
@@ -112,8 +116,8 @@ def block_of(cell: int, cell_m: float) -> int:
 # ---------------------------------------------------------------- chunks
 
 def build_chunk(h: np.ndarray, mask: np.ndarray, parent: np.ndarray | None, cls: np.ndarray | None,
-                top: bool) -> bytes:
-    """One block-level: residual against the parent (or absolute at the top), escapes, class."""
+                top: bool, minor: np.ndarray | None = None) -> bytes:
+    """One block-level: residual against the parent (or absolute at the top), class and minority class."""
     rows, cols = h.shape
     land = h[mask]
     if top:
@@ -129,16 +133,17 @@ def build_chunk(h: np.ndarray, mask: np.ndarray, parent: np.ndarray | None, cls:
         bitmap = np.packbits(bits, bitorder="little").tobytes() if esc.size else b""
         res8 = r8.tobytes()
     cls_b = cls.astype(np.uint8).tobytes() if cls is not None else b""
+    minor_b = minor.astype(np.uint8).tobytes() if minor is not None else b""
     rle = mask_rle(mask)
     head = CHUNK.pack(rows, cols, len(rle), len(bitmap), len(esc), len(land), len(cls_b),
-                      kind, 1 if cls is not None else 0, 0)
-    return head + rle + bitmap + res8 + esc.astype("<i2").tobytes() + cls_b
+                      kind, 1 if cls is not None else 0, 1 if minor is not None else 0, 0)
+    return head + rle + bitmap + res8 + esc.astype("<i2").tobytes() + cls_b + minor_b
 
 
 def parse_chunk(buf: bytes | memoryview) -> dict:
-    """The fields of one chunk, without its parent: mask, residuals, class."""
+    """The fields of one chunk, without its parent: mask, residuals, class and minority class."""
     (rows, cols, mask_len, bitmap_len, esc_count, res_count, class_len, kind, has_class,
-     _) = CHUNK.unpack_from(buf, 0)
+     has_minor, _) = CHUNK.unpack_from(buf, 0)
     o = CHUNK.size
     n = rows * cols
     mask = mask_unrle(buf[o:o + mask_len], n)
@@ -156,7 +161,10 @@ def parse_chunk(buf: bytes | memoryview) -> dict:
             o += 2 * esc_count
             res[bitmap.astype(bool)] = esc
     cls = np.frombuffer(buf, np.uint8, class_len, o).copy() if has_class else None
-    return {"rows": rows, "cols": cols, "mask": mask, "kind": kind, "res": res, "cls": cls}
+    o += class_len
+    minor = np.frombuffer(buf, np.uint8, class_len, o).copy() if has_minor else None
+    return {"rows": rows, "cols": cols, "mask": mask, "kind": kind, "res": res, "cls": cls,
+            "minor": minor}
 
 
 # ---------------------------------------------------------------- writer
@@ -165,15 +173,19 @@ class Writer:
     """Write a pyramid to a .ctr file: mips[0] the finest, mips[-1] the absolute top."""
 
     def __init__(self, origin: tuple[float, float], step: float, mips: list[np.ndarray],
-                 classes: list[np.ndarray] | None = None):
+                 classes: list[np.ndarray] | None = None,
+                 minors: list[np.ndarray] | None = None):
         if not mips:
             raise ValueError("a .ctr needs at least one level")
         if classes is not None and len(classes) != len(mips):
             raise ValueError(f"{len(classes)} class levels for {len(mips)} height levels")
+        if minors is not None and (classes is None or len(minors) != len(mips)):
+            raise ValueError(f"{0 if minors is None else len(minors)} minority levels for {len(mips)} height levels")
         self.origin = (float(origin[0]), float(origin[1]))
         self.step = float(step)
         self.mips = [np.asarray(m, np.int16) for m in mips]
         self.classes = [np.asarray(c, np.uint8) for c in classes] if classes is not None else None
+        self.minors = [np.asarray(c, np.uint8) for c in minors] if minors is not None else None
         self.rows, self.cols = self.mips[0].shape
         self.nlevels = len(self.mips)
 
@@ -194,7 +206,7 @@ class Writer:
         return out
 
     def block(self, level: int, r0: int, c0: int, nr: int, nc: int):
-        """The heights, mask, parent window and class of one block-level."""
+        """The heights, mask, parent window, class and minority class of one block-level."""
         h = np.asarray(self.mips[level][r0:r0 + nr, c0:c0 + nc], np.int16)
         mask = h > 0
         top = level == self.nlevels - 1
@@ -209,7 +221,10 @@ class Writer:
         cls = None
         if self.classes is not None:
             cls = np.asarray(self.classes[level][r0:r0 + nr, c0:c0 + nc])[mask]
-        return h, mask, parent, cls, top
+        minor = None
+        if self.minors is not None:
+            minor = np.asarray(self.minors[level][r0:r0 + nr, c0:c0 + nc])[mask]
+        return h, mask, parent, cls, minor, top
 
     def run(self, path: str | Path, jobs: int = 4) -> dict:
         """Write the file; returns sizes per level and the total in bytes."""
@@ -236,8 +251,8 @@ class Writer:
                 s[2] += 1
 
             for level, bx, bz, r0, c0, nr, nc in geo:
-                h, mask, parent, cls, top = self.block(level, r0, c0, nr, nc)
-                chunk = build_chunk(h, mask, parent, cls, top)
+                h, mask, parent, cls, minor, top = self.block(level, r0, c0, nr, nc)
+                chunk = build_chunk(h, mask, parent, cls, top, minor)
                 queue.append((pool.submit(zstd.compress, chunk, LEVEL), (level, bx, bz, r0, c0, nr, nc),
                               len(chunk)))
                 if len(queue) >= jobs:
@@ -303,8 +318,8 @@ class Store:
          index_count, entry_size, index_crc, _, _) = HEADER.unpack_from(self.mm, 0)
         if magic != MAGIC:
             raise ValueError(f"{path}: not a .ctr file")
-        if version != VERSION:
-            raise ValueError(f"{path}: .ctr version {version}, expected {VERSION}")
+        if version not in (1, VERSION):
+            raise ValueError(f"{path}: .ctr version {version}, expected 1 or {VERSION}")
         if entry_size != ENTRY.size:
             raise ValueError(f"{path}: index entry is {entry_size} bytes, expected {ENTRY.size}")
         index = self.mm[index_offset:index_offset + index_count * entry_size]
@@ -378,7 +393,12 @@ class Store:
             flat = np.zeros(rows * cols, np.uint8)
             flat[c["mask"]] = c["cls"]
             cls = flat.reshape(rows, cols)
-        block = {"h": h, "mask": c["mask"].reshape(rows, cols), "cls": cls,
+        minor = None
+        if c["minor"] is not None:  # the second class and its share, likewise
+            flat = np.zeros(rows * cols, np.uint8)
+            flat[c["mask"]] = c["minor"]
+            minor = flat.reshape(rows, cols)
+        block = {"h": h, "mask": c["mask"].reshape(rows, cols), "cls": cls, "minor": minor,
                  "row0": e.row0, "col0": e.col0}
         self._keep(key, block)
         self.decoded += 1
@@ -446,6 +466,32 @@ class Store:
         return out
 
 
+    def minority(self, level: int, r0: int, c0: int, r1: int, c1: int) -> np.ndarray:
+        """The minority class bytes of a level over a cell window; 0 where the cell has one class only."""
+        rows, cols = self.dims(level)
+        r0, c0 = max(0, r0), max(0, c0)
+        r1, c1 = min(rows, r1), min(cols, c1)
+        out = np.zeros((r1 - r0, c1 - c0), np.uint8)
+        if not self.flags & 1 or r1 <= r0 or c1 <= c0:
+            return out
+        cell = self.step * (1 << level)
+        bx0, bx1 = block_of(c0, cell), block_of(c1 - 1, cell)
+        bz0, bz1 = block_of(r0, cell), block_of(r1 - 1, cell)
+        for bz in range(bz0, bz1 + 1):
+            for bx in range(bx0, bx1 + 1):
+                b = self.decode(level, bx, bz)
+                if b["minor"] is None:
+                    continue
+                br, bc = b["row0"], b["col0"]
+                rr0, rr1 = max(r0, br), min(r1, br + b["minor"].shape[0])
+                cc0, cc1 = max(c0, bc), min(c1, bc + b["minor"].shape[1])
+                out[rr0 - r0:rr1 - r0, cc0 - c0:cc1 - c0] = \
+                    b["minor"][rr0 - br:rr1 - br, cc0 - bc:cc1 - bc]
+        return out
+
+
 def _size(block: dict) -> int:
     """The bytes a decoded block holds, for the cache's budget."""
-    return block["h"].nbytes + block["mask"].nbytes + (0 if block["cls"] is None else block["cls"].nbytes)
+    return (block["h"].nbytes + block["mask"].nbytes
+            + (0 if block["cls"] is None else block["cls"].nbytes)
+            + (0 if block.get("minor") is None else block["minor"].nbytes))

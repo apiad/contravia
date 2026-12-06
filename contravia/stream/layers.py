@@ -1,7 +1,7 @@
 """The layers of the port, and which ones a run draws.
 
-Every system of the streaming engine registers a layer here. Slice 0 registers terrain; each later
-slice adds one and never changes the mechanism. The layers stay in the shipped game after the port, so
+Every system of the streaming engine registers a layer here. Slice 0 registers terrain, slice 2 adds
+cover (its tones, its trees and its shore); each later slice adds one and never changes the mechanism. The layers stay in the shipped game after the port, so
 a defect is attributed to the system that causes it and the cost of each system stays visible: `--layers
 none` plays with the sky and the car alone, `--layers terrain,streets` draws those two, and the overlay
 toggles each by its number while the game runs. A layer that is off is not built, not drawn and not
@@ -11,7 +11,8 @@ counted.
 from __future__ import annotations
 
 TERRAIN = "terrain"
-REGISTERED = (TERRAIN,)  # the order the slices add to, which the overlay numbers from 1
+COVER = "cover"
+REGISTERED = (TERRAIN, COVER)  # the order the slices add to, which the overlay numbers from 1
 
 
 class Layers:
