@@ -621,7 +621,7 @@ class StreetSurface(StreetContact):
         x, z, side = self.terrain.node_box(level, a, b)
         bounds = (x, z, x + side, z + side)
         fill = [] if structures and self._packed else None
-        mesh_level = level - int(structures and self.structures.portal_fallback(level, a, b))
+        mesh_level = 1 if structures and self.structures.portal_fallback(level, a, b) else level
         triangles, colors = self._triangles(bounds, mesh_level, fill=fill)
         support = None
         asphalt = cap_colors = None

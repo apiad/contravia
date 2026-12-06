@@ -110,7 +110,7 @@ def test_packed_portal_junction_closes_the_lateral_gap_through_coarse_fallback(t
         rim = max(shapely.get_parts(deck.boundary.difference(mouths)), key=lambda edge: edge.length)
         points = shapely.get_coordinates(shapely.line_interpolate_point(rim, [0.2, 0.5, 0.8], normalized=True))
         app = SimpleNamespace(street_surface=surface, street_map=StreetMap(terrain, surface.graph))
-        for level in (0, 1, 2):
+        for level in (0, 1, 2, 3):
             ground = terrain.mesh(level, 0, 0, structures=surface.structures)
             soil = ground.positions[ground.indices.reshape(-1, 3)]
             deck_center = deck.representative_point().coords[0]

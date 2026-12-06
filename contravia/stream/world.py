@@ -234,13 +234,13 @@ class Terrain:
         None when every triangle of it is under the sea: the streamer keeps the square as an empty cell."""
         x0, z0, side = self.node_box(level, a, b)
         detail = structures is not None and structures.portal_fallback(level, a, b)
-        mesh_level = level - int(detail)
-        level_of_mip = self.mip(side / 2 if detail else side)
+        mesh_level = 1 if detail else level
+        detail_scale = 1 << (level - mesh_level)
+        level_of_mip = self.mip(side / detail_scale)
         step = self.step * (1 << level_of_mip)
         rows, cols = self.store.dims(level_of_mip)
         quads = NEAR_QUADS if mesh_level <= 1 and self.cell == 200 else N
-        if detail:
-            quads *= 2
+        quads *= detail_scale
         q = side / quads
         # The samples, in the mip's cell coordinates, with one cell of margin: the apron reuses the border.
         extend = np.arange(-1, quads + 2)

@@ -658,11 +658,11 @@ class Structures:
         return shapely.intersection(shapely.union_all(footprints), shapely.box(*bounds))
 
     def portal_fallback(self, level, a, b):
-        """Keep excavations and their retaining shell in the first coarse cut."""
-        if level != 2 or not self.surface._packed:
+        """Keep excavations and their retaining shell during near-cut refinement."""
+        if level not in (2, 3) or not self.surface._packed:
             return False
         x, z, side = self.surface.terrain.node_box(level, a, b)
-        return not self.opening((x, z, x + side, z + side), level - 1).is_empty
+        return not self.opening((x, z, x + side, z + side), 1).is_empty
 
     def ceiling_faces(self, bounds, level):
         """Return the nearby bore ceilings, including those beneath intact terrain."""
@@ -850,7 +850,7 @@ def clip_sections(structures, bounds, level, tile=None):
     triangles, colors = [], []
     rim_tile = None if tile is None else (level, *tile)
     if tile is not None and structures.portal_fallback(level, *tile):
-        level -= 1
+        level = 1
     retaining = [] if tile is not None and structures.surface._packed and level <= 1 else None
     parts = structures.draw_parts(bounds, level, retaining=retaining)
     for ref in structures.approaches(bounds, level):
