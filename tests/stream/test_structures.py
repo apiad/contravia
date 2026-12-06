@@ -89,8 +89,12 @@ def test_sea_aperture_covers_the_lower_shoulder_of_a_dry_ramp():
     assert not opening.covers(shapely.Point(80, 0))
 
 
-def test_packed_portal_junction_closes_the_lateral_gap_at_both_terrain_lods(tmp_path):
+def test_packed_portal_junction_closes_the_lateral_gap_through_coarse_fallback(tmp_path):
+    from types import SimpleNamespace
+
     from contravia.stream.ctr import Writer
+    from contravia.stream.entry import StreamApp
+    from contravia.stream.street_map import StreetMap
     from contravia.stream.world import Terrain
     from tests.stream.test_blocks import packed
 
@@ -105,8 +109,13 @@ def test_packed_portal_junction_closes_the_lateral_gap_at_both_terrain_lods(tmp_
         mouths = shapely.union_all([shapely.LineString(mouth[4:]) for mouth in junction["mouths"]])
         rim = max(shapely.get_parts(deck.boundary.difference(mouths)), key=lambda edge: edge.length)
         points = shapely.get_coordinates(shapely.line_interpolate_point(rim, [0.2, 0.5, 0.8], normalized=True))
-        for level in (0, 1):
-            mesh = surface.mesh(level, 0, 0)
+        app = SimpleNamespace(street_surface=surface, street_map=StreetMap(terrain, surface.graph))
+        for level in (0, 1, 2):
+            ground = terrain.mesh(level, 0, 0, structures=surface.structures)
+            soil = ground.positions[ground.indices.reshape(-1, 3)]
+            deck_center = deck.representative_point().coords[0]
+            assert not _hits(soil, deck_center).size
+            mesh = StreamApp._street_node(app, level, 0, 0)
             walls = mesh.positions[mesh.indices].reshape(-1, 3, 3)
             walls = walls[np.ptp(walls[..., 1], axis=1) > 5]
             edges = shapely.linestrings(walls[:, [[0, 2], [1, 2], [2, 0]]][..., [0, 2]].reshape(-1, 2, 2))

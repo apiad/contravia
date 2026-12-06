@@ -621,7 +621,8 @@ class StreetSurface(StreetContact):
         x, z, side = self.terrain.node_box(level, a, b)
         bounds = (x, z, x + side, z + side)
         fill = [] if structures and self._packed else None
-        triangles, colors = self._triangles(bounds, level, fill=fill)
+        mesh_level = level - int(structures and self.structures.portal_fallback(level, a, b))
+        triangles, colors = self._triangles(bounds, mesh_level, fill=fill)
         support = None
         asphalt = cap_colors = None
         if fill:
@@ -635,7 +636,7 @@ class StreetSurface(StreetContact):
             else:
                 _, support, caps = embankment
                 triangles, colors, asphalt, cap_colors = _replace_supported_asphalt(triangles, colors, fill[-1], caps)
-        if self._packed and level <= 1:
+        if self._packed and mesh_level <= 1:
             pavement, paint = self._sidewalk_triangles((x, z, x + side, z + side))
             if pavement is not None:
                 triangles = np.concatenate((triangles, pavement))

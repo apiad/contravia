@@ -124,6 +124,7 @@ class Structures:
         self.approach = lru_cache(maxsize=128)(self.approach)
         self._portal_junction = lru_cache(maxsize=128)(self._portal_junction)
         self._near_tunnels = lru_cache(maxsize=64)(self._near_tunnels)
+        self.portal_fallback = lru_cache(maxsize=64)(self.portal_fallback)
 
     def profile(self, ref):
         from contravia.stream.streets import EPS, STEP
@@ -656,6 +657,13 @@ class Structures:
         footprints.extend(opening for opening, _, _ in self.portal_junctions(bounds, level))
         return shapely.intersection(shapely.union_all(footprints), shapely.box(*bounds))
 
+    def portal_fallback(self, level, a, b):
+        """Keep excavations and their retaining shell in the first coarse cut."""
+        if level != 2 or not self.surface._packed:
+            return False
+        x, z, side = self.surface.terrain.node_box(level, a, b)
+        return not self.opening((x, z, x + side, z + side), level - 1).is_empty
+
     def ceiling_faces(self, bounds, level):
         """Return the nearby bore ceilings, including those beneath intact terrain."""
         roofs = [self.parts(ref)[2] for ref in self.refs(bounds, level) if self.surface._layer(ref) < 0]
@@ -752,7 +760,7 @@ def _portal_rim(structures, bounds, level, tile):
     opening = structures.opening(_expand(bounds, 0.001), level)
     if opening.is_empty:
         return np.empty((0, 2, 3))
-    ground = structures.surface.terrain.mesh(level, *tile, structures=structures)
+    ground = structures.surface.terrain.mesh(*tile, structures=structures)
     if ground is None:
         return np.empty((0, 2, 3))
     x, z = bounds[:2]
@@ -840,13 +848,16 @@ def clip_sections(structures, bounds, level, tile=None):
     """Clip shell triangles in 3D, including vertical faces on a node boundary."""
     x, z, u, v = bounds
     triangles, colors = [], []
+    rim_tile = None if tile is None else (level, *tile)
+    if tile is not None and structures.portal_fallback(level, *tile):
+        level -= 1
     retaining = [] if tile is not None and structures.surface._packed and level <= 1 else None
     parts = structures.draw_parts(bounds, level, retaining=retaining)
     for ref in structures.approaches(bounds, level):
         _append_open_cut(structures.approach(ref)[0], parts, retaining)
     junctions = structures.portal_junctions(bounds, level) if retaining is not None else []
     if retaining or junctions:
-        rim = _portal_rim(structures, bounds, level, tile)
+        rim = _portal_rim(structures, bounds, level, rim_tile)
         for walls, color in retaining:
             untouched, joined = _join_retaining_rim(walls, rim)
             parts.extend(((untouched, color), (joined, color, True)))
