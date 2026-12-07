@@ -463,3 +463,20 @@ def test_portal_deck_seams_skip_internal_edges_on_stacked_decks():
                      [[0., -3., 4.], [0., -3., 0.], [-2., -3., 0.]]])
     stacked = np.concatenate((deck, deck + [0., 8., 0.]))
     assert not len(portal_deck_seams(Portal(), (-3, -1, 3, 5), 0, stacked))
+
+
+def test_portal_deck_seams_close_shallow_overhang_and_keep_clear_passage():
+    class Portal:
+        def portal_junctions(self, bounds, level):
+            return [(shapely.box(*bounds), (), -8.)]
+
+    lower = np.array([[[0., -3., 0.], [0., -3., 4.], [2., -3., 4.]],
+                      [[0., -3., 4.], [0., -3., 0.], [-2., -3., 0.]]])
+    upper = np.array([[[0., -2.5, 0.], [0., -1.5, 4.], [2., -1.5, 4.]]])
+    bounds = (-3., -1., 3., 5.)
+    seam = portal_deck_seams(Portal(), bounds, 0, np.concatenate((lower, upper)))
+    assert seam.shape == (2, 3, 3)
+    assert (seam[..., 0] == 0).all()
+    assert set(seam[..., 2].ravel()) == {0., 2.}
+    assert seam[..., 1].min() == -3.
+    assert seam[..., 1].max() == -2.
