@@ -924,46 +924,52 @@ def portal_deck_seams(structures, bounds, level, triangles):
         j_low, j_high = length[j] * (np.array([high, low]) - start) / (end - start)
         one = np.interp([low, high], [0., length[i]], edges[i, :, 1])
         two = np.interp([j_high, j_low], [0., length[j]], edges[j, :, 1])
-        if np.max(np.abs(one - two)) <= tolerance:
+        difference = one - two
+        if np.max(np.abs(difference)) <= tolerance:
             interiors[i].append((low, high))
             interiors[j].append((j_low, j_high))
         else:
-            candidates.append((i, j, low, high, start, end))
+            candidates.append((i, j, low, high, start, end, difference))
 
     faces = []
-    for i, j, low, high, start, end in candidates:
-        # A co-level continuation makes this portion an internal edge, even
-        # where a second deck has a triangulation edge on the same plan line.
-        blocked = interiors[i] + [(start + b * (end - start) / length[j],
-                                   start + a * (end - start) / length[j]) for a, b in interiors[j]]
-        spans = []
-        cursor = low
-        for a, b in sorted(blocked):
-            if a >= high:
-                break
-            if a - cursor > tolerance:
-                spans.append((cursor, a))
-            cursor = max(cursor, b)
-        if high - cursor > tolerance:
-            spans.append((cursor, high))
+    for i, j, low, high, start, end, difference in candidates:
+        # Split where the upper deck changes or its thickness stops reaching
+        # the continuing lower road. Interior edges of the upper deck remain
+        # blocked regardless of the grade difference.
+        stations = [low, high]
+        if difference[0] != difference[1]:
+            for height in (-rules.DECK, 0., rules.DECK):
+                if min(difference) < height < max(difference):
+                    fraction = (height - difference[0]) / (difference[1] - difference[0])
+                    stations.append(low + fraction * (high - low))
+        first = interiors[i]
+        second = [(start + b * (end - start) / length[j],
+                   start + a * (end - start) / length[j]) for a, b in interiors[j]]
         a, b = edges[i]
         c, d = edges[j]
-        for stations in np.asarray(spans).reshape(-1, 2, 1):
-            one = a + (b - a) * (stations / length[i])
-            two = c + (d - c) * ((stations - start) / (end - start))
-            difference = one[:, 1] - two[:, 1]
-            # When the grades cross, each half faces its own lower deck.
-            if difference[0] * difference[1] < 0:
-                fraction = difference[0] / (difference[0] - difference[1])
-                join = one[0] + fraction * (one[1] - one[0])
-                pairs = ((one[0], join, two[0], join), (join, one[1], join, two[1]))
-            else:
-                pairs = ((one[0], one[1], two[0], two[1]),)
-            for upper_a, upper_b, lower_a, lower_b in pairs:
-                if upper_a[1] + upper_b[1] > lower_a[1] + lower_b[1]:
-                    faces.extend(_quad(lower_a, lower_b, upper_b, upper_a))
+        stations.sort()
+        for start_at, end_at in zip(stations[:-1], stations[1:]):
+            middle = np.interp((start_at + end_at) / 2, [low, high], difference)
+            blocked = list(first if middle > 0 else second)
+            if abs(middle) > rules.DECK:
+                blocked.extend(second if middle > 0 else first)
+            spans = []
+            cursor = start_at
+            for cut_start, cut_end in sorted(blocked):
+                if cut_start >= end_at:
+                    break
+                if cut_start - cursor > tolerance:
+                    spans.append((cursor, cut_start))
+                cursor = max(cursor, cut_end)
+            if end_at - cursor > tolerance:
+                spans.append((cursor, end_at))
+            for span_stations in np.asarray(spans).reshape(-1, 2, 1):
+                one = a + (b - a) * (span_stations / length[i])
+                two = c + (d - c) * ((span_stations - start) / (end - start))
+                if middle > 0:
+                    faces.extend(_quad(two[0], two[1], one[1], one[0]))
                 else:
-                    faces.extend(_quad(upper_b, upper_a, lower_a, lower_b))
+                    faces.extend(_quad(one[1], one[0], two[0], two[1]))
     return np.asarray(faces).reshape(-1, 3, 3)
 
 
