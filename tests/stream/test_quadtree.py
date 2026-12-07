@@ -43,6 +43,23 @@ def test_cut_plan_releases_its_working_sets_without_cyclic_gc():
             gc.enable()
 
 
+def test_coarse_cache_prioritizes_expensive_spares_within_the_byte_budget(monkeypatch):
+    from contravia.stream import quadtree
+
+    monkeypatch.setattr(quadtree, "COARSE_CACHE_BYTES", 8)
+    terrain = streamer()
+    expensive, oversized, cheap, visible = ((4, a, 0) for a in range(4))
+
+    def cell(size, milliseconds):
+        mesh = SimpleNamespace(geo={"positions": np.empty(size, dtype=np.uint8)}, vbytes=None, ibytes=None)
+        return SimpleNamespace(parts=((mesh, 0),), prepare_ms=milliseconds)
+
+    terrain._ready.update({expensive: cell(8, 2000), oversized: cell(9, 3000),
+                           cheap: cell(8, 10), visible: cell(8, 2000)})
+    terrain._touch_coarse_cache({visible})
+    assert list(terrain._ready) == [oversized, cheap, visible, expensive]
+
+
 def test_coarsening_keeps_visible_detail_when_another_branch_is_missing():
     s = streamer()
     old, root = (3, 0, 0), (6, 0, 0)
