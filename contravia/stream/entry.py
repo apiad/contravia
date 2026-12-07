@@ -293,7 +293,7 @@ class StreamApp:
             self._coverage.focus(x, z, height, map_scale)
 
     def _focus_coverage(self, x, z, height, map_scale, view=None):
-        if self._native_sea is not None:
+        if self._native_sea is not None and (self._first_map_cover is None or not self._first_map_cover.preparing):
             self._native_sea.focus(x, z)
         if self.street_streamer is not None:
             from contravia.stream.street_map import map_style

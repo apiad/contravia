@@ -19,6 +19,8 @@ class SeaStream:
         self.live = None
         self.pending = None
         self.queued = None
+        self.staged = None
+        self.staged_submitted = self.staged_ready = False
 
     def start(self):
         self.queued = self._prepare(None)
@@ -32,22 +34,71 @@ class SeaStream:
     def _submit(self):
         if self.pending is not None or self.queued is None:
             return
-        version, mesh, _, (x, z) = self.queued
-        material = self.engine._material(self.material)
-        if self.graphics.stream_commit(self.key, version, [(mesh, material, None, None)],
-                                       (x, 0.0, z), [], [], True):
+        if self._commit(self.key, self.queued, 1.0):
             self.pending, self.queued = self.queued, None
+
+    def _commit(self, key, cell, fade):
+        version, mesh, _, (x, z) = cell
+        material = self.engine._material(self.material)
+        return self.graphics.stream_commit(key, version, [(mesh, material, fade, None)],
+                                           (x, 0.0, z), [], [], True)
 
     def _retire(self, cell):
         _, mesh, geometry, _ = cell
         self.engine._registries["Mesh"].pop(id(geometry), None)
         self.graphics.stream_retire(mesh)
 
-    def focus(self, x, z):
+    def _advance(self):
         if self.pending is not None and self.graphics.stream_result(self.pending[0]):
             if self.live is not None:
                 self._retire(self.live)
             self.live, self.pending = self.pending, None
+
+    def stage_aperture(self, x, z):
+        """Return the two water cells once the replacement can join a visibility switch."""
+        self._advance()
+        self._submit()
+        if self.live is None or self.pending is not None:
+            return None
+        location = floor(x / self.cell), floor(z / self.cell)
+        if self.warmup is None or self.location == location:
+            return (), ()
+        if self.staged is None:
+            opening = self.warmup.focus(x, z)
+            if opening is None:
+                return None
+            if opening.is_empty and not self.has_opening:
+                self.location = location
+                return (), ()
+            key = (id(self), 0, 0, 1 - self.key[-1])
+            cell = self._prepare(None if opening.is_empty else opening)
+            self.staged = key, cell, location, not opening.is_empty
+        if not self.staged_submitted:
+            key, cell, _, _ = self.staged
+            self.staged_submitted = self._commit(key, cell, 0.0)
+        if not self.staged_ready and self.staged_submitted:
+            self.staged_ready = bool(self.graphics.stream_result(self.staged[1][0]))
+        if not self.staged_ready:
+            return None
+        key, cell, _, _ = self.staged
+        return ((key, cell[0]),), ((self.key, self.live[0]),)
+
+    def accept_aperture(self):
+        if self.staged is not None:
+            self._hide(self.key, self.live)
+            self.key, self.live, self.location, self.has_opening = self.staged
+            self.staged = None
+            self.staged_submitted = self.staged_ready = False
+
+    def cancel_aperture(self):
+        if self.staged is not None:
+            key, cell, _, _ = self.staged
+            self._hide(key, cell)
+            self.staged = None
+            self.staged_submitted = self.staged_ready = False
+
+    def focus(self, x, z):
+        self._advance()
         location = floor(x / self.cell), floor(z / self.cell)
         if self.warmup is not None and location != self.location:
             opening = self.warmup.focus(x, z)
@@ -61,12 +112,16 @@ class SeaStream:
                     self.has_opening = uncovered
         self._submit()
 
+    def _hide(self, key, cell):
+        self.graphics.stream_hide(key, cell[0])
+        self.graphics.stream_discard_results([cell[0]])
+        self._retire(cell)
+
     def close(self):
+        self.cancel_aperture()
         for cell in (self.live, self.pending):
             if cell is not None:
-                self.graphics.stream_hide(self.key, cell[0])
-                self.graphics.stream_discard_results([cell[0]])
-                self._retire(cell)
+                self._hide(self.key, cell)
         if self.queued is not None:
             self._retire(self.queued)
         self.live = self.pending = self.queued = None
