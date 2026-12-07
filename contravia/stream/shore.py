@@ -135,8 +135,15 @@ def surface(terrain, x0: float, z0: float, side: float, step: float = STEP, *, b
     h = np.maximum(h, bank)
     if s is not None:
         h = h - s  # measured from the nearest water, as the profiles are; put back once they are mixed
-    ys = rules.profiles(d, h, top, rough)
-    y = (ys * w).sum(axis=-1)
+    if band_colors_only:
+        # Coarse portal tiles can span kilometres at the shore's fine step.
+        # Profile mixing is pointwise, so bound its scratch arrays by rows.
+        y = np.empty_like(d)
+        for start in range(0, len(d), 64):
+            rows = slice(start, start + 64)
+            y[rows] = (rules.profiles(d[rows], h[rows], top[rows], rough[rows]) * w[rows]).sum(axis=-1)
+    else:
+        y = (rules.profiles(d, h, top, rough) * w).sum(axis=-1)
     out = d < -rules.shallows(w)
     deep = rules.SEA_COLOUR
     if s is not None:
@@ -192,25 +199,32 @@ def band(terrain, x0: float, z0: float, side: float, step: float = STEP, *, fiel
     step = f.step
     d, y, nrm, rgb, out = f.d, f.y, f.n, f.rgb, f.out
     n = len(d) - 1
-    x, z = np.meshgrid(np.arange(n + 1) * step, np.arange(n + 1) * step)
-    keep = ~out.ravel()
+    keep = ~out
+    inside = f.keep > 0
     k = n + 1
-    a0 = (np.arange(n)[:, None] * k + np.arange(n)[None, :]).ravel()
-    faces = np.concatenate([np.stack([a0, a0 + k, a0 + 1], 1), np.stack([a0 + 1, a0 + k, a0 + k + 1], 1)])
-    inside = f.keep.ravel() > 0  # the band and a ring, so its edge is not ragged
-    faces = faces[keep[faces].all(axis=1) & inside[faces].any(axis=1)]
+    # Find valid triangles on the grid before allocating their index arrays.
+    # Keep the original order, with all lower triangles before the upper ones.
+    keep_side = keep[1:, :-1] & keep[:-1, 1:]
+    inside_side = inside[1:, :-1] | inside[:-1, 1:]
+    row, col = np.nonzero(keep_side & keep[:-1, :-1] & (inside_side | inside[:-1, :-1]))
+    lower = row * k + col
+    row, col = np.nonzero(keep_side & keep[1:, 1:] & (inside_side | inside[1:, 1:]))
+    upper = row * k + col
+    faces = np.concatenate((np.stack((lower, lower + k, lower + 1), axis=1),
+                            np.stack((upper + 1, upper + k, upper + k + 1), axis=1)))
     if not len(faces):
         return None
     # only the band's own vertices are wanted: drop the rest and renumber
     used = np.unique(faces)
-    remap = np.full(len(x.ravel()), -1, np.int64)
+    remap = np.full(k * k, -1, np.int64)
     remap[used] = np.arange(len(used))
     # Carry the dry bank back into the coarse mesh's actual vertex colours and material.
     ground_share = np.zeros(len(used))
     for kind, (start, end) in enumerate(rules.BAND):
         ground_share += f.w.reshape(-1, f.w.shape[-1])[used, kind] * rules.smooth(
             start, end, d.ravel()[used])
-    return {"inland_water": f.s is not None, "ground_share": ground_share, "positions": np.stack([x.ravel()[used], y.ravel()[used], z.ravel()[used]], axis=1),
+    row, col = np.divmod(used, k)
+    return {"inland_water": f.s is not None, "ground_share": ground_share, "positions": np.stack([col * step, y.ravel()[used], row * step], axis=1),
             "normals": nrm.reshape(-1, 3)[used], "colors": rgb.reshape(-1, 3)[used].astype(np.float32),
             "faces": remap[faces].ravel().astype(np.uint32), "types": types.ravel()[used],
             "d": d.ravel()[used]}
