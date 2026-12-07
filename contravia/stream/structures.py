@@ -134,7 +134,7 @@ class Structures:
         """Share the terrain's rim without retaining the terrain mesh."""
         from contravia.stream.streets import _expand
 
-        opening = self.opening(_expand(bounds, 0.001), 1)
+        opening = self.opening(_expand(bounds, 0.001), 0)
         rim = _rim_edges(opening, bounds, positions, faces)
         with self._coarse_rims_lock:
             self._coarse_rims[tile] = rim
@@ -680,16 +680,16 @@ class Structures:
 
     def portal_fallback(self, level, a, b):
         """Return the portal and bore footprints that need physical street geometry."""
-        if level not in (2, 3, 4) or not self.surface._packed:
+        if level not in (1, 2, 3, 4) or not self.surface._packed:
             return None
         x, z, side = self.surface.terrain.node_box(level, a, b)
         bounds = (x, z, x + side, z + side)
-        opening = self.opening(bounds, 1)
+        opening = self.opening(bounds, 0)
         if opening.is_empty:
             return None
         # The portal cut ends at the liner, but both must keep their actual
         # road surface. Limit the expensive street build to this area.
-        roofs = self.ceiling_faces(bounds, 1)
+        roofs = self.ceiling_faces(bounds, 0)
         plan = shapely.union_all([opening, *shapely.polygons(roofs[..., [0, 2]])])
         return shapely.intersection(shapely.box(*bounds), plan.buffer(rules.WALL))
 
@@ -979,7 +979,7 @@ def clip_sections(structures, bounds, level, tile=None):
     triangles, colors = [], []
     rim_tile = None if tile is None else (level, *tile)
     if tile is not None and structures.portal_fallback(level, *tile) is not None:
-        level = 1
+        level = 0
     retaining = [] if tile is not None and structures.surface._packed and level <= 1 else None
     parts = structures.draw_parts(bounds, level, retaining=retaining)
     for ref in structures.approaches(bounds, level):

@@ -353,8 +353,10 @@ class Terrain:
                     surf, weights = np.zeros(len(positions), np.int32), None
             radius = width + 0.001
             bounds = (x0 - radius, z0 - radius, x0 + side + radius, z0 + side + radius)
-            opening = structures.opening(bounds, mesh_level)
-            roofs = structures.ceiling_faces(bounds, mesh_level)
+            # The physical aperture and its liner use the same source
+            # geometry, even when the terrain samples come from a coarser tile.
+            opening = structures.opening(bounds, 0)
+            roofs = structures.ceiling_faces(bounds, 0)
             if not opening.is_empty or len(roofs):
                 channels = dict(positions=positions, normals=normals, colors=colors, surfaces=surf)
                 if weights is not None:

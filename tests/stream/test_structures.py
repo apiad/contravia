@@ -480,3 +480,47 @@ def test_portal_deck_seams_close_shallow_overhang_and_keep_clear_passage():
     assert set(seam[..., 2].ravel()) == {0., 2.}
     assert seam[..., 1].min() == -3.
     assert seam[..., 1].max() == -2.
+
+
+def test_coarse_portal_shell_uses_full_detail_structure_records():
+    from types import SimpleNamespace
+
+    from contravia.stream.structures import clip_sections
+
+    liner = np.array([[[0.5, -2., 1.], [1.5, -2., 1.], [1.5, 0., 1.]]])
+
+    class Aperture:
+        surface = SimpleNamespace(_packed=True)
+
+        def portal_fallback(self, level, a, b):
+            return shapely.box(0., 0., 2., 2.)
+
+        def draw_parts(self, bounds, level, *, retaining):
+            return [(liner, (0.4, 0.4, 0.4))] if level == 0 else []
+
+        def approaches(self, bounds, level):
+            return ()
+
+        def portal_junctions(self, bounds, level):
+            return ()
+
+    faces, paint = clip_sections(Aperture(), (0., 0., 2., 2.), 1, (0, 0))
+    assert faces.shape == (2, 3, 3)
+    np.testing.assert_array_equal(faces[0], liner[0])
+    assert len(paint) == len(faces)
+
+
+def test_lod_one_keeps_a_portal_opening_from_the_full_detail_graph():
+    from types import SimpleNamespace
+
+    from contravia.stream.structures import Structures
+
+    structures = object.__new__(Structures)
+    structures.surface = SimpleNamespace(
+        _packed=True, terrain=SimpleNamespace(node_box=lambda *tile: (0., 0., 20.)))
+    opening = shapely.box(4., 4., 12., 8.)
+    structures.opening = lambda bounds, level: opening if level == 0 else shapely.Polygon()
+    structures.ceiling_faces = lambda bounds, level: np.empty((0, 3, 3))
+
+    coarse = structures.portal_fallback(1, 0, 0)
+    assert coarse is not None and coarse.covers(opening)
