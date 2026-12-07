@@ -97,3 +97,23 @@ def test_cold_streets_prioritize_selected_edge_neighbors():
     show, wanted, _ = roads._plan(selected, 1400., 1400., 5.)
     assert show == {focus}
     assert wanted[:2] == [edge, coarse]
+
+
+def test_cold_local_cut_waits_for_the_adjacent_street_mesh():
+    terrain = streamer()
+    focus, neighbor = (0, 7, 7), (0, 7, 8)
+    local = (focus, neighbor)
+    terrain._ready.update(dict.fromkeys(local, object()))
+    uploaded = {focus}
+    terrain._streets = SimpleNamespace(ready=uploaded.__contains__)
+
+    show, _ = plan(terrain, local)
+    assert show == set()
+    assert terrain.street_prefetch[:2] == local
+    assert terrain._street_blocked
+
+    uploaded.add(neighbor)
+    mesh = terrain._ready.pop(neighbor)
+    assert plan(terrain, local)[0] == set()
+    terrain._ready[neighbor] = mesh
+    assert plan(terrain, local)[0] == set(local)

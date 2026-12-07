@@ -84,6 +84,12 @@ class TerrainStreamer(QuadStreamer):
         if not current or not selected:
             if not visible_only:
                 self.street_prefetch = tuple(dict.fromkeys([*local, *wanted]))
+                if local and self._streets is not None:
+                    # At startup there is no previous cut to cover an exposed
+                    # portal while its first neighboring street meshes upload.
+                    self._street_blocked = not all(self._streets.ready(node) for node in local)
+                    if self._street_blocked or not all(node in show for node in local):
+                        show = set()
             return show, wanted, parked
 
         target = self._selected
