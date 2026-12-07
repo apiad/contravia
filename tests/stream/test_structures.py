@@ -7,7 +7,8 @@ import shapely
 from contravia.stream.probe import wheel_steps
 from contravia.stream.streets import StreetSurface, _hits
 from contravia.stream.structures import (
-    _join_retaining_rim, _join_terrain_children, _quad, _terrain_fill_union, _tunnel_liner, cut_ground, weld_fill_top,
+    _close_portal_rim, _join_retaining_rim, _join_terrain_children, _quad, _terrain_fill_union, _tunnel_liner,
+    cut_ground, portal_deck_seams, weld_fill_top,
 )
 from tests.stream.test_streets import Graph, Ground
 
@@ -61,6 +62,75 @@ def test_two_tunnel_mouths_join_the_approaches_and_open_the_ground():
         opening = surface.structures.opening((x - 3, 0, x + 3, 20), 0)
         assert opening.covers(shapely.Point(x, 10))
         assert not opening.covers(shapely.Point(x, 16))
+
+
+def test_sea_opening_reaches_the_bore_but_leaves_water_outside_and_over_it():
+    class Shore(Ground):
+        def height(self, x, z, near=None):
+            return np.clip(np.asarray(x) / 10 - 1, 0, 5) + np.zeros_like(z)
+
+    graph = Graph([(5, 10), (77, 10)], [(0, 1, [], {"layer": -1})])
+    surface = StreetSurface(Shore(), graph)
+    opening = surface.structures.sea_opening((0, 0, 80, 20))
+    assert opening.covers(shapely.Point(60, 10))
+    assert not opening.covers(shapely.Point(60, 18))
+    assert not opening.covers(shapely.Point(15, 10))
+
+
+def test_sea_aperture_covers_the_lower_shoulder_of_a_dry_ramp():
+    class Crossfall(Ground):
+        def height(self, x, z, near=None):
+            return 8.7 + (np.asarray(z) - 10) * 0.2 + np.zeros_like(x)
+
+    graph = Graph([(5, 10), (77, 10), (137, 10)], [(0, 1, [], {"layer": -1}), (1, 2, [], {})])
+    surface = StreetSurface(Crossfall(), graph)
+    opening = surface.structures.sea_opening((70, 0, 100, 20))
+    assert opening.covers(shapely.Point(80, 7.5))
+    assert not opening.covers(shapely.Point(80, 0))
+
+
+def test_packed_portal_junction_closes_the_lateral_gap_through_coarse_fallback(tmp_path):
+    from types import SimpleNamespace
+
+    from manifoldx.streaming import MeshData
+
+    from contravia.stream.ctr import Writer
+    from contravia.stream.entry import StreamApp
+    from contravia.stream.world import Terrain
+    from tests.stream.test_blocks import packed
+
+    surface = packed([(10, 30), (55, 30), (120, 60)], [(0, 1, [], {"layer": -1}), (1, 2, [], {})])
+    path = tmp_path / "island.ctr"
+    Writer((0., 0.), 10., [np.full((32, 32), 50, np.int16)]).run(path, jobs=1)
+    terrain = Terrain(path, cell=100., levels=2)
+    try:
+        surface.terrain = terrain
+        junction = surface.graph.nodes["1"]["junction"]
+        deck = shapely.union_all([piece[0] for piece in surface._junction("1")[1]])
+        mouths = shapely.union_all([shapely.LineString(mouth[4:]) for mouth in junction["mouths"]])
+        rim = max(shapely.get_parts(deck.boundary.difference(mouths)), key=lambda edge: edge.length)
+        points = shapely.get_coordinates(shapely.line_interpolate_point(rim, [0.2, 0.5, 0.8], normalized=True))
+        distant_road = MeshData(
+            np.array([[190, 5, 85], [190, 5, 95], [210, 5, 85]], dtype=np.float32),
+            np.tile([0., 1., 0.], (3, 1)).astype(np.float32),
+            np.ones((3, 3), dtype=np.float32), np.arange(3, dtype=np.uint32),
+        )
+        app = SimpleNamespace(street_surface=surface,
+                              street_map=SimpleNamespace(mesh=lambda *args, **kwargs: distant_road))
+        for level in (0, 1, 2, 3, 4):
+            ground = terrain.mesh(level, 0, 0, structures=surface.structures)
+            soil = ground.positions[ground.indices.reshape(-1, 3)]
+            deck_center = deck.representative_point().coords[0]
+            assert not _hits(soil, deck_center).size
+            mesh = StreamApp._street_node(app, level, 0, 0)
+            walls = mesh.positions[mesh.indices].reshape(-1, 3, 3)
+            if level >= 2:
+                assert np.any(np.all(walls == distant_road.positions, axis=(1, 2)))
+            walls = walls[np.ptp(walls[..., 1], axis=1) > 5]
+            edges = shapely.linestrings(walls[:, [[0, 2], [1, 2], [2, 0]]][..., [0, 2]].reshape(-1, 2, 2))
+            assert (shapely.distance(shapely.points(points[:, None]), edges).min(axis=1) < 1e-4).all()
+    finally:
+        terrain.close()
 
 
 def test_curved_portal_excavation_tracks_the_road_stations(monkeypatch):
@@ -304,6 +374,53 @@ def test_portal_retaining_wall_reuses_both_terrain_rim_edges():
     assert joined[..., 1].max() == 3
 
 
+def test_portal_rim_closes_only_the_outer_edge_of_a_shared_passage():
+    class Decks:
+        def height(self, x, z, near):
+            return np.where((z > 0) | (x > 3), -6., 2.)
+
+    rim = np.array([[[0., 2., 0.], [2., 2., 0.]], [[4., 2., 0.], [6., 2., 0.]]])
+    wall = _close_portal_rim(Decks(), rim, [(None, (), -8.)])
+    assert wall.shape == (2, 3, 3)
+    assert (wall[..., 0] <= 2).all()
+    assert wall[..., 1].min() == -6
+    edges = {(tuple(a), tuple(b)) for face in wall for a, b in zip(face, np.roll(face, -1, axis=0))}
+    assert (tuple(rim[0, 1]), tuple(rim[0, 0])) in edges
+
+
+def test_portal_rim_closes_above_ceiling_without_blocking_a_continuing_deck():
+    class Deck:
+        def height(self, x, z, near):
+            return np.full_like(x, -6.)
+
+    rim = np.array([[[0., 3., 0.], [6., 3., 0.]]])
+    roofs = np.array([[[1., -1., -1.], [3., 0., 1.], [5., 1., -1.]],
+                      [[2., 1., -1.], [3., 1., 1.], [4., 1., -1.]]])
+    wall = _close_portal_rim(Deck(), rim, [(None, (), -9.)], roofs)
+    normal = np.cross(wall[:, 1] - wall[:, 0], wall[:, 2] - wall[:, 0])
+    assert (normal[:, 2] > 0).all()
+    chart = shapely.union_all(shapely.polygons(wall[..., :2]))
+    assert chart.covers(shapely.Point(2.1, 0.5))
+    assert chart.covers(shapely.Point(3., 2.))
+    assert not chart.covers(shapely.Point(3., 0.5))
+    assert not chart.covers(shapely.Point(1.5, 2.))
+    assert not chart.covers(shapely.Point(4.5, 2.))
+
+
+def test_portal_rim_welds_to_a_coincident_ceiling_edge_after_float32_rounding():
+    class Deck:
+        def height(self, x, z, near):
+            return np.full_like(x, -6.)
+
+    rim = np.array([[[0., 3., -0.00001], [2., 3., -0.00001]]])
+    roofs = np.array([[[0., 1., 0.], [2., 1., 0.], [1., 1., 1.]]])
+    wall = _close_portal_rim(Deck(), rim, [(None, (), -9.)], roofs)
+    chart = shapely.union_all(shapely.polygons(wall[..., :2]))
+    assert chart.covers(shapely.LineString([(0., 2.), (2., 2.)]))
+    assert not chart.intersects(shapely.LineString([(0., 0.9), (2., 0.9)]))
+    np.testing.assert_array_equal(wall[..., 2], -0.00001)
+
+
 def test_fill_top_weld_keeps_the_terrain_vertices():
     soil = np.array([[0, 0, 0], [4, 0, 0]])
     road = np.array([[[0, 1, 0], [4, 1, 0], [4, 1, 4]]])
@@ -350,3 +467,93 @@ def test_cut_ground_preserves_the_apron_above_a_covered_tunnel():
     assert area.area == pytest.approx(4.5)
     assert area.covers(shapely.Point(2.5, 2.25))
     assert not area.covers(shapely.Point(2.5, 1.5))
+
+
+def test_portal_deck_seam_covers_shared_edges_with_different_subdivision():
+    class Portal:
+        def portal_junctions(self, bounds, level):
+            return [(shapely.box(*bounds), (), -8.)]
+
+    upper = [[0., -3., 0.], [0., -2., 4.], [2., -2., 4.]]
+    lower = [[0., -5., 3.], [0., -5., 1.], [-1., -5., 1.]]
+    disconnected = [[4., -5., 4.], [3., -5., 4.], [3., -5., 5.]]
+    triangles = np.array([upper, lower, disconnected])
+    seam = portal_deck_seams(Portal(), (-2, -1, 4, 6), 0, triangles)
+    assert seam.shape == (2, 3, 3)
+    assert (seam[..., 0] == 0).all()
+    assert set(seam[..., 2].ravel()) == {1., 3.}
+    assert set(seam[..., 1].ravel()) == {-5., -2.75, -2.25}
+    normals = np.cross(seam[:, 1] - seam[:, 0], seam[:, 2] - seam[:, 0])
+    assert (normals[:, 0] < 0).all()
+
+
+def test_portal_deck_seams_skip_internal_edges_on_stacked_decks():
+    class Portal:
+        def portal_junctions(self, bounds, level):
+            return [(shapely.box(*bounds), (), -8.)]
+
+    deck = np.array([[[0., -3., 0.], [0., -3., 4.], [2., -3., 4.]],
+                     [[0., -3., 4.], [0., -3., 0.], [-2., -3., 0.]]])
+    stacked = np.concatenate((deck, deck + [0., 8., 0.]))
+    assert not len(portal_deck_seams(Portal(), (-3, -1, 3, 5), 0, stacked))
+
+
+def test_portal_deck_seams_close_shallow_overhang_and_keep_clear_passage():
+    class Portal:
+        def portal_junctions(self, bounds, level):
+            return [(shapely.box(*bounds), (), -8.)]
+
+    lower = np.array([[[0., -3., 0.], [0., -3., 4.], [2., -3., 4.]],
+                      [[0., -3., 4.], [0., -3., 0.], [-2., -3., 0.]]])
+    upper = np.array([[[0., -2.5, 0.], [0., -1.5, 4.], [2., -1.5, 4.]]])
+    bounds = (-3., -1., 3., 5.)
+    seam = portal_deck_seams(Portal(), bounds, 0, np.concatenate((lower, upper)))
+    assert seam.shape == (2, 3, 3)
+    assert (seam[..., 0] == 0).all()
+    assert set(seam[..., 2].ravel()) == {0., 2.}
+    assert seam[..., 1].min() == -3.
+    assert seam[..., 1].max() == -2.
+
+
+def test_coarse_portal_shell_uses_full_detail_structure_records():
+    from types import SimpleNamespace
+
+    from contravia.stream.structures import clip_sections
+
+    liner = np.array([[[0.5, -2., 1.], [1.5, -2., 1.], [1.5, 0., 1.]]])
+
+    class Aperture:
+        surface = SimpleNamespace(_packed=True)
+
+        def portal_fallback(self, level, a, b):
+            return shapely.box(0., 0., 2., 2.)
+
+        def draw_parts(self, bounds, level, *, retaining):
+            return [(liner, (0.4, 0.4, 0.4))] if level == 0 else []
+
+        def approaches(self, bounds, level):
+            return ()
+
+        def portal_junctions(self, bounds, level):
+            return ()
+
+    faces, paint = clip_sections(Aperture(), (0., 0., 2., 2.), 1, (0, 0))
+    assert faces.shape == (2, 3, 3)
+    np.testing.assert_array_equal(faces[0], liner[0])
+    assert len(paint) == len(faces)
+
+
+def test_lod_one_keeps_a_portal_opening_from_the_full_detail_graph():
+    from types import SimpleNamespace
+
+    from contravia.stream.structures import Structures
+
+    structures = object.__new__(Structures)
+    structures.surface = SimpleNamespace(
+        _packed=True, terrain=SimpleNamespace(node_box=lambda *tile: (0., 0., 20.)))
+    opening = shapely.box(4., 4., 12., 8.)
+    structures.opening = lambda bounds, level: opening if level == 0 else shapely.Polygon()
+    structures.ceiling_faces = lambda bounds, level: np.empty((0, 3, 3))
+
+    coarse = structures.portal_fallback(1, 0, 0)
+    assert coarse is not None and coarse.covers(opening)

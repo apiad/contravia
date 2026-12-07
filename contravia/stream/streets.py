@@ -469,11 +469,13 @@ class StreetSurface(StreetContact):
         if not len(xz):
             return keep
         bounds = (*xz.min(axis=0), *xz.max(axis=0))
+        points = shapely.points(xz)
+        opening = self.structures.opening(_expand(bounds, 0.001), 0)
+        keep &= ~shapely.covers(opening, points)
         pieces = self._pieces(_expand(bounds, np.max(radius)), level=0, detailed=False)
         if not pieces:
             return keep
         shapes = shapely.make_valid(np.asarray([piece[0] for piece in pieces]))
-        points = shapely.points(xz)
         plant, patch = shapely.STRtree(shapes).query(points, predicate="dwithin", distance=radius)
         if not len(plant):
             return keep
@@ -669,7 +671,14 @@ class StreetSurface(StreetContact):
         triangles[flip] = triangles[flip][:, [0, 2, 1]]
         normals[flip] *= -1
         if structures:
+            from contravia.stream.structures import portal_deck_seams
+            from contravia.stream.rules.structures import CONCRETE_COLOR
+
             shell, paint = clip_sections(self.structures, bounds, level, (a, b))
+            seams = portal_deck_seams(self.structures, bounds, level, triangles)
+            if len(seams):
+                shell = np.concatenate((shell, seams))
+                paint = np.concatenate((paint, np.broadcast_to(CONCRETE_COLOR, (len(seams), 3))))
             # Caps and retaining walls are faces of one oriented solid. An
             # almost collinear cap can change projected sign at float32
             # precision. Flipping it would reverse its edge against the wall.
@@ -695,6 +704,39 @@ class StreetSurface(StreetContact):
         return MeshData(positions, np.repeat(normals, 3, axis=0).astype(np.float32),
                         np.repeat(colors, 3, axis=0).astype(np.float32),
                         np.arange(len(positions), dtype=np.uint32))
+
+    def portal_mesh(self, level, a, b, coarse, footprint):
+        """Replace only the excavated corridor in a coarse physical-width mesh."""
+        from contravia.stream.rules.structures import CONCRETE_COLOR
+        from contravia.stream.structures import cut_ground, portal_deck_seams
+
+        x, z, side = self.terrain.node_box(level, a, b)
+        offset = np.array([x, 0, z])
+        bounds = (x, z, x + side, z + side)
+        parts = []
+        if coarse is not None:
+            local = shapely.transform(footprint, lambda points: points - [x, z])
+            channels = dict(positions=coarse.positions, normals=coarse.normals, colors=coarse.colors)
+            channels, faces = cut_ground(local, channels, coarse.indices)
+            parts.append({name: values[faces.ravel()] for name, values in channels.items()})
+        for shape in shapely.get_parts(footprint):
+            if shape.geom_type != "Polygon" or shape.area == 0:
+                continue
+            triangles, colors = self._triangles(shape.bounds, 0)
+            part = _portal_channels(triangles, colors, offset, upward=True)
+            seams = portal_deck_seams(self.structures, shape.bounds, 0, triangles)
+            if len(seams):
+                channel = _portal_channels(seams, np.broadcast_to(CONCRETE_COLOR, (len(seams), 3)), offset)
+                part = {name: np.concatenate((values, channel[name])) for name, values in part.items()}
+            outside = shapely.transform(shapely.box(*shape.bounds).difference(shape),
+                                        lambda points: points - [x, z])
+            channels, faces = cut_ground(outside, part, np.arange(len(part["positions"])))
+            parts.append({name: values[faces.ravel()] for name, values in channels.items()})
+        shell, colors = clip_sections(self.structures, bounds, level, (a, b))
+        parts.append(_portal_channels(shell, colors, offset))
+        positions, normals, colors = (np.concatenate([part[key] for part in parts]).astype(np.float32)
+                                      for key in ("positions", "normals", "colors"))
+        return MeshData(positions, normals, colors, np.arange(len(positions), dtype=np.uint32))
 
     def grade_offset(self, ref, stations, length):
         """Return the edge's vertical offset at original-direction stations.
@@ -959,6 +1001,20 @@ class _HeightTriangles:
         rank = np.where(np.isfinite(hints[:, None]), np.abs(heights - hints[:, None]), -heights)
         best = np.where(inside, rank, np.inf).argmin(axis=1)
         return np.where(np.any(inside, axis=1), heights[np.arange(len(points)), best], np.nan)
+
+
+def _portal_channels(triangles, colors, offset, *, upward=False):
+    normals = np.cross(triangles[:, 1] - triangles[:, 0], triangles[:, 2] - triangles[:, 0])
+    lengths = np.linalg.norm(normals, axis=1)
+    valid = lengths > 0
+    triangles, normals, colors = triangles[valid], normals[valid], colors[valid]
+    normals /= lengths[valid, None]
+    if upward:
+        flip = normals[:, 1] < 0
+        triangles[flip] = triangles[flip][:, [0, 2, 1]]
+        normals[flip] *= -1
+    return dict(positions=(triangles - offset).reshape(-1, 3),
+                normals=np.repeat(normals, 3, axis=0), colors=np.repeat(colors, 3, axis=0))
 
 
 def _hits(triangles, point):

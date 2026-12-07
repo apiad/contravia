@@ -233,10 +233,14 @@ class Terrain:
         with it on each vertex carries its two classes' blended tone and the surface its material needs.
         None when every triangle of it is under the sea: the streamer keeps the square as an empty cell."""
         x0, z0, side = self.node_box(level, a, b)
-        level_of_mip = self.mip(side)
+        detail = structures is not None and structures.portal_fallback(level, a, b) is not None
+        mesh_level = 1 if detail else level
+        detail_scale = min(4, 1 << (level - mesh_level))
+        level_of_mip = self.mip(side / detail_scale)
         step = self.step * (1 << level_of_mip)
         rows, cols = self.store.dims(level_of_mip)
-        quads = NEAR_QUADS if level <= 1 and self.cell == 200 else N
+        quads = NEAR_QUADS if mesh_level <= 1 and self.cell == 200 else N
+        quads *= detail_scale
         q = side / quads
         # The samples, in the mip's cell coordinates, with one cell of margin: the apron reuses the border.
         extend = np.arange(-1, quads + 2)
@@ -280,7 +284,7 @@ class Terrain:
         normals = normals.reshape(-1, 3).astype(np.float32)
         if cover:
             colors = self.blend[codes, minors].reshape(-1, 3).astype(np.float32)
-            if level <= 1:  # near the camera the ground takes the game's own grass tone, not just its class's
+            if mesh_level <= 1:  # near the camera the ground takes the game's own grass tone, not just its class's
                 slope = np.pad(np.hypot(dy_dx, dy_dz), 1, mode="edge").reshape(-1)
                 xx, zz = np.meshgrid(gx, gz)
                 colors = close_tone(colors, codes.reshape(-1), minors.reshape(-1), xx.reshape(-1),
@@ -296,9 +300,9 @@ class Terrain:
         d0 = c0i + 1
         faces = np.concatenate([np.stack([a0, c0i, b0], 1), np.stack([b0, c0i, d0], 1)]).astype(np.uint32)
         field = fine = None
-        if level <= 1 and (nature or (cover and (self.coast is not None or self.water is not None))):
+        if mesh_level <= 1 and (nature or (cover and (self.coast is not None or self.water is not None))):
             shore_step = q / max(1, round(q / SHORE_STEP))
-            field = surface(self, x0, z0, side, step=shore_step)
+            field = surface(self, x0, z0, side, step=shore_step, band_colors_only=detail)
             if cover and field is not None:
                 shore_step = field[0].step
                 fine = band(self, x0, z0, side, field=field)
@@ -320,7 +324,7 @@ class Terrain:
         # every intervening pattern (including pavement). Interpolate layer weights instead.
         weights = None
         surf = np.zeros(len(positions), np.int32)
-        if cover and level <= 1:
+        if cover and mesh_level <= 1:
             from manifoldx.resources import SURFACE_TERRAIN
             from contravia.stream.materials import ground_weights
 
@@ -333,7 +337,7 @@ class Terrain:
                 positions, normals, colors, weights, surf, faces = water_faces(
                     field[0], x0, z0, positions, normals, colors, weights, surf, faces)
 
-        if structures is not None and level <= 1:
+        if structures is not None and mesh_level <= 1:
             import shapely
 
             from contravia.stream.structures import cut_ground
@@ -349,8 +353,10 @@ class Terrain:
                     surf, weights = np.zeros(len(positions), np.int32), None
             radius = width + 0.001
             bounds = (x0 - radius, z0 - radius, x0 + side + radius, z0 + side + radius)
-            opening = structures.opening(bounds, level)
-            roofs = structures.ceiling_faces(bounds, level)
+            # The physical aperture and its liner use the same source
+            # geometry, even when the terrain samples come from a coarser tile.
+            opening = structures.opening(bounds, 0)
+            roofs = structures.ceiling_faces(bounds, 0)
             if not opening.is_empty or len(roofs):
                 channels = dict(positions=positions, normals=normals, colors=colors, surfaces=surf)
                 if weights is not None:
@@ -359,6 +365,9 @@ class Terrain:
                 channels, faces = cut_ground(opening, channels, faces, roofs=roofs - [x0, 0, z0])
                 positions, normals, colors, surf = (channels[k] for k in ("positions", "normals", "colors", "surfaces"))
                 weights = channels.get("weights")
+
+        if detail and cover:
+            structures.remember_portal_rim((level, a, b), (x0, z0, x0 + side, z0 + side), positions, faces)
 
         if block_floor is not None and not block_floor.is_empty:
             from contravia.stream.structures import cut_ground

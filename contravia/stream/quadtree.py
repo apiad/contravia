@@ -7,11 +7,21 @@ import numpy as np
 from manifoldx.streaming import QuadStreamer
 
 
+COARSE_CACHE_BYTES = 64 * 1024 * 1024
+COARSE_BUILD_MS = 1000
+
+
+def _near_street_tile(node, focus):
+    """Return whether the fine tile is the focus or shares one of its edges."""
+    return node[0] == 0 and abs(node[1] - focus[1]) + abs(node[2] - focus[2]) <= 1
+
+
 class TerrainStreamer(QuadStreamer):
     """Advance the visible cut by one level per completed fade."""
 
     street_prefetch = ()
     street_focus = None
+    street_startup = ()
     _streets = None
     _street_progress = None
     _street_blocked = False
@@ -57,12 +67,41 @@ class TerrainStreamer(QuadStreamer):
             self._floors.focus()
 
     def _plan(self, selected, x, z, height, *, visible_only=False):
-        # Keep the final local tile warm while the visible cut refines through
-        # its ancestors. A distant or intermediate build must not take its slot.
+        show, wanted, parked = self._terrain_plan(selected, x, z, height, visible_only=visible_only)
+        if not visible_only:
+            self._touch_coarse_cache(set(selected) | show | set(wanted) | set(parked) | self._fading.keys())
+        return show, wanted, parked
+
+    def _touch_coarse_cache(self, in_use):
+        """Use the existing LRU slots for coarse meshes that are costly to rebuild."""
+        touched = []
+        room = COARSE_CACHE_BYTES
+        for node in reversed(self._ready):
+            if node[0] < 2 or node in in_use:
+                continue
+            cell = self._ready[node]
+            if cell is None or getattr(cell, "prepare_ms", 0) < COARSE_BUILD_MS:
+                continue
+            meshes = (mesh for mesh, _ in cell.parts) if hasattr(cell, "parts") else (cell,)
+            size = sum(sum(value.nbytes for value in mesh.geo.values() if isinstance(value, np.ndarray))
+                       + len(mesh.vbytes or b"") + len(mesh.ibytes or b"") for mesh in meshes)
+            if size > room or not size:
+                continue
+            touched.append(node)
+            room -= size
+        # Preserve relative recency and leave eviction and retirement to the engine.
+        for node in reversed(touched):
+            self._ready[node] = self._ready.pop(node)
+
+    def _terrain_plan(self, selected, x, z, height, *, visible_only=False):
+        # Keep the local street tile and its selected edge neighbors warm.
+        # A cold view can see into an adjoining tile before reaching it.
         street_focus = selected[0] if selected and selected[0][0] == 0 else None
-        local = () if street_focus is None else (street_focus,)
+        local = () if street_focus is None else tuple(node for node in selected
+                                                      if _near_street_tile(node, street_focus))
         if not visible_only:
             self.street_focus = street_focus
+            self.street_startup = ()
             self._street_blocked = False
         # A cold ground view can start with the local cut. Drawing the island
         # root first would make it wait through every covered street transition.
@@ -78,6 +117,17 @@ class TerrainStreamer(QuadStreamer):
         if not current or not selected:
             if not visible_only:
                 self.street_prefetch = tuple(dict.fromkeys([*local, *wanted]))
+                if local and self._streets is not None:
+                    # Only the immediate parents of the local selection supply
+                    # first cover. The normal finer selection stays queued.
+                    first = tuple(dict.fromkeys((1, a // 2, b // 2) for _, a, b in local)) if self.levels else local
+                    wanted = list(dict.fromkeys([*first, *wanted]))
+                    self.street_prefetch = tuple(dict.fromkeys([*first, *local, *wanted]))
+                    self.street_focus = None
+                    if all(node in self._ready and self._on_gpu(node) for node in first):
+                        self.street_startup = first
+                    self._street_blocked = not self._streets.opaque(first)
+                    show = set(first) if self.street_startup and not self._street_blocked else set()
             return show, wanted, parked
 
         target = self._selected
@@ -194,7 +244,7 @@ class StreetStreamer(QuadStreamer):
 
     def follow(self, terrain, x, z, height, *, view=None):
         """Follow the resident terrain cut and warm its next nodes before their transition."""
-        cut = None if terrain is None else terrain.drawn()
+        cut = None if terrain is None else terrain.drawn() or set(terrain.street_startup)
         prefetch = () if terrain is None else terrain.street_prefetch
         priority = None if terrain is None else terrain.street_focus
         self._follow(cut, prefetch, priority, True, x, z, height, view)
@@ -227,7 +277,11 @@ class StreetStreamer(QuadStreamer):
     @property
     def progress(self):
         """Track mesh completion, including empty cells, and GPU uploads."""
-        return self._stats["built"], self._landed
+        return self._stats["built"], self._landed, self._fade_receipt
+
+    def opaque(self, nodes):
+        """The native initial visibility transition has landed for the local cover."""
+        return self._fade_receipt is None and set(nodes) <= self.drawn()
 
     def ready(self, node):
         return node in self._ready and self._on_gpu(node)
@@ -258,9 +312,11 @@ class StreetStreamer(QuadStreamer):
         resident = [node for node in wanted if node in self._terrain_cut]
         resident.sort(key=lambda node: self._distance(node, x, z, height))
         wanted = resident + [node for node in wanted if node not in self._terrain_cut]
-        if self._priority in wanted:
-            wanted.remove(self._priority)
-            wanted.insert(0, self._priority)
+        if self._priority is not None:
+            needed = set(wanted)
+            local = [node for node in self._prefetch if node in needed and _near_street_tile(node, self._priority)]
+            nearby = set(local)
+            wanted = local + [node for node in wanted if node not in nearby]
         return show, wanted, []
 
     def clear_visible(self):

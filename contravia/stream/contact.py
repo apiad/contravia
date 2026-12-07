@@ -69,6 +69,7 @@ class ContactWorker:
         self.feed = _ContactFeed()
         self._native_snapshot = _ContactSnapshot
         self._native_tile = _ContactTile
+        self._buildings = False
         self._grid = ((terrain.ox, terrain.oz), terrain.step, (terrain.rows, terrain.cols))
         self.snapshot = Snapshot(0, 0, None, 0)
         self._request = None
@@ -82,6 +83,10 @@ class ContactWorker:
         self._stop = Event()
         self._thread = Thread(target=self._run, name="driving-contact", daemon=True)
         self._thread.start()
+
+    def buildings(self, enabled):
+        """Version the job inputs when the collision layer changes."""
+        self._buildings = enabled
 
     def focus(self, generation, x, z, yaw, speed, radius):
         """Replace the demand without computing or waiting on the corridor."""
@@ -125,7 +130,7 @@ class ContactWorker:
         )))
         return generation, ordered
 
-    def _build(self, a, b):
+    def _build(self, a, b, buildings=False):
         terrain = self.terrain
         x, z = a * HEIGHT_TILE, b * HEIGHT_TILE
         u = np.clip((np.array([x, x + HEIGHT_TILE]) - terrain.ox) / terrain.step, 0, terrain.cols - 1)
@@ -140,8 +145,13 @@ class ContactWorker:
             structures = self.streets.structures
             roofs = [structures.parts(ref)[2] for ref in structures._near_tunnels(a, b)]
         roof = _HeightTriangles(np.concatenate(roofs) if roofs else np.empty((0, 3, 3)))
-        return self._native_tile((r0, c0), ground.shape, ground.ravel().tolist(),
-                                 triangle_rows(roads), triangle_rows(roof))
+        inputs = ((r0, c0), ground.shape, ground.ravel().tolist(), triangle_rows(roads), triangle_rows(roof))
+        if not buildings:
+            return self._native_tile(*inputs)
+        from contravia.stream.building_mesh import tile_obstacles
+
+        bounds = (x, z, x + HEIGHT_TILE, z + HEIGHT_TILE)
+        return self._native_tile(*inputs, tile_obstacles(terrain.folder, terrain, bounds))
 
     def _make_snapshot(self, tiles):
         return self._native_snapshot(self._grid, (HEIGHT_TILE, EPS, CLEARANCE, ROOF), tiles)
@@ -178,6 +188,7 @@ class ContactWorker:
         tiles = {}
         active = None
         failed = None
+        active_buildings = False
         while not self._stop.is_set():
             self._follow_desktop()
             request = self._corridor()
@@ -185,8 +196,9 @@ class ContactWorker:
                 self._stop.wait(0.002)
                 continue
             generation, ordered = request
-            if request != active:
-                if active is not None and generation != active[0]:
+            buildings = self._buildings
+            if request != active or buildings != active_buildings:
+                if buildings != active_buildings or (active is not None and generation != active[0]):
                     tiles.clear()
                     failed = None
                 # Retain one tile beyond the requested corridor to avoid churn at its edges.
@@ -194,19 +206,20 @@ class ContactWorker:
                 tiles = {key: tile for key, tile in tiles.items() if key in keep}
                 self._publish(generation, tiles, failed)
                 active = request
+                active_buildings = buildings
             missing = next((key for key in ordered if key not in tiles), None)
             if missing is None or failed is not None:
                 self._stop.wait(0.002)
                 continue
             try:
-                tile = self._build(*missing)
+                tile = self._build(*missing, True) if buildings else self._build(*missing)
             except Exception as exc:
                 failed = str(exc)
                 self._publish(generation, tiles, failed)
                 continue
             current = self._corridor()
             if (current is not None and current[0] == generation
-                    and missing in current[1] and not self._stop.is_set()):
+                    and buildings == self._buildings and missing in current[1] and not self._stop.is_set()):
                 tiles[missing] = tile
                 self._publish(generation, tiles)
 
