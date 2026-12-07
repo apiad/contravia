@@ -8,7 +8,7 @@ from contravia.stream.probe import wheel_steps
 from contravia.stream.streets import StreetSurface, _hits
 from contravia.stream.structures import (
     _close_portal_rim, _join_retaining_rim, _join_terrain_children, _quad, _terrain_fill_union, _tunnel_liner,
-    cut_ground, weld_fill_top,
+    cut_ground, portal_deck_seams, weld_fill_top,
 )
 from tests.stream.test_streets import Graph, Ground
 
@@ -434,3 +434,21 @@ def test_cut_ground_preserves_the_apron_above_a_covered_tunnel():
     assert area.area == pytest.approx(4.5)
     assert area.covers(shapely.Point(2.5, 2.25))
     assert not area.covers(shapely.Point(2.5, 1.5))
+
+
+def test_portal_deck_seam_covers_shared_edges_with_different_subdivision():
+    class Portal:
+        def portal_junctions(self, bounds, level):
+            return [(shapely.box(*bounds), (), -8.)]
+
+    upper = [[0., -3., 0.], [0., -2., 4.], [2., -2., 4.]]
+    lower = [[0., -5., 3.], [0., -5., 1.], [-1., -5., 1.]]
+    disconnected = [[4., -5., 4.], [3., -5., 4.], [3., -5., 5.]]
+    triangles = np.array([upper, lower, disconnected])
+    seam = portal_deck_seams(Portal(), (-2, -1, 4, 6), 0, triangles)
+    assert seam.shape == (2, 3, 3)
+    assert (seam[..., 0] == 0).all()
+    assert set(seam[..., 2].ravel()) == {1., 3.}
+    assert set(seam[..., 1].ravel()) == {-5., -2.75, -2.25}
+    normals = np.cross(seam[:, 1] - seam[:, 0], seam[:, 2] - seam[:, 0])
+    assert (normals[:, 0] < 0).all()

@@ -888,6 +888,61 @@ def _close_portal_rim(surface, rim, junctions):
                      floor[:, 0], edges[:, 1], edges[:, 0]), axis=1).reshape(-1, 3, 3)
 
 
+def portal_deck_seams(structures, bounds, level, triangles):
+    """Close exposed steps along shared edges of portal approach decks."""
+    junctions = structures.portal_junctions(bounds, level)
+    if not junctions or not len(triangles):
+        return np.empty((0, 3, 3))
+    opening = shapely.union_all([shape for shape, _, _ in junctions])
+    normal = np.cross(triangles[:, 1] - triangles[:, 0], triangles[:, 2] - triangles[:, 0])
+    edges = triangles[normal[:, 1] != 0].copy()
+    reverse = normal[normal[:, 1] != 0, 1] < 0
+    edges[reverse] = edges[reverse][:, [0, 2, 1]]
+    edges = edges[:, [[0, 1], [1, 2], [2, 0]]].reshape(-1, 2, 3)
+    plan = edges[..., [0, 2]]
+    span = plan[:, 1] - plan[:, 0]
+    length = np.linalg.norm(span, axis=1)
+    # Compare in world metres before the tile-local float32 conversion.
+    tolerance = 0.00002
+    keep = (length > tolerance) & shapely.covers(opening.buffer(tolerance), shapely.points(plan.mean(axis=1)))
+    edges, plan, span, length = edges[keep], plan[keep], span[keep], length[keep]
+    along = span / length[:, None]
+    lines = shapely.linestrings(plan)
+    left, right = shapely.STRtree(lines).query(lines, predicate="dwithin", distance=tolerance)
+    faces = []
+    for i, j in zip(left[left < right], right[left < right]):
+        if along[i] @ along[j] >= 0:
+            continue
+        delta = plan[j] - plan[i, 0]
+        if np.max(np.abs(delta @ [-along[i, 1], along[i, 0]])) > tolerance:
+            continue
+        start, end = delta @ along[i]
+        low, high = max(0., end), min(length[i], start)
+        if high - low <= tolerance:
+            continue
+        a, b = edges[i]
+        c, d = edges[j]
+        stations = np.array([low, high])[:, None]
+        one = a + (b - a) * (stations / length[i])
+        two = c + (d - c) * ((stations - start) / (end - start))
+        difference = one[:, 1] - two[:, 1]
+        if np.max(np.abs(difference)) <= tolerance:
+            continue
+        # When the grades cross, each half faces its own lower deck.
+        if difference[0] * difference[1] < 0:
+            fraction = difference[0] / (difference[0] - difference[1])
+            join = one[0] + fraction * (one[1] - one[0])
+            pairs = ((one[0], join, two[0], join), (join, one[1], join, two[1]))
+        else:
+            pairs = ((one[0], one[1], two[0], two[1]),)
+        for a, b, c, d in pairs:
+            if a[1] + b[1] > c[1] + d[1]:
+                faces.extend(_quad(c, d, b, a))
+            else:
+                faces.extend(_quad(b, a, c, d))
+    return np.asarray(faces).reshape(-1, 3, 3)
+
+
 def clip_sections(structures, bounds, level, tile=None):
     """Clip shell triangles in 3D, including vertical faces on a node boundary."""
     x, z, u, v = bounds

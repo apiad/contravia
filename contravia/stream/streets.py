@@ -671,7 +671,14 @@ class StreetSurface(StreetContact):
         triangles[flip] = triangles[flip][:, [0, 2, 1]]
         normals[flip] *= -1
         if structures:
+            from contravia.stream.structures import portal_deck_seams
+            from contravia.stream.rules.structures import CONCRETE_COLOR
+
             shell, paint = clip_sections(self.structures, bounds, level, (a, b))
+            seams = portal_deck_seams(self.structures, bounds, level, triangles)
+            if len(seams):
+                shell = np.concatenate((shell, seams))
+                paint = np.concatenate((paint, np.broadcast_to(CONCRETE_COLOR, (len(seams), 3))))
             # Caps and retaining walls are faces of one oriented solid. An
             # almost collinear cap can change projected sign at float32
             # precision. Flipping it would reverse its edge against the wall.
@@ -700,7 +707,8 @@ class StreetSurface(StreetContact):
 
     def portal_mesh(self, level, a, b, coarse, footprint):
         """Replace only the excavated corridor in a coarse physical-width mesh."""
-        from contravia.stream.structures import cut_ground
+        from contravia.stream.rules.structures import CONCRETE_COLOR
+        from contravia.stream.structures import cut_ground, portal_deck_seams
 
         x, z, side = self.terrain.node_box(level, a, b)
         offset = np.array([x, 0, z])
@@ -716,6 +724,10 @@ class StreetSurface(StreetContact):
                 continue
             triangles, colors = self._triangles(shape.bounds, 1)
             part = _portal_channels(triangles, colors, offset, upward=True)
+            seams = portal_deck_seams(self.structures, shape.bounds, 1, triangles)
+            if len(seams):
+                channel = _portal_channels(seams, np.broadcast_to(CONCRETE_COLOR, (len(seams), 3)), offset)
+                part = {name: np.concatenate((values, channel[name])) for name, values in part.items()}
             outside = shapely.transform(shapely.box(*shape.bounds).difference(shape),
                                         lambda points: points - [x, z])
             channels, faces = cut_ground(outside, part, np.arange(len(part["positions"])))
