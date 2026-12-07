@@ -7,6 +7,11 @@ import numpy as np
 from manifoldx.streaming import QuadStreamer
 
 
+def _near_street_tile(node, focus):
+    """Return whether the fine tile is the focus or shares one of its edges."""
+    return node[0] == 0 and abs(node[1] - focus[1]) + abs(node[2] - focus[2]) <= 1
+
+
 class TerrainStreamer(QuadStreamer):
     """Advance the visible cut by one level per completed fade."""
 
@@ -57,10 +62,11 @@ class TerrainStreamer(QuadStreamer):
             self._floors.focus()
 
     def _plan(self, selected, x, z, height, *, visible_only=False):
-        # Keep the final local tile warm while the visible cut refines through
-        # its ancestors. A distant or intermediate build must not take its slot.
+        # Keep the local street tile and its selected edge neighbors warm.
+        # A cold view can see into an adjoining tile before reaching it.
         street_focus = selected[0] if selected and selected[0][0] == 0 else None
-        local = () if street_focus is None else (street_focus,)
+        local = () if street_focus is None else tuple(node for node in selected
+                                                      if _near_street_tile(node, street_focus))
         if not visible_only:
             self.street_focus = street_focus
             self._street_blocked = False
@@ -258,9 +264,11 @@ class StreetStreamer(QuadStreamer):
         resident = [node for node in wanted if node in self._terrain_cut]
         resident.sort(key=lambda node: self._distance(node, x, z, height))
         wanted = resident + [node for node in wanted if node not in self._terrain_cut]
-        if self._priority in wanted:
-            wanted.remove(self._priority)
-            wanted.insert(0, self._priority)
+        if self._priority is not None:
+            needed = set(wanted)
+            local = [node for node in self._prefetch if node in needed and _near_street_tile(node, self._priority)]
+            nearby = set(local)
+            wanted = local + [node for node in wanted if node not in nearby]
         return show, wanted, []
 
     def clear_visible(self):

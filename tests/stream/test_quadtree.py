@@ -6,7 +6,7 @@ from types import SimpleNamespace
 
 import numpy as np
 
-from contravia.stream.quadtree import TerrainStreamer
+from contravia.stream.quadtree import StreetStreamer, TerrainStreamer
 
 
 def streamer():
@@ -76,3 +76,24 @@ def test_only_one_level_changes_during_each_fade_in_either_direction():
     assert plan(s, (root,))[0] == children
     s._fading.clear()
     assert plan(s, (root,))[0] == {root}
+
+
+def test_cold_streets_prioritize_selected_edge_neighbors():
+    terrain = streamer()
+    roads = object.__new__(StreetStreamer)
+    roads.cell, roads.origin = terrain.cell, terrain.origin
+    focus = (0, 7, 7)
+    edge = (0, 7, 8)
+    diagonal = (0, 8, 8)
+    coarse = (1, 4, 3)
+    plan(terrain, (focus, coarse, edge, diagonal))
+    assert terrain.street_prefetch[:2] == (focus, edge)
+    roads._terrain_cut = {focus, coarse}
+    roads._prefetch = terrain.street_prefetch
+    roads._priority = terrain.street_focus
+    roads._show_cut = True
+    roads.ready = lambda node: node == focus
+    selected = list(dict.fromkeys([focus, coarse, edge, diagonal, *roads._prefetch]))
+    show, wanted, _ = roads._plan(selected, 1400., 1400., 5.)
+    assert show == {focus}
+    assert wanted[:2] == [edge, coarse]
