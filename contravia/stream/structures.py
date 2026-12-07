@@ -864,8 +864,8 @@ def _join_retaining_rim(walls, rim):
     return np.asarray(untouched).reshape(-1, 3, 3), np.asarray(joined).reshape(-1, 3, 3)
 
 
-def _close_portal_rim(surface, rim, junctions):
-    """Close the terrain beside the lower deck wherever it has no continuation."""
+def _close_portal_rim(surface, rim, junctions, roofs=None):
+    """Close the terrain above the deck or the ceiling of a covered continuation."""
     plan = rim[..., [0, 2]]
     middle = plan.mean(axis=1)
     span = plan[:, 1] - plan[:, 0]
@@ -884,8 +884,54 @@ def _close_portal_rim(surface, rim, junctions):
         *(plan[lateral] + inward[lateral, None]).transpose(2, 0, 1), near=edges[..., 1] + depth)
     floor[..., 1] = np.where(floor[..., 1] < edges[..., 1] - rules.WALL,
                              floor[..., 1], inside[lateral, None])
-    return np.stack((floor[:, 0], floor[:, 1], edges[:, 1],
-                     floor[:, 0], edges[:, 1], edges[:, 0]), axis=1).reshape(-1, 3, 3)
+    walls = np.stack((floor[:, 0], floor[:, 1], edges[:, 1],
+                      floor[:, 0], edges[:, 1], edges[:, 0]), axis=1).reshape(-1, 3, 3)
+    if roofs is None or not len(roofs):
+        return walls
+    through = (inside < top - rules.WALL) & (outside < top - rules.WALL)
+    return np.concatenate((walls, _close_above_ceilings(rim[through], roofs)))
+
+
+def _close_above_ceilings(rim, roofs):
+    """Close only the supported spans, preserving clearance below every ceiling."""
+    plan = roofs[..., [0, 2]]
+    polys = shapely.polygons(plan)
+    valid = shapely.area(polys) > 1e-10
+    roofs, plan, polys = roofs[valid], plan[valid], polys[valid]
+    lines = shapely.linestrings(rim[..., [0, 2]])
+    tree = shapely.STRtree(polys)
+    faces = []
+    for edge, line in zip(rim, lines):
+        matches = tree.query(line, predicate="intersects")
+        if not len(matches):
+            continue
+        start, end = edge[:, [0, 2]]
+        span = end - start
+        low = min(edge[:, 1].min(), roofs[matches, :, 1].min()) - 1
+        high = edge[:, 1].max() + 1
+        supported, below = [], []
+        for i in matches:
+            xy = shapely.get_coordinates(line.intersection(polys[i]))
+            if len(xy) != 2:
+                continue
+            station = np.clip((xy - start) @ span / (span @ span), 0, 1)
+            order = np.argsort(station)
+            a, b = station[order]
+            if b <= a:
+                continue
+            ya, yb = _height_on_triangles(
+                np.broadcast_to(plan[i], (2, 3, 2)),
+                np.broadcast_to(roofs[i, :, 1], (2, 3)), xy[order],
+            )
+            supported.append(shapely.box(a, low, b, high))
+            below.append(shapely.Polygon([(a, low), (b, low), (b, yb), (a, ya)]))
+        wall = shapely.Polygon([(0, low), (1, low), (1, edge[1, 1]), (0, edge[0, 1])])
+        wall = wall.intersection(shapely.union_all(supported)).difference(shapely.union_all(below))
+        triangles = shapely.orient_polygons(shapely.constrained_delaunay_triangles(wall))
+        chart = shapely.get_coordinates(triangles).reshape(-1, 4, 2)[:, :3]
+        xz = start + chart[..., :1] * span
+        faces.extend(np.stack((xz[..., 0], chart[..., 1], xz[..., 1]), axis=-1))
+    return np.asarray(faces).reshape(-1, 3, 3)
 
 
 def portal_deck_seams(structures, bounds, level, triangles):
@@ -991,7 +1037,9 @@ def clip_sections(structures, bounds, level, tile=None):
             untouched, joined = _join_retaining_rim(walls, rim)
             parts.extend(((untouched, color), (joined, color, True)))
         if junctions and len(rim):
-            parts.append((_close_portal_rim(structures.surface, rim, junctions), rules.CONCRETE_COLOR, True))
+            roofs = structures.ceiling_faces(bounds, level)
+            faces = _close_portal_rim(structures.surface, rim, junctions, roofs)
+            parts.append((faces, rules.CONCRETE_COLOR, True))
     for faces, color, *oriented in parts:
         low, high = faces.min(axis=1), faces.max(axis=1)
         keep = (high[:, 0] >= x) & (high[:, 2] >= z) & (low[:, 0] < u) & (low[:, 2] < v)

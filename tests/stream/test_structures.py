@@ -388,6 +388,25 @@ def test_portal_rim_closes_only_the_outer_edge_of_a_shared_passage():
     assert (tuple(rim[0, 1]), tuple(rim[0, 0])) in edges
 
 
+def test_portal_rim_closes_above_ceiling_without_blocking_a_continuing_deck():
+    class Deck:
+        def height(self, x, z, near):
+            return np.full_like(x, -6.)
+
+    rim = np.array([[[0., 3., 0.], [6., 3., 0.]]])
+    roofs = np.array([[[1., -1., -1.], [3., 0., 1.], [5., 1., -1.]],
+                      [[2., 1., -1.], [3., 1., 1.], [4., 1., -1.]]])
+    wall = _close_portal_rim(Deck(), rim, [(None, (), -9.)], roofs)
+    normal = np.cross(wall[:, 1] - wall[:, 0], wall[:, 2] - wall[:, 0])
+    assert (normal[:, 2] > 0).all()
+    chart = shapely.union_all(shapely.polygons(wall[..., :2]))
+    assert chart.covers(shapely.Point(2.1, 0.5))
+    assert chart.covers(shapely.Point(3., 2.))
+    assert not chart.covers(shapely.Point(3., 0.5))
+    assert not chart.covers(shapely.Point(1.5, 2.))
+    assert not chart.covers(shapely.Point(4.5, 2.))
+
+
 def test_fill_top_weld_keeps_the_terrain_vertices():
     soil = np.array([[0, 0, 0], [4, 0, 0]])
     road = np.array([[[0, 1, 0], [4, 1, 0], [4, 1, 4]]])
