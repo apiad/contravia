@@ -12,7 +12,7 @@
     },
     "game": {
       "name": "contravia-0.1.0-cp314-cp314t-linux_x86_64.whl",
-      "sha256": "ddff1c2546e78314c2d959a7cf654ccb7c8547a6e265b24f487b0cf0b888600a",
+      "sha256": "704c39f48e8557ed53d0e235141d0fa752dc1f63c0f93881479dca7499e24697",
       "native_extension": {
         "path": "contravia/_contravia_frame.cpython-314t-x86_64-linux-gnu.so",
         "sha256": "402fca022212321f5818e264e733ccf3c4ce63de9bc4850d1d063abe9c5058a6"
@@ -25,7 +25,7 @@
     "cargo_lock_sha256": "4d31d16544b5cbcb10085355e53a520d643b524a081e7bb03979301475baaa1c"
   },
   "game": {
-    "commit": "5c655c46343723f36077cba881b957148b26fc07",
+    "commit": "03272d9565e3ebd4646050f013a057f92cb330b2",
     "pr": 217,
     "cargo_lock_sha256": "b6d06dadcf2f5f22f68476384219b5615d2e1b52ff5f76ffadb5ca016211bcf1"
   },
