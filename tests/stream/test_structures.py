@@ -407,6 +407,20 @@ def test_portal_rim_closes_above_ceiling_without_blocking_a_continuing_deck():
     assert not chart.covers(shapely.Point(4.5, 2.))
 
 
+def test_portal_rim_welds_to_a_coincident_ceiling_edge_after_float32_rounding():
+    class Deck:
+        def height(self, x, z, near):
+            return np.full_like(x, -6.)
+
+    rim = np.array([[[0., 3., -0.00001], [2., 3., -0.00001]]])
+    roofs = np.array([[[0., 1., 0.], [2., 1., 0.], [1., 1., 1.]]])
+    wall = _close_portal_rim(Deck(), rim, [(None, (), -9.)], roofs)
+    chart = shapely.union_all(shapely.polygons(wall[..., :2]))
+    assert chart.covers(shapely.LineString([(0., 2.), (2., 2.)]))
+    assert not chart.intersects(shapely.LineString([(0., 0.9), (2., 0.9)]))
+    np.testing.assert_array_equal(wall[..., 2], -0.00001)
+
+
 def test_fill_top_weld_keeps_the_terrain_vertices():
     soil = np.array([[0, 0, 0], [4, 0, 0]])
     road = np.array([[[0, 1, 0], [4, 1, 0], [4, 1, 4]]])

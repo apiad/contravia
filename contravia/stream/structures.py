@@ -10,6 +10,8 @@ import shapely
 
 from contravia.stream.rules import structures as rules
 
+RIM_TOLERANCE = 0.0002  # metres, for matching float32 terrain edges to structure outlines
+
 
 @dataclass(frozen=True)
 class Profile:
@@ -808,7 +810,7 @@ def _rim_edges(opening, bounds, positions, faces):
     edges = triangles[normal[:, 1] > 1e-8][:, [[0, 1], [1, 2], [2, 0]]].reshape(-1, 2, 3)
     plan = edges[..., [0, 2]]
     outline = opening.boundary
-    tolerance = 0.0002
+    tolerance = RIM_TOLERANCE
     limits = np.asarray(outline.bounds).reshape(2, 2)
     limits[0] = np.maximum(limits[0], bounds[:2]) - tolerance
     limits[1] = np.minimum(limits[1], bounds[2:]) + tolerance
@@ -834,15 +836,15 @@ def _join_retaining_rim(walls, rim):
         if run == 0:
             untouched.extend(pair)
             continue
-        candidates = tree.query(shapely.LineString([start, end]), predicate="dwithin", distance=0.0002)
+        candidates = tree.query(shapely.LineString([start, end]), predicate="dwithin", distance=RIM_TOLERANCE)
         controls = {0.: top_a, 1.: top_b}
         reverse = None
         for edge in rim[np.sort(candidates)]:
             xy = edge[:, [0, 2]] - start
             station = xy @ along / run ** 2
-            if station.min() < -0.0002 / run or station.max() > 1 + 0.0002 / run:
+            if station.min() < -RIM_TOLERANCE / run or station.max() > 1 + RIM_TOLERANCE / run:
                 continue
-            if np.linalg.norm(xy - station[:, None] * along, axis=1).max() > 0.0002:
+            if np.linalg.norm(xy - station[:, None] * along, axis=1).max() > RIM_TOLERANCE:
                 continue
             if (edge[:, 1] <= foot_a[1] + station * (foot_b[1] - foot_a[1])).any():
                 continue
@@ -897,7 +899,10 @@ def _close_above_ceilings(rim, roofs):
     plan = roofs[..., [0, 2]]
     polys = shapely.polygons(plan)
     valid = shapely.area(polys) > 1e-10
-    roofs, plan, polys = roofs[valid], plan[valid], polys[valid]
+    roofs, plan = roofs[valid], plan[valid]
+    # A rim stored in tile-local float32 can land just outside a coincident
+    # roof edge. Match the footprints within the terrain rim weld tolerance.
+    polys = shapely.buffer(polys[valid], RIM_TOLERANCE)
     lines = shapely.linestrings(rim[..., [0, 2]])
     tree = shapely.STRtree(polys)
     faces = []
