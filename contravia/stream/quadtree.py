@@ -17,6 +17,7 @@ class TerrainStreamer(QuadStreamer):
 
     street_prefetch = ()
     street_focus = None
+    street_startup = ()
     _streets = None
     _street_progress = None
     _street_blocked = False
@@ -69,6 +70,7 @@ class TerrainStreamer(QuadStreamer):
                                                       if _near_street_tile(node, street_focus))
         if not visible_only:
             self.street_focus = street_focus
+            self.street_startup = ()
             self._street_blocked = False
         # A cold ground view can start with the local cut. Drawing the island
         # root first would make it wait through every covered street transition.
@@ -85,11 +87,16 @@ class TerrainStreamer(QuadStreamer):
             if not visible_only:
                 self.street_prefetch = tuple(dict.fromkeys([*local, *wanted]))
                 if local and self._streets is not None:
-                    # At startup there is no previous cut to cover an exposed
-                    # portal while its first neighboring street meshes upload.
-                    self._street_blocked = not all(self._streets.ready(node) for node in local)
-                    if self._street_blocked or not all(node in show for node in local):
-                        show = set()
+                    # Only the immediate parents of the local selection supply
+                    # first cover. The normal finer selection stays queued.
+                    first = tuple(dict.fromkeys((1, a // 2, b // 2) for _, a, b in local)) if self.levels else local
+                    wanted = list(dict.fromkeys([*first, *wanted]))
+                    self.street_prefetch = tuple(dict.fromkeys([*first, *local, *wanted]))
+                    self.street_focus = None
+                    if all(node in self._ready and self._on_gpu(node) for node in first):
+                        self.street_startup = first
+                    self._street_blocked = not self._streets.opaque(first)
+                    show = set(first) if self.street_startup and not self._street_blocked else set()
             return show, wanted, parked
 
         target = self._selected
@@ -206,7 +213,7 @@ class StreetStreamer(QuadStreamer):
 
     def follow(self, terrain, x, z, height, *, view=None):
         """Follow the resident terrain cut and warm its next nodes before their transition."""
-        cut = None if terrain is None else terrain.drawn()
+        cut = None if terrain is None else terrain.drawn() or set(terrain.street_startup)
         prefetch = () if terrain is None else terrain.street_prefetch
         priority = None if terrain is None else terrain.street_focus
         self._follow(cut, prefetch, priority, True, x, z, height, view)
@@ -239,7 +246,11 @@ class StreetStreamer(QuadStreamer):
     @property
     def progress(self):
         """Track mesh completion, including empty cells, and GPU uploads."""
-        return self._stats["built"], self._landed
+        return self._stats["built"], self._landed, self._fade_receipt
+
+    def opaque(self, nodes):
+        """The native initial visibility transition has landed for the local cover."""
+        return self._fade_receipt is None and set(nodes) <= self.drawn()
 
     def ready(self, node):
         return node in self._ready and self._on_gpu(node)

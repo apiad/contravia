@@ -99,21 +99,23 @@ def test_cold_streets_prioritize_selected_edge_neighbors():
     assert wanted[:2] == [edge, coarse]
 
 
-def test_cold_local_cut_waits_for_the_adjacent_street_mesh():
+def test_cold_local_cut_publishes_matched_cover_before_fine_streets():
     terrain = streamer()
-    focus, neighbor = (0, 7, 7), (0, 7, 8)
-    local = (focus, neighbor)
+    focus, neighbor = (0, 7, 7), (0, 6, 7)
+    local, parent = (focus, neighbor), (1, 3, 3)
     terrain._ready.update(dict.fromkeys(local, object()))
-    uploaded = {focus}
-    terrain._streets = SimpleNamespace(ready=uploaded.__contains__)
+    drawn = set()
+    terrain._streets = SimpleNamespace(opaque=lambda nodes: set(nodes) <= drawn)
 
-    show, _ = plan(terrain, local)
+    show, wanted = plan(terrain, local)
     assert show == set()
-    assert terrain.street_prefetch[:2] == local
-    assert terrain._street_blocked
+    assert wanted[0] == parent
+    assert terrain.street_prefetch[:3] == (parent, *local)
+    assert terrain.street_focus is None and terrain._street_blocked
 
-    uploaded.add(neighbor)
-    mesh = terrain._ready.pop(neighbor)
+    terrain._ready[parent] = object()
     assert plan(terrain, local)[0] == set()
-    terrain._ready[neighbor] = mesh
-    assert plan(terrain, local)[0] == set(local)
+    assert terrain.street_startup == (parent,)
+
+    drawn.add(parent)
+    assert plan(terrain, local)[0] == {parent}
