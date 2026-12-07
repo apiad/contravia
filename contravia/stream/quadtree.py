@@ -7,6 +7,10 @@ import numpy as np
 from manifoldx.streaming import QuadStreamer
 
 
+COARSE_CACHE_BYTES = 64 * 1024 * 1024
+COARSE_BUILD_MS = 1000
+
+
 def _near_street_tile(node, focus):
     """Return whether the fine tile is the focus or shares one of its edges."""
     return node[0] == 0 and abs(node[1] - focus[1]) + abs(node[2] - focus[2]) <= 1
@@ -63,6 +67,33 @@ class TerrainStreamer(QuadStreamer):
             self._floors.focus()
 
     def _plan(self, selected, x, z, height, *, visible_only=False):
+        show, wanted, parked = self._terrain_plan(selected, x, z, height, visible_only=visible_only)
+        if not visible_only:
+            self._touch_coarse_cache(set(selected) | show | set(wanted) | set(parked) | self._fading.keys())
+        return show, wanted, parked
+
+    def _touch_coarse_cache(self, in_use):
+        """Use the existing LRU slots for coarse meshes that are costly to rebuild."""
+        touched = []
+        room = COARSE_CACHE_BYTES
+        for node in reversed(self._ready):
+            if node[0] < 2 or node in in_use:
+                continue
+            cell = self._ready[node]
+            if cell is None or getattr(cell, "prepare_ms", 0) < COARSE_BUILD_MS:
+                continue
+            meshes = (mesh for mesh, _ in cell.parts) if hasattr(cell, "parts") else (cell,)
+            size = sum(sum(value.nbytes for value in mesh.geo.values() if isinstance(value, np.ndarray))
+                       + len(mesh.vbytes or b"") + len(mesh.ibytes or b"") for mesh in meshes)
+            if size > room or not size:
+                continue
+            touched.append(node)
+            room -= size
+        # Preserve relative recency and leave eviction and retirement to the engine.
+        for node in reversed(touched):
+            self._ready[node] = self._ready.pop(node)
+
+    def _terrain_plan(self, selected, x, z, height, *, visible_only=False):
         # Keep the local street tile and its selected edge neighbors warm.
         # A cold view can see into an adjoining tile before reaching it.
         street_focus = selected[0] if selected and selected[0][0] == 0 else None
