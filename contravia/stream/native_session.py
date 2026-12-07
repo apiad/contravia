@@ -13,7 +13,7 @@ from contravia.stream.contact import ResidentContact
 from contravia.stream.driving_hud import DRIVING_PAGE, DrivingHud
 from contravia.stream.entry import CONTACT_RADIUS, MAP_H, MAP_TOP, RECENTRE
 from contravia.stream.free_drive import PAUSE_PAGE, FreeDriveApp
-from contravia.stream.layers import BUILDINGS, COVER, TERRAIN
+from contravia.stream.layers import BUILDINGS, COVER, STREETS, TERRAIN
 from contravia.stream.menu_paint import MAP_PAGE
 from contravia.stream.native_drive import NativeDrive
 from contravia.stream.native_menu import NativeMenuInput, NativeMenuPresenter
@@ -73,8 +73,10 @@ class NativeFreeDrive(FreeDriveApp):
             camera = mapview.MapCam(*self._position(at), MAP_TOP, 0.0)
         else:
             return None
+        street_map = self.street_map if self.layers.enabled(STREETS) else None
         return FirstMapCover(self.engine, self.terrain, camera, (self.engine.w, self.engine.h),
-                             self.layers.enabled(COVER))
+                             self.layers.enabled(COVER), self.street_surface if street_map is not None else None,
+                             street_map)
 
     def _prepare_driving_hud(self, _=None):
         self._driving_hud = DrivingHud(self.engine, self._hud_feed, self.graph, self.hud,

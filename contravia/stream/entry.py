@@ -50,7 +50,6 @@ class StreamApp:
         self.data = Path(data)
         self.terrain = Terrain(self.data / "island.ctr")
         self.layers = Layers(REGISTERED, layers)
-        self._first_map_cover = self._prepare_first_map_cover()
         self.graph = self.terrain.streets
         self.street_surface = None
         self._sea_warmup = None
@@ -78,6 +77,8 @@ class StreamApp:
                 self._sea_warmup = NearbyWarmup(sea_opening_at, SEA_OPENING_CELL, "sea-opening")
             self.street_map = StreetMap(self.terrain, self.graph,
                                         grade_offset=getattr(self.street_surface, "grade_offset", None))
+        self._first_map_cover = self._prepare_first_map_cover()
+        if self.graph is not None:
             self.navigation = Navigation(engine, self.terrain, self.graph, self.street_surface,
                                          host_lines=self._host_terrain)
         self.surface = self.terrain if self.street_surface is None else self.street_surface
