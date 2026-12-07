@@ -24,6 +24,7 @@ def test_first_cover_publishes_the_aperture_and_geometry_together():
     cover.pending = {12}
     cover.live = {land: (12, ())}
     cover.closed = cover.visible = False
+    cover.priming = True
     cover.transition = None
     cover.centre = (30, 40)
     water_ready = False
@@ -41,6 +42,19 @@ def test_first_cover_publishes_the_aperture_and_geometry_together():
     ready.add(22)
     cover.reveal(None, sea)
     assert cover.visible and accepted == [new_sea]
+
+
+def test_initial_driving_cover_only_publishes_for_a_real_aperture():
+    cover = object.__new__(FirstMapCover)
+    cover.closed = cover.visible = cover.entered = False
+    cover.transition = None
+    cover.priming = True
+    cover.centre = (30, 40)
+    sea = SimpleNamespace(stage_aperture=lambda *_: ((), ()))
+    assert cover.preparing
+    cover.reveal(None, sea, driving=True)
+    assert not cover.preparing
+    assert not cover.entered
 
 
 def test_sea_stages_an_aperture_with_fade_zero_and_keeps_old_water():

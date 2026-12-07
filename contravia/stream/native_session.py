@@ -126,6 +126,7 @@ class NativeFreeDrive(FreeDriveApp):
                                     map_camera=(self.map.x, self.map.z, self.map.h, self.map.yaw))
         self._presenter._selection = (None, True)
         if self.map is not None and self._first_map_cover is not None:
+            self._first_map_cover.entered = True
             self._first_map_cover.stage(self.material)
 
     def run(self):

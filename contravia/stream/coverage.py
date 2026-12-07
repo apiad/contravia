@@ -48,8 +48,10 @@ class CoverageProducer:
             tag = application_view[0]
             if not self._app.layers.enabled(TERRAIN) or (tag == 1 and cover.entered):
                 cover.release(self._app._native_sea)
-            elif tag in (3, 4):
-                cover.reveal(self._app.material, self._app._native_sea)
+            elif tag in (1, 3, 4):
+                if tag in (3, 4):
+                    cover.entered = True
+                cover.reveal(self._app.material, self._app._native_sea, driving=tag == 1)
                 if cover.visible:
                     cover.retire_covered(self._app.streamer, self._app.street_streamer)
         if focus is None:

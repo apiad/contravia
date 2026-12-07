@@ -71,13 +71,13 @@ class FirstMapCover:
         self.pending = set()
         self.transition = None
         self.entered = False
+        self.priming = True
         self.visible = False
         self.closed = False
 
     def stage(self, material):
         if self.closed:
             return
-        self.entered = True
         if self.patches is None:
             if not self.build.done():
                 return
@@ -94,17 +94,27 @@ class FirstMapCover:
                 self.pending.add(version)
                 del self.patches[node]
 
-    def reveal(self, material, sea):
-        if self.closed or self.visible:
+    def reveal(self, material, sea, *, driving=False):
+        if self.closed or self.visible or (driving and not self.priming):
             return
         if self.transition is not None:
             self._confirm(sea)
             return
-        self.stage(material)
+        if not driving:
+            self.stage(material)
+        water = ((), ()) if sea is None else sea.stage_aperture(*self.centre)
+        if driving:
+            if water is None:
+                return
+            if not water[0]:
+                self.priming = False
+                return
+            # The first driving view can open the map before steady local
+            # coverage. Give the aperture the same dry meshes in either view.
+            self.stage(material)
         if self.patches is not None and not self.patches and not self.live:
             self.release(sea)
             return
-        water = ((), ()) if sea is None else sea.stage_aperture(*self.centre)
         for version in tuple(self.pending):
             if self.graphics.stream_result(version):
                 self.pending.remove(version)
@@ -149,7 +159,7 @@ class FirstMapCover:
 
     @property
     def preparing(self):
-        return self.entered and not self.closed and not self.visible
+        return (self.entered or self.priming) and not self.closed and not self.visible
 
     def release(self, sea=None, *, closing=False):
         if self.closed:
