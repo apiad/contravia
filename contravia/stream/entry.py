@@ -50,6 +50,7 @@ class StreamApp:
         self.data = Path(data)
         self.terrain = Terrain(self.data / "island.ctr")
         self.layers = Layers(REGISTERED, layers)
+        self._first_map_cover = self._prepare_first_map_cover()
         self.graph = self.terrain.streets
         self.street_surface = None
         self._sea_warmup = None
@@ -161,6 +162,9 @@ class StreamApp:
             engine.on("startup")(lambda _: self._start_native_scene(desktop_feedback))
         engine.on("shutdown")(self.close)
         self._publish()
+
+    def _prepare_first_map_cover(self):
+        return None
 
     def _start_native_scene(self, feedback):
         from contravia.stream.coverage import CoverageProducer
@@ -868,6 +872,8 @@ class StreamApp:
             self._contact.close()
         if self._floor_worker is not None:
             self._floor_worker.close()
+        if self._first_map_cover is not None:
+            self._first_map_cover.close()
         self.terrain.close()
 
 
