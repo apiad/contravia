@@ -34,8 +34,12 @@ class BuildingStreamer(StreetStreamer):
             super().follow(None, x, z, height, view=view)
             return
         cut = {node for node in terrain.drawn() if node[0] <= MAX_LEVEL}
-        prefetch = tuple(node for node in terrain.street_prefetch if node[0] <= MAX_LEVEL)
-        self._follow(cut, prefetch, terrain.street_focus, True, x, z, height, view)
+        # Buildings do not gate terrain transitions. An unready terrain cut
+        # can otherwise keep several levels of speculative building meshes
+        # resident even though none of them can be published yet.
+        local = terrain.street_focus
+        prefetch = (local,) if local is not None and local[0] <= MAX_LEVEL else ()
+        self._follow(cut, prefetch, local, True, x, z, height, view)
 
 
 def contours(building, terrain):

@@ -6,7 +6,7 @@ from types import SimpleNamespace
 import numpy as np
 from shapely.geometry import Point, Polygon
 
-from contravia.stream.building_mesh import contours, mesh
+from contravia.stream.building_mesh import BuildingStreamer, contours, mesh
 
 
 def test_courtyard_and_slope_share_contours_at_a_seam():
@@ -169,3 +169,16 @@ def test_native_detail_keeps_roof_void_lod_and_contact(monkeypatch):
     spec = SimpleNamespace(size=(4.2, 1.5, 1.8), mass=1500, wheels=wheels)
     assert clear_position("", terrain, terrain, spec, 200, 92.1, 0) == (200, 92.1)
     assert clear_position("", terrain, terrain, spec, 200, 93.4, 0) != (200, 93.4)
+
+
+def test_building_stream_follows_terrain_cut_and_prefetches_only_player_tile():
+    from types import SimpleNamespace
+
+    calls = []
+    follower = SimpleNamespace(_follow=lambda *args: calls.append(args))
+    local = (0, 4, 8)
+    resident = (1, 2, 4)
+    terrain = SimpleNamespace(drawn=lambda: {resident, (3, 0, 1)}, street_focus=local,
+                              street_prefetch=(local, (0, 4, 9), (2, 1, 2)))
+    BuildingStreamer.follow(follower, terrain, 12, 34, 56, view='camera')
+    assert calls == [({resident}, (local,), local, True, 12, 34, 56, 'camera')]
