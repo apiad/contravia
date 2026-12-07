@@ -73,6 +73,8 @@ class NativeFreeDrive(FreeDriveApp):
             camera = mapview.MapCam(*self._position(at), MAP_TOP, 0.0)
         else:
             return None
+        if self._sea_warmup is not None:
+            self._sea_warmup.focus(camera.x, camera.z)
         street_map = self.street_map if self.layers.enabled(STREETS) else None
         return FirstMapCover(self.engine, self.terrain, camera, (self.engine.w, self.engine.h),
                              self.layers.enabled(COVER), self.street_surface if street_map is not None else None,
@@ -124,7 +126,7 @@ class NativeFreeDrive(FreeDriveApp):
                                     map_camera=(self.map.x, self.map.z, self.map.h, self.map.yaw))
         self._presenter._selection = (None, True)
         if self.map is not None and self._first_map_cover is not None:
-            self._first_map_cover.reveal(self.material)
+            self._first_map_cover.stage(self.material)
 
     def run(self):
         policy = _contravia_frame.frame_policy(driving=self._direct_screen is not None,
