@@ -452,3 +452,14 @@ def test_portal_deck_seam_covers_shared_edges_with_different_subdivision():
     assert set(seam[..., 1].ravel()) == {-5., -2.75, -2.25}
     normals = np.cross(seam[:, 1] - seam[:, 0], seam[:, 2] - seam[:, 0])
     assert (normals[:, 0] < 0).all()
+
+
+def test_portal_deck_seams_skip_internal_edges_on_stacked_decks():
+    class Portal:
+        def portal_junctions(self, bounds, level):
+            return [(shapely.box(*bounds), (), -8.)]
+
+    deck = np.array([[[0., -3., 0.], [0., -3., 4.], [2., -3., 4.]],
+                     [[0., -3., 4.], [0., -3., 0.], [-2., -3., 0.]]])
+    stacked = np.concatenate((deck, deck + [0., 8., 0.]))
+    assert not len(portal_deck_seams(Portal(), (-3, -1, 3, 5), 0, stacked))
