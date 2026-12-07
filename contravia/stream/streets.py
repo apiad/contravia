@@ -722,9 +722,9 @@ class StreetSurface(StreetContact):
         for shape in shapely.get_parts(footprint):
             if shape.geom_type != "Polygon" or shape.area == 0:
                 continue
-            triangles, colors = self._triangles(shape.bounds, 1)
+            triangles, colors = self._triangles(shape.bounds, 0)
             part = _portal_channels(triangles, colors, offset, upward=True)
-            seams = portal_deck_seams(self.structures, shape.bounds, 1, triangles)
+            seams = portal_deck_seams(self.structures, shape.bounds, 0, triangles)
             if len(seams):
                 channel = _portal_channels(seams, np.broadcast_to(CONCRETE_COLOR, (len(seams), 3)), offset)
                 part = {name: np.concatenate((values, channel[name])) for name, values in part.items()}
