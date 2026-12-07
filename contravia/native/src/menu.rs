@@ -54,19 +54,23 @@ impl MenuPage {
     }
 }
 
+type PlacementResponse = Option<(u64, Option<[f64; 2]>)>;
+
 #[pyclass(name = "MenuFeed", frozen)]
 pub(super) struct MenuFeed {
     page: Arc<Mutex<MenuPage>>,
     scene_ready: Arc<AtomicBool>,
+    placement: Arc<Mutex<PlacementResponse>>,
 }
 
 #[pymethods]
 impl MenuFeed {
     #[new]
-    fn new() -> Self {
+    pub(super) fn new() -> Self {
         Self {
             page: Arc::new(Mutex::new(MenuPage::default())),
             scene_ready: Arc::new(AtomicBool::new(true)),
+            placement: Arc::new(Mutex::new(None)),
         }
     }
 
@@ -110,6 +114,10 @@ impl MenuFeed {
         true
     }
 
+    pub(super) fn publish_placement(&self, serial: u64, position: Option<[f64; 2]>) {
+        *self.placement.lock().unwrap() = Some((serial, position));
+    }
+
     fn set_scene_ready(&self, ready: bool) {
         self.scene_ready.store(ready, Ordering::Release);
     }
@@ -118,6 +126,7 @@ impl MenuFeed {
 pub(super) struct MenuLane {
     feed: Arc<Mutex<MenuPage>>,
     scene_ready: Arc<AtomicBool>,
+    placement: Arc<Mutex<PlacementResponse>>,
     pub current: MenuPage,
 }
 
@@ -126,12 +135,19 @@ impl MenuLane {
         Self {
             feed: Arc::clone(&feed.page),
             scene_ready: Arc::clone(&feed.scene_ready),
+            placement: Arc::clone(&feed.placement),
             current: MenuPage::default(),
         }
     }
 
     pub(super) fn scene_ready(&self) -> bool {
         self.scene_ready.load(Ordering::Acquire)
+    }
+
+    pub(super) fn placement(&self, serial: u64) -> Option<Option<[f64; 2]>> {
+        let response = self.placement.try_lock().ok()?;
+        let (found, position) = (*response)?;
+        (found == serial).then_some(position)
     }
 
     pub(super) fn refresh(&mut self) -> bool {
