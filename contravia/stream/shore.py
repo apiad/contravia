@@ -55,7 +55,7 @@ class Coast:
         return shapely.union_all(tree.geometries.take(hit)) if len(hit) else None
 
 
-def surface(terrain, x0: float, z0: float, side: float, step: float = STEP):
+def surface(terrain, x0: float, z0: float, side: float, step: float = STEP, *, band_colors_only=False):
     """The node's shore field and dominant types, or None away from the waterline."""
     import shapely
 
@@ -144,8 +144,23 @@ def surface(terrain, x0: float, z0: float, side: float, step: float = STEP):
         out = out & (s <= 0)  # water over the sea has no plane under it: the grid draws it
         fade = rules.smooth(0.0, rules.RIVER_FADE, s)[..., None]
         deep = rules.SEA_COLOUR + np.subtract(rules.RIVER_COLOUR, rules.SEA_COLOUR) * fade
-    base = terrain.colour(x, z)
-    rgb = (rules.colours(d, base, rough, deep) * w[..., None]).sum(axis=-2)
+    if band_colors_only:
+        from scipy.ndimage import binary_dilation
+
+        # A visible fine face has at least one shore vertex. Its other vertices
+        # are at most one grid step away on either axis.
+        visible = binary_dilation(near[c, c], structure=np.ones((3, 3), dtype=bool))
+        row, col = np.nonzero(visible)
+        rgb = np.zeros((n + 1, n + 1, 3))
+        at = row + m, col + m
+        base = terrain.colour(x[at], z[at])
+        water_colour = deep if s is None else deep[at]
+        rgb[row, col] = (rules.colours(d[at], base, rough[at], water_colour)
+                         * w[at][..., None]).sum(axis=-2)
+    else:
+        base = terrain.colour(x, z)
+        rgb = (rules.colours(d, base, rough, deep) * w[..., None]).sum(axis=-2)
+        rgb = rgb[c, c]
     # the node's own window: the margin stays out of the mesh
     sz, sx = np.gradient(y, step)
     nrm = np.stack([-sx, np.ones_like(sx), -sz], axis=-1)
@@ -164,7 +179,7 @@ def surface(terrain, x0: float, z0: float, side: float, step: float = STEP):
         sign = np.where(tx*sx + tz*sz > 1e-4, -1.0, 1.0)
         flow = np.stack((tx[c, c] * sign[c, c], tz[c, c] * sign[c, c]), axis=-1).astype(np.float32)
     field = rules.Field(x0, z0, d[c, c], w[c, c], near[c, c].astype(float), y[c, c],
-                        nrm[c, c], rgb[c, c], out[c, c], None if s is None else s[c, c], step, side, flow)
+                        nrm[c, c], rgb, out[c, c], None if s is None else s[c, c], step, side, flow)
     return field, types[c, c]
 
 

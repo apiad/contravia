@@ -302,7 +302,7 @@ class Terrain:
         field = fine = None
         if mesh_level <= 1 and (nature or (cover and (self.coast is not None or self.water is not None))):
             shore_step = q / max(1, round(q / SHORE_STEP))
-            field = surface(self, x0, z0, side, step=shore_step)
+            field = surface(self, x0, z0, side, step=shore_step, band_colors_only=detail)
             if cover and field is not None:
                 shore_step = field[0].step
                 fine = band(self, x0, z0, side, field=field)
@@ -363,6 +363,9 @@ class Terrain:
                 channels, faces = cut_ground(opening, channels, faces, roofs=roofs - [x0, 0, z0])
                 positions, normals, colors, surf = (channels[k] for k in ("positions", "normals", "colors", "surfaces"))
                 weights = channels.get("weights")
+
+        if detail and cover:
+            structures.remember_portal_rim((level, a, b), (x0, z0, x0 + side, z0 + side), positions, faces)
 
         if block_floor is not None and not block_floor.is_empty:
             from contravia.stream.structures import cut_ground

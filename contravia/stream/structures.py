@@ -1,7 +1,9 @@
 """Build streamed structures from the same world-space stations as the road."""
 
+from collections import OrderedDict
 from dataclasses import dataclass
 from functools import lru_cache
+from threading import Lock
 
 import numpy as np
 import shapely
@@ -125,6 +127,25 @@ class Structures:
         self._portal_junction = lru_cache(maxsize=128)(self._portal_junction)
         self._near_tunnels = lru_cache(maxsize=64)(self._near_tunnels)
         self.portal_fallback = lru_cache(maxsize=64)(self.portal_fallback)
+        self._coarse_rims = OrderedDict()
+        self._coarse_rims_lock = Lock()
+
+    def remember_portal_rim(self, tile, bounds, positions, faces):
+        """Share the terrain's rim without retaining the terrain mesh."""
+        from contravia.stream.streets import _expand
+
+        opening = self.opening(_expand(bounds, 0.001), 1)
+        rim = _rim_edges(opening, bounds, positions, faces)
+        with self._coarse_rims_lock:
+            self._coarse_rims[tile] = rim
+            self._coarse_rims.move_to_end(tile)
+            if len(self._coarse_rims) > 32:
+                self._coarse_rims.popitem(last=False)
+
+    def coarse_portal_rim(self, tile):
+        with self._coarse_rims_lock:
+            return self._coarse_rims.get(tile)
+
 
     def profile(self, ref):
         from contravia.stream.streets import EPS, STEP
@@ -765,23 +786,38 @@ def _portal_rim(structures, bounds, level, tile):
     """Find the emitted terrain edges that define the actual opening rim."""
     from contravia.stream.streets import _expand
 
+    if tile[0] > 1:
+        rim = structures.coarse_portal_rim(tile)
+        if rim is not None:
+            return rim
     opening = structures.opening(_expand(bounds, 0.001), level)
     if opening.is_empty:
         return np.empty((0, 2, 3))
     ground = structures.surface.terrain.mesh(*tile, structures=structures)
     if ground is None:
         return np.empty((0, 2, 3))
+    return _rim_edges(opening, bounds, ground.positions, ground.indices)
+
+
+def _rim_edges(opening, bounds, positions, faces):
+    if opening.is_empty:
+        return np.empty((0, 2, 3))
     x, z = bounds[:2]
-    triangles = ground.positions[ground.indices.reshape(-1, 3)] + [x, 0, z]
+    triangles = positions[faces.reshape(-1, 3)] + [x, 0, z]
     normal = np.cross(triangles[:, 1] - triangles[:, 0], triangles[:, 2] - triangles[:, 0])
     edges = triangles[normal[:, 1] > 1e-8][:, [[0, 1], [1, 2], [2, 0]]].reshape(-1, 2, 3)
     plan = edges[..., [0, 2]]
     outline = opening.boundary
-    inside = ((plan >= np.asarray(bounds[:2]) - 0.0002) &
-              (plan <= np.asarray(bounds[2:]) + 0.0002)).all(axis=(1, 2))
-    on_rim = inside & (shapely.distance(shapely.points(plan), outline) < 0.0002).all(axis=1)
-    on_rim &= shapely.distance(shapely.points(plan.mean(axis=1)), outline) < 0.0002
-    return edges[on_rim & (plan[:, 0] != plan[:, 1]).any(axis=1)]
+    tolerance = 0.0002
+    limits = np.asarray(outline.bounds).reshape(2, 2)
+    limits[0] = np.maximum(limits[0], bounds[:2]) - tolerance
+    limits[1] = np.minimum(limits[1], bounds[2:]) + tolerance
+    candidates = ((plan >= limits[0]) & (plan <= limits[1])).all(axis=(1, 2))
+    candidates &= (plan[:, 0] != plan[:, 1]).any(axis=1)
+    edges, plan = edges[candidates], plan[candidates]
+    on_rim = (shapely.distance(shapely.points(plan), outline) < tolerance).all(axis=1)
+    edges, plan = edges[on_rim], plan[on_rim]
+    return edges[shapely.distance(shapely.points(plan.mean(axis=1)), outline) < tolerance]
 
 
 def _join_retaining_rim(walls, rim):
