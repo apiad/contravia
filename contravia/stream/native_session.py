@@ -11,9 +11,9 @@ from contravia.car import CarState
 from contravia.clock import parse_at
 from contravia.stream.contact import ResidentContact
 from contravia.stream.driving_hud import DRIVING_PAGE, DrivingHud
-from contravia.stream.entry import CONTACT_RADIUS, MAP_H, RECENTRE
+from contravia.stream.entry import CONTACT_RADIUS, MAP_H, MAP_TOP, RECENTRE
 from contravia.stream.free_drive import PAUSE_PAGE, FreeDriveApp
-from contravia.stream.layers import BUILDINGS
+from contravia.stream.layers import BUILDINGS, COVER, TERRAIN
 from contravia.stream.menu_paint import MAP_PAGE
 from contravia.stream.native_drive import NativeDrive
 from contravia.stream.native_menu import NativeMenuInput, NativeMenuPresenter
@@ -58,6 +58,23 @@ class NativeFreeDrive(FreeDriveApp):
         if self._direct_screen is not None:
             self.menu._first = None
             self.menu.show(None)
+
+    def _prepare_first_map_cover(self):
+        from contravia.stream.first_cover import FirstMapCover
+
+        if self._direct_screen is None or not self.layers.enabled(TERRAIN):
+            return None
+        at = self._requested_at
+        if self._direct_screen == "map":
+            centre = self._position(at) if at is not None else self.terrain.centre
+            height = MAP_H if self._direct_height is None else float(self._direct_height)
+            camera = mapview.MapCam(*centre, height, self._direct_yaw)
+        elif at is not None:
+            camera = mapview.MapCam(*self._position(at), MAP_TOP, 0.0)
+        else:
+            return None
+        return FirstMapCover(self.engine, self.terrain, camera, (self.engine.w, self.engine.h),
+                             self.layers.enabled(COVER))
 
     def _prepare_driving_hud(self, _=None):
         self._driving_hud = DrivingHud(self.engine, self._hud_feed, self.graph, self.hud,
@@ -104,6 +121,8 @@ class NativeFreeDrive(FreeDriveApp):
             self._menu_input.select(None, {}, drive=True,
                                     map_camera=(self.map.x, self.map.z, self.map.h, self.map.yaw))
         self._presenter._selection = (None, True)
+        if self.map is not None and self._first_map_cover is not None:
+            self._first_map_cover.reveal(self.material)
 
     def run(self):
         policy = _contravia_frame.frame_policy(driving=self._direct_screen is not None,

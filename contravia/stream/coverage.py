@@ -4,7 +4,7 @@ from queue import Empty, SimpleQueue
 from threading import Event, Thread
 
 from contravia.mapview import MapCam
-from contravia.stream.layers import NATURE
+from contravia.stream.layers import NATURE, TERRAIN
 
 
 class CoverageProducer:
@@ -43,6 +43,14 @@ class CoverageProducer:
             navigation.consume_native_action(self._feedback)
             view = None if application_view is None or application_view[0] != 3 else MapCam(*application_view[1][:4])
             navigation.update(view, viewport=(origin, size[1]))
+        cover = self._app._first_map_cover
+        if cover is not None and application_view is not None:
+            tag = application_view[0]
+            if not self._app.layers.enabled(TERRAIN) or (tag == 1 and cover.entered):
+                cover.release()
+            elif tag in (3, 4):
+                cover.reveal(self._app.material)
+                cover.retire_covered(self._app.streamer, self._app.street_streamer)
         if focus is None:
             return None, eye
         x, z, height, fov, far = focus
