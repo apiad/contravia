@@ -1,0 +1,33 @@
+{
+  "platform": "linux_x86_64",
+  "python_abi": "cp314t",
+  "wheels": {
+    "engine": {
+      "name": "manifold_gfx-0.11.0-cp314-cp314t-linux_x86_64.whl",
+      "sha256": "6f3a5b3e93bd18cbd046946bb30a520e813fbd35692be1a3b0011946c76b15b1",
+      "native_extension": {
+        "path": "manifoldx/_core_native.cpython-314t-x86_64-linux-gnu.so",
+        "sha256": "f50fea65a3644c4fd456df8f9e52b09e8620e13690909ce1183d92d16eb06e7e"
+      }
+    },
+    "game": {
+      "name": "contravia-0.1.0-cp314-cp314t-linux_x86_64.whl",
+      "sha256": "7e4723334db302529751dc79b6b9a75f59a492c7c57054f5c5d2098cff656de8",
+      "native_extension": {
+        "path": "contravia/_contravia_frame.cpython-314t-x86_64-linux-gnu.so",
+        "sha256": "402fca022212321f5818e264e733ccf3c4ce63de9bc4850d1d063abe9c5058a6"
+      }
+    }
+  },
+  "engine": {
+    "commit": "04eb51dab21c21f970d234dc632cfb05b3f8d496",
+    "pr": 422,
+    "cargo_lock_sha256": "4d31d16544b5cbcb10085355e53a520d643b524a081e7bb03979301475baaa1c"
+  },
+  "game": {
+    "commit": "6c86acfb4296adde60f98158e551a15b3fb5d970",
+    "pr": 217,
+    "cargo_lock_sha256": "b6d06dadcf2f5f22f68476384219b5615d2e1b52ff5f76ffadb5ca016211bcf1"
+  },
+  "pack_manifest_sha256": "dec5b6af8a6f115d1bf903e3c96fc7d546fa7fed55610db69fff58e2d88eaf4e"
+}
