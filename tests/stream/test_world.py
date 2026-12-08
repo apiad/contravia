@@ -1,5 +1,8 @@
 """The terrain answers heights and builds a node the streamer can draw."""
 
+from concurrent.futures import ThreadPoolExecutor
+from threading import Barrier
+
 import numpy as np
 import shapely
 
@@ -107,6 +110,28 @@ def test_overview_keeps_a_channel_narrower_than_its_sample_spacing(tmp_path):
             assert not shapely.intersects(triangles, shapely.LineString([(2305, 2190), (2305, 2460)])).any()
             assert shapely.covers(triangles, shapely.Point(2280, 2350)).any()
             assert shapely.covers(triangles, shapely.Point(2330, 2350)).any()
+    finally:
+        t.close()
+
+
+def test_coast_mesh_builders_do_not_share_prepared_geos_geometry(tmp_path):
+    coast.save(shapely.box(2200, 0, 8000, 8000), tmp_path / coast.NAME)
+    t = terrain(tmp_path)
+    together = Barrier(2)
+
+    def worker():
+        land = t._coast_for_worker()
+        together.wait(timeout=10)
+        for _ in range(8):
+            assert t.mesh(3, 3, 3) is not None
+        return land
+
+    try:
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            first = pool.submit(worker)
+            second = pool.submit(worker)
+            assert first.result() is not second.result()
+            assert first.result().equals(second.result())
     finally:
         t.close()
 

@@ -23,7 +23,7 @@ from __future__ import annotations
 import math
 from functools import cached_property
 from pathlib import Path
-from threading import Lock
+from threading import Lock, local
 
 import numpy as np
 import shapely
@@ -64,16 +64,26 @@ class Terrain:
         self.coast = Coast.load(folder / "shore.src")
         shoreline = folder / coastline.NAME
         land = coastline.load(shoreline) if shoreline.is_file() else None
-        self._atlas_land = None if land is None or land.is_empty else land
+        self._atlas_source = None
+        self._atlas_worker = local()
         from contravia.causeway import Causeways
         from contravia.water import Water
 
         self.water = Water.of(folder)
         self.causeways = Causeways.of(folder)
-        if self._atlas_land is not None:
+        if land is not None and not land.is_empty:
             if self.causeways is not None:
-                self._atlas_land = self._atlas_land.union(self.causeways.outline())
-            shapely.prepare(self._atlas_land)
+                land = land.union(self.causeways.outline())
+            self._atlas_source = shapely.to_wkb(land)
+
+    def _coast_for_worker(self):
+        """Keep GEOS's lazily prepared indexes private to each mesh builder."""
+        land = getattr(self._atlas_worker, "land", None)
+        if land is None and self._atlas_source is not None:
+            land = shapely.from_wkb(self._atlas_source)
+            shapely.prepare(land)
+            self._atlas_worker.land = land
+        return land
 
     @cached_property
     def streets(self):
@@ -243,14 +253,14 @@ class Terrain:
         None when every triangle of it is under the sea: the streamer keeps the square as an empty cell."""
         x0, z0, side = self.node_box(level, a, b)
         water = None
-        mapped_coast = level >= 2 and self._atlas_land is not None
-        if mapped_coast:
+        land = self._coast_for_worker() if level >= 2 else None
+        if land is not None:
             edge = APRON + 0.001
             extent = shapely.box(x0 - edge, z0 - edge, x0 + side + edge, z0 + side + edge)
-            if not self._atlas_land.intersects(extent):
+            if not land.intersects(extent):
                 return None
-            if not self._atlas_land.covers(extent):
-                water = shapely.transform(extent.difference(self._atlas_land), lambda xy: xy - [x0, z0])
+            if not land.covers(extent):
+                water = shapely.transform(extent.difference(land), lambda xy: xy - [x0, z0])
         detail = structures is not None and structures.portal_fallback(level, a, b) is not None
         mesh_level = 1 if detail else level
         detail_scale = min(4, 1 << (level - mesh_level))
@@ -284,7 +294,7 @@ class Terrain:
             classes = self.store.classes(level_of_mip, r0, c0, r1, c1)
             codes = _nearest(classes, v - r0, u - c0)
             minors = _nearest(self.store.minority(level_of_mip, r0, c0, r1, c1), v - r0, u - c0)
-        if mapped_coast and mesh_level >= 2:
+        if land is not None and mesh_level >= 2:
             # The polygon supplies the coastline. Coarse height averages can put low banks below sea level.
             np.maximum(heights, SEA + 0.05, out=heights)
         # The apron: the outer ring drops, so a level's seam has no vertical gap to see through.
