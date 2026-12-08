@@ -84,9 +84,16 @@ class NativeFreeDrive(FreeDriveApp):
     def _prepare_first_map_cover(self):
         from contravia.stream.first_cover import FirstMapCover
 
-        if self._direct_screen is None or not self.layers.enabled(TERRAIN):
+        if not self.layers.enabled(TERRAIN):
             return None
         at = self._requested_at
+        if self._direct_screen is None:
+            # Cover the city around the first driving position while its local cut expands on M.
+            if self.terrain._atlas_source is None:
+                return None
+            camera = mapview.MapCam(*self._position(at), 7000.0, 0.0)
+            return FirstMapCover(self.engine, self.terrain, camera, (self.engine.w, self.engine.h),
+                                 self.layers.enabled(COVER), self.street_surface, None, map_only=True)
         if self._direct_screen == "map":
             centre = self._position(at) if at is not None else self.terrain.centre
             height = MAP_H if self._direct_height is None else float(self._direct_height)
