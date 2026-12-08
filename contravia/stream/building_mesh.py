@@ -9,8 +9,11 @@ import shapely
 from manifoldx.streaming import MeshData
 from shapely.geometry import Polygon
 
+from contravia.landmarks import capitolio
+from contravia.mesh import MeshBuilder, signed_area
 from contravia.rules import detail, facades
 from contravia.stream.quadtree import StreetStreamer
+from contravia.terrain import seat
 
 MAX_LEVEL = 2
 
@@ -56,12 +59,37 @@ def contours(building, terrain):
             yield ring, bottom, base, top
 
 
+def _capitolio_rings(building):
+    return tuple(np.asarray(polygon[0][:-1]) * (1, -1) + building.origin for polygon in building.polygons)
+
+
+def _capitolio_model(building, terrain, builder):
+    footprint = max(_capitolio_rings(building), key=lambda ring: abs(signed_area(ring)))
+    capitolio.add_model(builder, footprint, seat(footprint, terrain))
+
+
+def capitolio_bounds(folder, terrain, x, z):
+    """Use the streamed landmark's own geometry for its collectible camera box."""
+    from contravia.stream.building_store import BuildingStore
+
+    with BuildingStore.discover(folder) as store:
+        records = store.around((x - 120, z - 120, x + 120, z + 120))
+    for building in records:
+        if building.id == capitolio.FOOTPRINT_ID:
+            builder = MeshBuilder()
+            mark = builder.mark()
+            _capitolio_model(building, terrain, builder)
+            return builder.bounds_since(mark)
+    return None
+
+
 def mesh(records, terrain, level, a, b):
     """Give each whole record one owner at each visible level, including across seams."""
     size = terrain.cell * (1 << level)
     x0, z0 = (terrain.origin[0] * terrain.cell, terrain.origin[1] * terrain.cell)
     offset = np.array([x0 + a * size, z0 + b * size])
     positions, colours, planned = [], [], []
+    landmarks = MeshBuilder()
 
     def add(xz, y, colour):
         local = xz - offset
@@ -71,6 +99,9 @@ def mesh(records, terrain, level, a, b):
     for building in records:
         x, z = building.origin
         if (floor((x - x0) / size), floor((z - z0) / size)) != (a, b):
+            continue
+        if building.id == capitolio.FOOTPRINT_ID:
+            _capitolio_model(building, terrain, landmarks)
             continue
         rings = iter(contours(building, terrain))
         if building.facade is not None:
@@ -110,10 +141,16 @@ def mesh(records, terrain, level, a, b):
         raw_vertices, raw_indices = facade_vertices(planned)
         data = np.frombuffer(raw_vertices, dtype="<f4").reshape(-1, 9)
         index = np.frombuffer(raw_indices, dtype="<u4")
-        indices.append(index + len(vertices[0]) if vertices else index)
+        indices.append(index + sum(map(len, vertices)))
         vertices.append(data[:, :3])
         normals.append(data[:, 3:6])
         colors.append(data[:, 6:])
+    model = landmarks.to_meshdata(*offset)
+    if len(model.positions):
+        indices.append(model.indices + sum(map(len, vertices)))
+        vertices.append(model.positions)
+        normals.append(model.normals)
+        colors.append(model.colors)
     if not vertices:
         return None
     return MeshData(positions=np.concatenate(vertices), normals=np.concatenate(normals), colors=np.concatenate(colors),
@@ -171,8 +208,15 @@ def tile_obstacles(folder, terrain, bounds):
         records = store.around(bounds)
     obstacles = []
     for building in records:
-        plan = building.facade or {}
-        rings = tuple(contours(building, terrain))
+        if building.id == capitolio.FOOTPRINT_ID:
+            plan = {}
+            footprint = max(_capitolio_rings(building), key=lambda ring: abs(signed_area(ring)))
+            foot = seat(footprint, terrain)
+            ring = np.vstack((footprint, footprint[0]))
+            rings = ((ring, np.full(len(ring), foot), foot, foot + capitolio.WALL_HEIGHT),)
+        else:
+            plan = building.facade or {}
+            rings = tuple(contours(building, terrain))
         spans = tuple(chain.from_iterable(plan.get("sides", ()))) if plan.get("portal") else (None,) * len(rings)
         for (ring, bottom, base, roof), sides in zip(rings, spans, strict=True):
             a, b = ring[:-1], ring[1:]

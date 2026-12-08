@@ -266,9 +266,10 @@ class StreamApp:
         if level < MIN_LEVEL:
             return self.street_surface.mesh(level, a, b)
         coarse = self.street_map.mesh(level, a, b, style=style)
-        if style:
+        structures = getattr(self.street_surface, "structures", None)
+        if style or structures is None:
             return coarse
-        footprint = self.street_surface.structures.portal_fallback(level, a, b)
+        footprint = structures.portal_fallback(level, a, b)
         if footprint is None:
             return coarse
         return self.street_surface.portal_mesh(level, a, b, coarse, footprint)

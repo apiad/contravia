@@ -1,14 +1,18 @@
 """Run the packed game screens and asynchronous preparation around the native desktop policy."""
 
-from math import atan2, pi, radians
+from concurrent.futures import ThreadPoolExecutor
+from math import atan2, hypot, pi, radians
 from threading import Event, Thread
 from time import perf_counter
 
 from manifoldx import _core_native
 
-from contravia import _contravia_frame, curtain, mapview, ui
+from contravia import _contravia_frame, collect, curtain, mapview, ui
 from contravia.car import CarState
 from contravia.clock import parse_at
+from contravia.menu import _hints
+from contravia.stream import photography
+from contravia.stream.building_mesh import capitolio_bounds
 from contravia.stream.contact import ResidentContact
 from contravia.stream.driving_hud import DRIVING_PAGE, DrivingHud
 from contravia.stream.entry import CONTACT_RADIUS, MAP_H, MAP_TOP, RECENTRE
@@ -22,6 +26,12 @@ LOADING_PAGE = 5
 MAP_VIEW = 3
 PAUSE_VIEW = 2
 PREPARE_TELEPORT = 6
+MAP_PLACE = 7
+MAP_FILTER = 8
+AIM_PHOTO = 9
+CANCEL_PHOTO = 10
+PHOTO_PREVIEW_PAGE = 6
+PHOTO_CAPTURE_PAGE = 7
 
 
 class NativeFreeDrive(FreeDriveApp):
@@ -37,6 +47,11 @@ class NativeFreeDrive(FreeDriveApp):
         self._direct_started = False
         feedback = _core_native._DesktopFeedback()
         super().__init__(engine, data, at=at, layers=layers, desktop_feedback=feedback)
+        capitolio = self.places.by_id(collect.MODELLED["Capitolio"])
+        bounds = capitolio_bounds(self.data, self.terrain, capitolio.x, capitolio.z)
+        if bounds is not None:
+            self.places = self.places.with_meshes({"Capitolio": bounds})
+            self.hud.set_places(self.places, lambda pid: self.album.has(pid))
         self._feedback = feedback
         self._vehicle_feed = _core_native._DesktopVehicleFeed()
         self._menu_input = NativeMenuInput(_contravia_frame.MenuFeed(), feedback, self.menu.press, self._start_at)
@@ -55,6 +70,10 @@ class NativeFreeDrive(FreeDriveApp):
         self._stop = Event()
         self._producer = None
         self._failure = None
+        self._photo_place = None
+        self._selected_place_id = None
+        self._photo_job = None
+        self._photo_writer = ThreadPoolExecutor(max_workers=1, thread_name_prefix="stream-photo")
         if self._direct_screen is not None:
             self.menu._first = None
             self.menu.show(None)
@@ -83,13 +102,18 @@ class NativeFreeDrive(FreeDriveApp):
     def _prepare_driving_hud(self, _=None):
         self._driving_hud = DrivingHud(self.engine, self._hud_feed, self.graph, self.hud,
                                       self._minimap_name, self._minimap_caption,
-                                      native=(self._feedback, self.spec, self.clock, self.navigation))
+                                      native=(self._feedback, self.spec, self.clock, self.navigation),
+                                      map_feed=self._menu_input.feed)
         runtime = self.engine._gui_runtime
         for page in (PAUSE_PAGE, MAP_PAGE):
             runtime.prepare_page(page, [])
         self._presenter._pages.update(pause=PAUSE_PAGE, map=MAP_PAGE)
         self._loading.paint(1.0, *self._size)
         runtime.prepare_page(LOADING_PAGE, self._loading.panels)
+        hints = _hints(self._size[0] * ui.DESIGN_H / self._size[1],
+                       [("ESPACIO", "Tomar foto"), ("ESC", "Volver")])
+        runtime.prepare_page(PHOTO_PREVIEW_PAGE, [hints])
+        runtime.prepare_page(PHOTO_CAPTURE_PAGE, [])
         self._presenter.publish(self._size)
         if self._direct_screen is not None and not self._direct_started:
             self._direct_started = True
@@ -129,11 +153,27 @@ class NativeFreeDrive(FreeDriveApp):
             self._first_map_cover.entered = True
             self._first_map_cover.stage(self.material)
 
+    def _map_ground(self):
+        terrain = self.terrain
+        store = terrain.store
+        for level in range(store.nlevels):
+            rows, cols = store.dims(level)
+            if rows * cols <= 1_048_576:
+                raw = store.window(level, 0, 0, rows, cols)
+                self._map_elevation = level, raw.astype("float32") * 0.1
+                return (terrain.ox, terrain.oz), terrain.step * (1 << level), (rows, cols), raw.astype("<i2", copy=False).tobytes()
+        raise ValueError("packed terrain has no bounded level for map projection")
+
+    def _cartographic_height(self, x, z):
+        level, heights = self._map_elevation
+        return self.terrain._sample(level, x, z, resident=(0, 0, heights)).clip(min=0)
+
     def run(self):
         policy = _contravia_frame.frame_policy(driving=self._direct_screen is not None,
                                               pages=(DRIVING_PAGE, PAUSE_PAGE, 0, 0),
                                               menu=self._menu_input.feed, map_page=MAP_PAGE,
-                                              prepare_teleport=self.building_streamer is not None)
+                                              prepare_teleport=self.building_streamer is not None,
+                                              map_ground=self._map_ground())
         self.engine.run_native(policy, vehicle_feed=self._vehicle_feed, feedback=self._feedback,
                                gui_feed=self._hud_feed, recenter=RECENTRE)
         if self._failure is not None:
@@ -281,6 +321,8 @@ class NativeFreeDrive(FreeDriveApp):
             return
         mode, projection = view
         if mode == MAP_VIEW:
+            if self.menu.current == "card":
+                return
             if self.menu.current != "map":
                 # The native policy already owns this camera; showing the screen must not start a Python flight.
                 self.map = mapview.MapCam(*projection[:4])
@@ -292,6 +334,80 @@ class NativeFreeDrive(FreeDriveApp):
         elif self.menu.current == "map" and mode == 1:
             self.menu.resume() if self.in_drive else self.menu.to_menu()
 
+    def _aim_photo(self):
+        if self._photo_place is not None or self._photo_job is not None or abs(self.car.speed) > 3.0:
+            return
+        x, z = self.car.x, self.car.z
+        eye = (x, self.car.y + collect.EYE_HEIGHT, z)
+        routed = None if self.navigation is None else self.navigation.destination_id
+        selected = routed or self._selected_place_id
+        places = sorted(self.places.near(x, z, collect.REACH_MAX),
+                        key=lambda place: (place.id != selected, place.id not in collect.MODELLED.values(),
+                                           hypot(place.x - x, place.z - z)))
+        aspect = self._size[0] / self._size[1]
+        for place in places:
+            if not collect.in_reach(place, x, z) or self.album.has(place.id):
+                continue
+            ground = place.base if place.base is not None else float(self.terrain.height(place.x, place.z))
+            corners = collect.corners(place, ground)
+            target = (place.x, ground + place.h / 2, place.z)
+            zoom = collect.start_zoom(eye, target, corners, aspect)
+            if collect.framing(eye, target, corners, zoom, aspect).verdict != "good":
+                continue
+            if self._menu_input.feed.set_photo_target((*target, collect.fov_for(zoom))):
+                self._photo_place = place
+                self.clock.pause()
+                return
+        self.hud.note("Acércate a un lugar y detén el carro para fotografiarlo")
+
+    def _map_and_photo_actions(self):
+        action = self._feedback.pending_action()
+        if action is None:
+            return
+        serial, kind, data = action
+        if kind == MAP_FILTER:
+            self.show_places = not self.show_places
+        elif kind == MAP_PLACE:
+            width = self._size[0] * ui.DESIGN_H / self._size[1]
+            mark = self.map_mark(width, mapview.MapCam(*data))
+            if mark is not None and len(mark.ids) == 1:
+                self._selected_place_id = mark.ids[0]
+                self.menu.view_card(self.places.by_id(self._selected_place_id))
+        elif kind == AIM_PHOTO:
+            self._aim_photo()
+        elif kind == CANCEL_PHOTO:
+            self._menu_input.feed.set_photo_target(None)
+            self._photo_place = None
+            self.clock.resume()
+        else:
+            return
+        self._feedback.acknowledge_action(serial)
+
+    def _advance_photo(self):
+        result = self._feedback.take_capture()
+        if result is not None:
+            _, _, _, image, error = result
+            place = self._photo_place
+            if place is not None:
+                self._menu_input.feed.set_photo_target(None)
+                if error is not None or image is None:
+                    self._photo_place = None
+                    self.clock.resume()
+                    self.hud.note("La cámara no pudo guardar la foto")
+                else:
+                    self._photo_job = self._photo_writer.submit(
+                        photography.save, self.album.provinces, place.id, self.clock.now().strftime("%H:%M"), image)
+        if self._photo_job is not None and self._photo_job.done():
+            job, self._photo_job = self._photo_job, None
+            place, self._photo_place = self._photo_place, None
+            try:
+                self.album = job.result()
+            except OSError:
+                self.clock.resume()
+                self.hud.note("No se pudo guardar la foto en el álbum")
+            else:
+                self.menu.view_card(place, back=None)
+
     def _serve(self):
         last = perf_counter()
         try:
@@ -301,6 +417,8 @@ class NativeFreeDrive(FreeDriveApp):
                 self._prepare_teleport()
                 self._read_motion()
                 self._read_view()
+                self._map_and_photo_actions()
+                self._advance_photo()
                 self._advance_start()
                 self._advance_rig()
                 if self._coverage._failure is not None:
@@ -329,6 +447,7 @@ class NativeFreeDrive(FreeDriveApp):
         self._stop.set()
         if self._producer is not None:
             self._producer.join()
+        self._photo_writer.shutdown(wait=True, cancel_futures=False)
         if self._active is not None:
             self._active.close()
             self._active = None

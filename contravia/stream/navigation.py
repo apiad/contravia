@@ -1,7 +1,7 @@
 """Run requests off the frame thread and draw the accepted route on the map."""
 
 from concurrent.futures import ThreadPoolExecutor
-from threading import Event, Thread
+from threading import Event, RLock, Thread
 
 import numpy as np
 
@@ -23,6 +23,9 @@ class Navigation:
         self.worker = ThreadPoolExecutor(max_workers=1, thread_name_prefix="street-route")
         self.job = self.cancelled = self.points = self.destination = self.drawn = None
         self.status = "idle"
+        self.destination_id = None
+        self._revision = 0
+        self._jobs_lock = RLock()
         self._line_thread = None
         self._line_request = (None, None)
         graphics = getattr(engine, "_graphics", None)
@@ -48,20 +51,23 @@ class Navigation:
     def _route(self, start, destination, cancelled):
         return self.router.route(start, destination, cancelled.is_set, height=self._height)
 
-    def request(self, start, destination):
-        self.clear()
-        self.destination, self.status = destination, "searching"
-        self.cancelled = Event()
-        self.job = self.worker.submit(self._route, start, destination, self.cancelled)
+    def request(self, start, destination, destination_id=None):
+        with self._jobs_lock:
+            self.clear()
+            self.destination, self.status = destination, "searching"
+            self.destination_id = destination_id
+            self.cancelled = Event()
+            self.job = self._revision, self.worker.submit(self._route, start, destination, self.cancelled)
 
-    def consume_native_action(self, feedback):
+    def consume_native_action(self, feedback, select=None):
         """Consume a policy request from the asynchronous scene producer."""
         action = feedback.pending_action()
         if action is None:
             return
         serial, kind, (x, z, target_x, target_z) = action
         if kind == REQUEST_ROUTE:
-            self.request((x, z), (target_x, target_z))
+            destination, ident = ((target_x, target_z), None) if select is None else select(target_x, target_z)
+            self.request((x, z), destination, ident)
         elif kind == REMOVE_ROUTE:
             self.clear()
         else:
@@ -69,13 +75,18 @@ class Navigation:
         feedback.acknowledge_action(serial)
 
     def update(self, map_cam, *, viewport=None):
-        if self.job is not None and self.job.done():
-            job, self.job = self.job, None
-            try:
-                self.points = job.result()
-                self.status = "ready" if self.points is not None else "unreachable"
-            except SearchLimit:
-                self.status = "search limit"
+        with self._jobs_lock:
+            self._update(map_cam, viewport)
+
+    def _update(self, map_cam, viewport):
+        if self.job is not None and self.job[1].done():
+            (revision, job), self.job = self.job, None
+            if revision == self._revision:
+                try:
+                    self.points = job.result()
+                    self.status = "ready" if self.points is not None else "unreachable"
+                except SearchLimit:
+                    self.status = "search limit"
         if map_cam is None or self.points is None:
             self.hide()
             return
@@ -147,16 +158,18 @@ class Navigation:
             self.drawn = None
 
     def clear(self):
-        if self.job is not None:
-            self.cancelled.set()
-            self.job.cancel()
-        self.job = self.cancelled = self.points = self.destination = None
-        self.status = "idle"
-        self.hide()
+        with self._jobs_lock:
+            self._revision += 1
+            if self.job is not None:
+                self.cancelled.set()
+                self.job[1].cancel()
+            self.job = self.cancelled = self.points = self.destination = self.destination_id = None
+            self.status = "idle"
+            self.hide()
 
     def state(self):
         return {"status": self.status, "destination": self.destination,
-                "segments": 0 if self.points is None else len(self.points) - 1,
+                "destination_id": self.destination_id, "segments": 0 if self.points is None else len(self.points) - 1,
                 "visible": self.drawn is not None}
 
     def close(self):

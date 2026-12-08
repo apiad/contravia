@@ -1,13 +1,14 @@
 """Connect the player menus to the packed island and its single driving session."""
 
 import math
+from dataclasses import replace
 from random import Random
 from time import perf_counter
 from typing import ClassVar
 
 import numpy as np
 
-from contravia import album, collect, curtain, flight, mapview, ui
+from contravia import album, collect, curtain, flight, mapview, placemarks, ui
 from contravia.camera import chase
 from contravia.clock import Clock, parse_at
 from contravia.hud import MARGIN, MINIMAP_SHOWN, Hud
@@ -26,20 +27,17 @@ from contravia.menu import (
 )
 from contravia.rules import handling
 from contravia.settings import FreeDrive, Options
-from contravia.stream.driving_hud import DRIVING_PAGE, DrivingHud, refresh as refresh_hud
+from contravia.stream.driving_hud import DRIVING_PAGE, DrivingHud
+from contravia.stream.driving_hud import refresh as refresh_hud
 from contravia.stream.entry import CAPITOLIO, FAR_DRIVE, MAP_TOP, StreamApp
 from contravia.stream.menu_paint import MAIN_PAGE, MAP_PAGE, MapPage, MenuPainter
 from contravia.stream.native_drive import NativeDrive
 from contravia.stream.street_display import EMPTY_MAP, StreetDisplay, visible_labels
 
-
 PAUSE_PAGE = 2
 
 
 class StreamMain(MainScreen):
-    def items(self):
-        return [item for item in super().items() if item[0] != "Álbum"]
-
     def tick(self, dt):
         if self.menu._menu_painter is None:
             super().tick(dt)
@@ -56,7 +54,8 @@ class StreamPause(PauseScreen):
         route = [("Quitar ruta", "", lambda: (m.game.gps_clear(), m.resume()))] if m.game.destination else []
         return [("Seguir", "", m.resume), ("Mapa", "", lambda: m.show("map")), *route,
                 ("Cambiar vehículo", "", lambda: m.show("garage")),
-                ("Opciones", "", lambda: m.show("options")), ("Menú principal", "", m.to_menu)]
+                ("Álbum", "", lambda: m.show("album")), ("Opciones", "", lambda: m.show("options")),
+                ("Menú principal", "", m.to_menu)]
 
 
 class StreamSetup(FreeScreen):
@@ -81,6 +80,11 @@ class StreamMap(Screen):
             panel = Panel([text], anchor="top-left", offset=(-2000, -2000),
                           style_overrides={"padding": "1 5", "bg": ui.alpha(ui.INK, 0.88)})
             labels.append((panel, text))
+        places = []
+        for _ in range(24):
+            icon = Image(placemarks.icon("lugar", False), style_overrides={"width": 24})
+            panel = Panel([icon], anchor="top-left", offset=(-2000, -2000), style_overrides=CLEAR)
+            places.append((panel, icon))
         arrow = Image(ui.arrow(22), style_overrides={"width": 22})
         marker = Panel([arrow], anchor="top-left", offset=(-2000, -2000), style_overrides=CLEAR)
         cross = Panel([], anchor="center", style_overrides={**CLEAR, "width": 22, "height": 22,
@@ -91,9 +95,10 @@ class StreamMap(Screen):
         keys = [("RUEDA", "Zoom"), ("ARRASTRAR", "Mover"), ("Q E", "Girar")]
         if self.menu.game.in_drive and self.menu.game.navigation is not None:
             keys.append(("ENTER", "Trazar ruta"))
-        hints = _hints(width, [*keys, ("T", "Teletransportarse"), ("ESC", "Volver")])
-        self.panels = [*(p for p, _ in labels), marker, cross, status, hints]
-        self.map_page = MapPage(width, self.panels, labels, arrow, marker, notice, status)
+        hints = _hints(width, [*keys, ("F", "Ver ficha"), ("TAB", "Lugares"),
+                               ("T", "Teletransportarse"), ("ESC", "Volver")])
+        self.panels = [*(p for p, _ in labels), *(p for p, _ in places), marker, cross, status, hints]
+        self.map_page = MapPage(width, self.panels, labels, arrow, marker, notice, status, places)
         self.menu.game.open_map()
 
     def key(self, key):
@@ -104,7 +109,15 @@ class StreamMap(Screen):
                 self.menu.to_menu()
         elif key == "enter":
             g = self.menu.game
-            g.gps_to(g.map.x, g.map.z)
+            mark = g.map_mark(self.map_page.width, g.map)
+            g.gps_to(*(mark.at if mark is not None and len(mark.ids) == 1 else (g.map.x, g.map.z)))
+        elif key == "f":
+            g = self.menu.game
+            mark = g.map_mark(self.map_page.width, g.map)
+            if mark is not None and len(mark.ids) == 1:
+                self.menu.view_card(g.places.by_id(mark.ids[0]))
+        elif key == "tab":
+            self.menu.game.show_places = not self.menu.game.show_places
 
     def tick(self, dt):
         game = self.menu.game
@@ -112,16 +125,19 @@ class StreamMap(Screen):
         if camera is None:
             return
         status = game.route_status or ("Elige un destino" if game.navigation and game.in_drive else "Mapa de Cuba")
-        car = (game.car.x, game.car.z, game.car.yaw) if game.in_drive else None
+        car = (game.car.x, game.car.z, game.car.yaw) if game.in_drive and not self.menu.hosted else None
         painter = self.menu._menu_painter
         if painter is None:
-            self.map_page.paint(camera, status, car, game.map_labels(self.map_page.width, camera))
+            width = self.map_page.width
+            marks = game.map_places(width, camera)
+            mark = placemarks.under_cross(marks, width, ui.DESIGN_H)
+            self.map_page.paint(camera, mark.label if mark else status, car, game.map_labels(width, camera), marks)
             return
         if not self.menu._map_declared:
             self.menu.engine._gui_runtime.prepare_page(MAP_PAGE, self.panels)
             self.menu._map_declared = True
         viewport = self.menu.engine.w, self.menu.engine.h
-        painter.map(self.map_page, viewport, camera, status, car, game.map_labels)
+        painter.map(self.map_page, viewport, camera, status, car, game.map_labels, game.map_places)
 
 
 class StreamMenu(Menu):
@@ -177,6 +193,19 @@ class StreamMenu(Menu):
                                       (self.engine.w, self.engine.h)):
             return
         self._pause_view = view
+
+    def view_card(self, place, back="map"):
+        if place.id == collect.MODELLED["Capitolio"]:
+            place = replace(place, text=(
+                "Desde el Paseo del Prado se ven la escalinata y la cúpula del Capitolio. "
+                "El edificio abrió en 1929 y alberga la Asamblea Nacional del Poder Popular. "
+                "Fuente histórica: guía oficial de La Habana, Cuba Travel. "
+                "Huella: colaboradores de OpenStreetMap (relación 12639209, ODbL). "
+                "Modelo: Contravía."
+            ))
+        else:
+            place = replace(place, text=f"{place.municipio}, {place.province}. Ubicación: colaboradores de OpenStreetMap.")
+        super().view_card(place, back)
 
     def open_place(self):
         # The packed world has no legacy province to open.
@@ -237,7 +266,9 @@ class FreeDriveApp(StreamApp):
         self.overlay_on = False
         self.hud = Hud(engine, minimap_image=EMPTY_MAP)
         self.places = collect.Places.load()
-        self.hud.set_places(self.places, album.Album.load({p.id: p.province for p in self.places}).has)
+        self.album = album.Album.load({p.id: p.province for p in self.places})
+        self.show_places = True
+        self.hud.set_places(self.places, lambda pid: self.album.has(pid))
         engine.on("startup")(self._place_minimap_caption)
         free = FreeDrive.from_flags(at=(0.0, 0.0) if at is None else self._position(at))
         self.menu = StreamMenu(engine, self, free, Options.load(), register_update=False,
@@ -546,6 +577,26 @@ class FreeDriveApp(StreamApp):
             session, name = self._driving_hud.result
             if session == self._session:
                 self.area = name
+
+    def map_places(self, width, camera):
+        if not self.show_places or camera is None:
+            return []
+        elevation = getattr(self, "_cartographic_height", None)
+        marks = placemarks.on_map(self.places, self.album.has, camera, width, ui.DESIGN_H,
+                                  elevation=elevation, provinces=camera.h >= 120_000)
+        modelled = collect.MODELLED.values()
+        return sorted(marks, key=lambda mark: (not any(pid in modelled for pid in mark.ids),
+                                               not mark.got, -len(mark.ids), mark.label))
+
+    def map_mark(self, width, camera):
+        return placemarks.under_cross(self.map_places(width, camera), width, ui.DESIGN_H)
+
+    def map_destination(self, camera, size, x, z):
+        width = size[0] * ui.DESIGN_H / size[1]
+        mark = self.map_mark(width, replace(camera, x=x, z=z))
+        if mark is not None and len(mark.ids) == 1:
+            return mark.at, mark.ids[0]
+        return (x, z), None
 
     def map_labels(self, width, cam=None):
         cam = self.map if cam is None else cam

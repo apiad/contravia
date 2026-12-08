@@ -40,8 +40,10 @@ class CoverageProducer:
         self._observed, eye, target, size, origin, focus, application_view = sample
         navigation = self._app.navigation
         if navigation is not None:
-            navigation.consume_native_action(self._feedback)
             view = None if application_view is None or application_view[0] != 3 else MapCam(*application_view[1][:4])
+            resolver = getattr(self._app, "map_destination", None)
+            select = None if view is None or resolver is None else lambda x, z: resolver(view, size, x, z)
+            navigation.consume_native_action(self._feedback, select)
             navigation.update(view, viewport=(origin, size[1]))
         cover = self._app._first_map_cover
         if cover is not None and application_view is not None:

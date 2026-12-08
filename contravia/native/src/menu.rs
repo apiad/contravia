@@ -6,6 +6,7 @@ use std::sync::{Arc, Mutex};
 use manifoldx_sdk::FrameInput;
 use pyo3::prelude::*;
 
+use crate::cartography::{Stroke, MAX_STROKES};
 use crate::{BRAKE, HANDBRAKE, LEFT, PAUSE, RIGHT, THROTTLE, TURN_LEFT, TURN_RIGHT};
 
 const ENTER: u64 = 1 << 15;
@@ -54,6 +55,14 @@ impl MenuPage {
     }
 }
 
+#[derive(Default)]
+pub(super) struct MapInk {
+    pub roads: Vec<Stroke>,
+    pub route: Vec<Stroke>,
+}
+
+type PhotoTarget = Option<[f64; 4]>;
+
 type PlacementResponse = Option<(u64, Option<[f64; 2]>)>;
 
 #[pyclass(name = "MenuFeed", frozen)]
@@ -61,6 +70,8 @@ pub(super) struct MenuFeed {
     page: Arc<Mutex<MenuPage>>,
     scene_ready: Arc<AtomicBool>,
     placement: Arc<Mutex<PlacementResponse>>,
+    photo: Arc<Mutex<PhotoTarget>>,
+    ink: Arc<Mutex<Option<Arc<MapInk>>>>,
 }
 
 #[pymethods]
@@ -71,6 +82,8 @@ impl MenuFeed {
             page: Arc::new(Mutex::new(MenuPage::default())),
             scene_ready: Arc::new(AtomicBool::new(true)),
             placement: Arc::new(Mutex::new(None)),
+            photo: Arc::new(Mutex::new(None)),
+            ink: Arc::new(Mutex::new(None)),
         }
     }
 
@@ -118,6 +131,30 @@ impl MenuFeed {
         *self.placement.lock().unwrap() = Some((serial, position));
     }
 
+    fn publish_minimap(&self, visible: bool, roads: Vec<Stroke>, route: Vec<Stroke>) -> bool {
+        if roads.len() > MAX_STROKES
+            || route.len() > MAX_STROKES
+            || roads
+                .iter()
+                .chain(&route)
+                .flatten()
+                .any(|value| !value.is_finite())
+        {
+            return false;
+        }
+        *self.ink.lock().unwrap() = visible.then(|| Arc::new(MapInk { roads, route }));
+        true
+    }
+
+    fn set_photo_target(&self, photo: PhotoTarget) -> bool {
+        if photo.is_some_and(|p| !p.iter().all(|v| v.is_finite()) || !(5.0..=90.0).contains(&p[3]))
+        {
+            return false;
+        }
+        *self.photo.lock().unwrap() = photo;
+        true
+    }
+
     fn set_scene_ready(&self, ready: bool) {
         self.scene_ready.store(ready, Ordering::Release);
     }
@@ -127,7 +164,11 @@ pub(super) struct MenuLane {
     feed: Arc<Mutex<MenuPage>>,
     scene_ready: Arc<AtomicBool>,
     placement: Arc<Mutex<PlacementResponse>>,
+    photo: Arc<Mutex<PhotoTarget>>,
+    ink: Arc<Mutex<Option<Arc<MapInk>>>>,
     pub current: MenuPage,
+    pub photo_target: PhotoTarget,
+    pub map_ink: Option<Arc<MapInk>>,
 }
 
 impl MenuLane {
@@ -136,7 +177,11 @@ impl MenuLane {
             feed: Arc::clone(&feed.page),
             scene_ready: Arc::clone(&feed.scene_ready),
             placement: Arc::clone(&feed.placement),
+            photo: Arc::clone(&feed.photo),
+            ink: Arc::clone(&feed.ink),
             current: MenuPage::default(),
+            photo_target: None,
+            map_ink: None,
         }
     }
 
@@ -148,6 +193,19 @@ impl MenuLane {
         let response = self.placement.try_lock().ok()?;
         let (found, position) = (*response)?;
         (found == serial).then_some(position)
+    }
+
+    pub(super) fn refresh_ink(&mut self) {
+        if let Ok(ink) = self.ink.try_lock() {
+            self.map_ink = ink.clone();
+        }
+    }
+
+    pub(super) fn refresh_photo(&mut self) -> PhotoTarget {
+        if let Ok(photo) = self.photo.try_lock() {
+            self.photo_target = *photo;
+        }
+        self.photo_target
     }
 
     pub(super) fn refresh(&mut self) -> bool {

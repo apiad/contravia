@@ -3,6 +3,7 @@
 import math
 from concurrent.futures import ThreadPoolExecutor
 from functools import lru_cache
+from itertools import pairwise
 from threading import Lock
 
 import numpy as np
@@ -145,6 +146,34 @@ class StreetDisplay:
         reach = height * MINIMAP_SPAN * 1.6
         visible = [r for r in roads if np.any(np.max(np.abs(r[2] - point), axis=1) < reach)]
         return name, minimap_svg(visible, point, heading, height, route, destination)
+
+    def driving_geometry(self, x, z, yaw, route):
+        """Prepare bounded world-space strokes for the frame policy's moving minimap."""
+        import shapely
+
+        side = 256
+        roads = self.roads(math.floor(x / side), math.floor(z / side), side)
+        point = np.array([x, z])
+        heading = np.array([math.cos(yaw), math.sin(yaw)])
+        name = road_name(roads, point, heading)
+        nearby = []
+        for _, width, points in roads:
+            distance = np.min(np.max(np.abs(points - point), axis=1))
+            nearby.append((distance, width, points))
+        strokes = []
+        for _, width, points in sorted(nearby, key=lambda row: (row[0] // 90, -row[1], row[0])):
+            simplified = shapely.get_coordinates(shapely.simplify(shapely.LineString(points), 1.4))
+            priority = 2 if width >= 8.0 else 1
+            strokes.extend((*a, *b, priority) for a, b in pairwise(simplified))
+            if len(strokes) >= 1800:
+                break
+        navigation = []
+        if route is not None and len(route) > 1:
+            path = shapely.get_coordinates(shapely.simplify(shapely.LineString(route), 1.7))
+            near = np.max(np.abs(path - point), axis=1) < 850
+            for i in np.flatnonzero(near[:-1] | near[1:])[:1800]:
+                navigation.append((*path[i], *path[i + 1], 0))
+        return name, strokes[:1800], navigation
 
     def anchors(self, a, b, side):
         """Cache several label anchors on long roads so their names survive zooming in."""

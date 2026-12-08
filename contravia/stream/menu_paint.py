@@ -4,7 +4,7 @@ import math
 from dataclasses import dataclass
 from threading import Event, Thread
 
-from contravia import ui
+from contravia import placemarks, ui
 from contravia.stream.street_display import map_pixel
 
 MAIN_PAGE = 3
@@ -20,8 +20,9 @@ class MapPage:
     marker: object
     notice: object
     status: object
+    places: list
 
-    def paint(self, cam, status, car, names):
+    def paint(self, cam, status, car, names, marks):
         if self.notice.text != status:
             self.notice.text = status
             ui.refit(self.status)
@@ -38,9 +39,35 @@ class MapPage:
                 arrow = ui.arrow(22, angle)
                 if self.arrow.svg != arrow:
                     self.arrow.svg = arrow
+        occupied = []
+        headings = []
+        for mark in marks:
+            if any(abs(mark.x - x) < 32 and abs(mark.y - y) < 30 for x, y in occupied):
+                continue
+            panel, icon = self.places[len(occupied)]
+            svg = placemarks.icon(mark.kind, mark.got, 24)
+            if icon.svg != svg:
+                icon.svg = svg
+            panel.offset = (round(mark.x - 12), round(mark.y - 12))
+            occupied.append((mark.x, mark.y))
+            if cam.h >= 950 or len(mark.ids) == 1:
+                px, py = round(mark.x + 14), round(mark.y - 9)
+                span = 8 * len(mark.label)
+                if (30 <= px and px + span < self.width - 22 and 62 <= py <= ui.DESIGN_H - 66
+                        and not any(abs(py - y) < 24 and px < x + end and x < px + span
+                                    for _, x, y, end in headings)):
+                    headings.append((mark.label, px, py, span))
+            if len(occupied) == len(self.places):
+                break
+        for panel, _ in self.places[len(occupied):]:
+            panel.offset = (-2000, -2000)
+        preferred = [(name, x, y) for name, x, y, _ in headings]
+        preferred.extend((name, x, y) for name, x, y in names
+                         if not any(abs(y - py) < 24 and x < px + span and px < x + 8 * len(name)
+                                    for _, px, py, span in headings))
         for i, (panel, text) in enumerate(self.labels):
-            if i < len(names):
-                name, x, y = names[i]
+            if i < len(preferred):
+                name, x, y = preferred[i]
                 if text.text != name:
                     text.text = name
                     ui.refit(panel)
@@ -63,8 +90,8 @@ class MenuPainter:
     def main(self, backdrop, foreground, viewport, elapsed):
         self._submit(MAIN_PAGE, backdrop, viewport, (foreground, elapsed))
 
-    def map(self, view, viewport, camera, status, car, map_labels):
-        self._submit(MAP_PAGE, view, viewport, (camera, status, car, map_labels))
+    def map(self, view, viewport, camera, status, car, map_labels, map_places):
+        self._submit(MAP_PAGE, view, viewport, (camera, status, car, map_labels, map_places))
 
     def _submit(self, page, view, viewport, payload):
         if self.failure is not None:
@@ -93,8 +120,10 @@ class MenuPainter:
                     elapsed = now
                     fragments = self._runtime.page_fragment(view.panels, viewport), foreground
                 else:
-                    camera, status, car, map_labels = payload
-                    view.paint(camera, status, car, map_labels(view.width, camera))
+                    camera, status, car, map_labels, map_places = payload
+                    marks = map_places(view.width, camera)
+                    mark = placemarks.under_cross(marks, view.width, ui.DESIGN_H)
+                    view.paint(camera, mark.label if mark else status, car, map_labels(view.width, camera), marks)
                     fragments = (self._runtime.page_fragment(view.panels, viewport),)
                 previous = view
                 current = self.request
