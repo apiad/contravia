@@ -434,3 +434,132 @@ def test_packed_public_bus_route_checks_posted_height(junction):
         assert all(row[2] != outgoing for row in moves)
     finally:
         graph.close()
+
+
+class RouteFeed:
+    """A bounded map feed that records every route it was asked to draw."""
+
+    def __init__(self):
+        self.routes = []
+
+    def publish_route(self, points):
+        self.routes.append(points)
+        return True
+
+
+def _navigation(junction):
+    from types import SimpleNamespace
+
+    from manifoldx.lines import Lines
+
+    from contravia.stream.navigation import Navigation
+    from contravia.stream.world import Terrain
+
+    terrain = Terrain(junction / "island.ctr")
+    engine = SimpleNamespace(origin=(0.0, 0.0), h=360, lines=Lines(), _desktop_ran=False)
+    gps = Navigation(engine, terrain, terrain.streets, ElevatedSurface(terrain, terrain.streets))
+    feed = RouteFeed()
+    gps.map_feed = feed
+    return gps, feed, terrain
+
+
+def _settle(gps, timeout=5.0):
+    deadline = monotonic() + timeout
+    while monotonic() < deadline:
+        gps.update(None)
+        if gps.job is None:
+            return
+        sleep(0.01)
+    raise AssertionError(f'route job did not settle: {gps.state()}')
+
+
+def test_navigation_keeps_a_same_target_route_and_clears_a_changed_one(junction):
+    from threading import Event
+
+    gps, feed, terrain = _navigation(junction)
+    start, accepted, changed = (1150, 1300), (1450, 1300), (1300, 1450)
+    entered, release = Event(), Event()
+
+    def route(from_point, to_point, cancelled):
+        entered.set()
+        release.wait(5)
+        return np.array([[accepted[0], 11.0, accepted[1]], [1400.0, 11.0, accepted[1]]], float)
+
+    gps._route = route
+    try:
+        gps.request(start, accepted, 'P')
+        assert entered.wait(2)
+        release.set()
+        _settle(gps)
+        assert gps.status == 'ready' and gps.points is not None
+        kept = gps.points
+
+        entered.clear()
+        release.clear()
+        gps.request(start, accepted, 'P')
+        assert gps.status == 'searching'
+        assert gps.points is kept, 'a recalculation for the same target must keep its accepted line'
+
+        gps.request(start, changed, None)
+        assert gps.points is None, 'a changed target must drop an incompatible line at once'
+        assert feed.routes[-1] == [], 'the changed target must clear the drawn line even while searching'
+        gps.clear()
+        assert gps.status == 'idle' and gps.points is None
+    finally:
+        release.set()
+        gps.close()
+        terrain.close()
+
+
+def test_navigation_ignores_a_zero_length_route_instead_of_failing(junction):
+    gps, feed, terrain = _navigation(junction)
+    gps._route = lambda *_: np.array([[1150.0, 11.0, 1300.0]], float)
+    try:
+        gps.request((1150, 1300), (1150, 1300), None)
+        _settle(gps)
+        assert gps.points is None
+        assert gps.status == 'ready'
+        assert gps.state()['segments'] == 0
+        assert feed.routes[-1] == []
+    finally:
+        gps.close()
+        terrain.close()
+
+
+def test_navigation_discards_an_outdated_worker_result(junction):
+    from threading import Event
+
+    gps, _, terrain = _navigation(junction)
+    start, first, second = (1150, 1300), (1450, 1300), (1300, 1450)
+    first_entered, second_entered = Event(), Event()
+    release_first, release_second = Event(), Event()
+
+    def route(from_point, to_point, cancelled):
+        if to_point == first:
+            first_entered.set()
+            release_first.wait(5)
+            return np.array([[first[0], 11.0, first[1]], [first[0] + 1, 11.0, first[1]]], float)
+        second_entered.set()
+        release_second.wait(5)
+        return np.array([[second[0], 11.0, second[1]], [second[0] + 1, 11.0, second[1]]], float)
+
+    gps._route = route
+    try:
+        gps.request(start, first, None)
+        assert first_entered.wait(2)
+        gps.request(start, second, None)
+        assert gps.points is None
+        release_first.set()
+        assert second_entered.wait(2)
+        release_second.set()
+        _settle(gps)
+        assert gps.status == 'ready'
+        np.testing.assert_allclose(gps.points[0], [second[0], 11.0, second[1]])
+        assert gps.destination == second
+        assert not any(row[0] == first[0] and row[2] == first[1] for row in gps.points), \
+            'the outdated worker result must never become the drawn route'
+    finally:
+        release_first.set()
+        release_second.set()
+        gps.close()
+        terrain.close()
