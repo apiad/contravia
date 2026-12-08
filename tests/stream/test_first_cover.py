@@ -1,7 +1,30 @@
 from types import SimpleNamespace
 
+import numpy as np
+from manifoldx.streaming import MeshData
+
+from contravia.rules.ground import SEA, WATER_Y
+from contravia.stream import first_cover
 from contravia.stream.first_cover import FirstMapCover
 from contravia.stream.sea import SeaStream
+
+
+def test_map_cover_keeps_coast_faces_below_detail(monkeypatch):
+    node = (7, 11, 2)
+    mesh = MeshData(
+        np.array([[0., 8., 2.], [3., 9., 4.], [5., 7., 6.]]),
+        np.array([[0., 1., 0.]] * 3), np.ones((3, 3)), np.array([0, 1, 2]),
+    )
+    monkeypatch.setattr(first_cover, "_tiles", lambda *_: [node])
+    monkeypatch.setattr(first_cover, "metres_per_pixel", lambda *_: 1.0)
+    terrain = SimpleNamespace(mesh=lambda *_, **_options: mesh)
+
+    ((_, ground),) = first_cover._build(terrain, None, (1920, 1080), True, None, None, map_only=True)[node]
+
+    np.testing.assert_array_equal(ground["positions"][:, (0, 2)], mesh.positions[:, (0, 2)])
+    np.testing.assert_array_equal(ground["indices"], mesh.indices)
+    assert np.all((WATER_Y < ground["positions"][:, 1]) & (ground["positions"][:, 1] < SEA))
+    np.testing.assert_array_equal(mesh.positions[:, 1], [8., 9., 7.])
 
 
 def test_first_cover_publishes_the_aperture_and_geometry_together():

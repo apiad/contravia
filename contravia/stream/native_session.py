@@ -83,18 +83,20 @@ class NativeFreeDrive(FreeDriveApp):
 
     def _prepare_first_map_cover(self):
         from contravia.stream.first_cover import FirstMapCover
+        from contravia.stream.street_map import map_style
 
         if not self.layers.enabled(TERRAIN):
             return None
         at = self._requested_at
-        if self._direct_screen is None:
+        normal_play = self._direct_screen is None
+        has_coast = self.terrain._atlas_source is not None
+        size = self.engine.w, self.engine.h
+        if normal_play:
             # Cover the city around the first driving position while its local cut expands on M.
-            if self.terrain._atlas_source is None:
+            if not has_coast:
                 return None
             camera = mapview.MapCam(*self._position(at), 7000.0, 0.0)
-            return FirstMapCover(self.engine, self.terrain, camera, (self.engine.w, self.engine.h),
-                                 self.layers.enabled(COVER), self.street_surface, None, map_only=True)
-        if self._direct_screen == "map":
+        elif self._direct_screen == "map":
             centre = self._position(at) if at is not None else self.terrain.centre
             height = MAP_H if self._direct_height is None else float(self._direct_height)
             camera = mapview.MapCam(*centre, height, self._direct_yaw)
@@ -102,12 +104,17 @@ class NativeFreeDrive(FreeDriveApp):
             camera = mapview.MapCam(*self._position(at), MAP_TOP, 0.0)
         else:
             return None
+        if normal_play or (has_coast and self._direct_screen == "map"
+                           and map_style(mapview.metres_per_pixel(camera, size[1])) == 0):
+            # At physical street widths, publish ground while the detailed cut and road ribbons build.
+            coarse = mapview.MapCam(camera.x, camera.z, 7000.0, camera.yaw)
+            return FirstMapCover(self.engine, self.terrain, coarse, size, self.layers.enabled(COVER),
+                                 self.street_surface, None, map_only=True)
         if self._sea_warmup is not None:
             self._sea_warmup.focus(camera.x, camera.z)
         street_map = self.street_map if self.layers.enabled(STREETS) else None
-        return FirstMapCover(self.engine, self.terrain, camera, (self.engine.w, self.engine.h),
-                             self.layers.enabled(COVER), self.street_surface if street_map is not None else None,
-                             street_map)
+        return FirstMapCover(self.engine, self.terrain, camera, size, self.layers.enabled(COVER),
+                             self.street_surface if street_map is not None else None, street_map)
 
     def _prepare_driving_hud(self, _=None):
         self._driving_hud = DrivingHud(self.engine, self._hud_feed, self.graph, self.hud,
