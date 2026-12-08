@@ -1241,10 +1241,10 @@ def _cut_apron(opening, face, roofs, roof_polys, roof_tree):
     return _triangle_weights(np.broadcast_to(chart, coords.shape), coords)
 
 
-def cut_ground(opening, channels, faces, *, roofs=None, floor_color=None):
+def cut_ground(opening, channels, faces, *, roofs=None, floor_color=None, floor_surface=0):
     """Cut terrain openings or paint a grade-matched block floor."""
     if floor_color is not None:
-        return _paint_ground_floor(opening, channels, faces, floor_color)
+        return _paint_ground_floor(opening, channels, faces, floor_color, floor_surface)
     from contravia.stream.streets import _parts
 
     faces = faces.reshape(-1, 3)
@@ -1297,7 +1297,7 @@ def cut_ground(opening, channels, faces, *, roofs=None, floor_color=None):
     return result, np.concatenate((faces[keep], np.arange(offset, offset + len(source) * 3).reshape(-1, 3)))
 
 
-def _paint_ground_floor(opening, channels, faces, floor_color):
+def _paint_ground_floor(opening, channels, faces, floor_color, floor_surface=0):
     """Paint the inside of a block without changing the grade of the terrain."""
     from manifoldx.resources import SURFACE_WATER
 
@@ -1340,7 +1340,9 @@ def _paint_ground_floor(opening, channels, faces, floor_color):
             extra = (weights @ sampled).reshape(-1, values.shape[1])
         if key == "colors":
             extra[painted] = floor_color
-        elif key in ("surfaces", "weights"):
+        elif key == "surfaces":
+            extra[painted] = floor_surface
+        elif key == "weights":
             extra[painted] = 0
         result[key] = np.concatenate((values, extra.astype(values.dtype)))
     return result, np.concatenate((faces[keep], np.arange(offset, offset + coords.size // 2).reshape(-1, 3)))

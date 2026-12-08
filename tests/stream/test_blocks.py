@@ -236,12 +236,16 @@ def test_native_floor_builder_passes_the_footprint_to_the_terrain():
     app = StreamApp.__new__(StreamApp)
     footprint = shapely.box(1, 2, 10, 20)
     structures = object()
-    app.street_surface = SimpleNamespace(block_floor=Mock(return_value=footprint), structures=structures)
+    app.street_surface = SimpleNamespace(block_floor=Mock(return_value=footprint),
+                                         floor_style=Mock(return_value=((0.40, 0.38, 0.34), 9)),
+                                         structures=structures)
     app.terrain = SimpleNamespace(mesh=Mock())
     app.layers = Layers()
     app.scatter_clear = None
 
     assert app._floor_node(0, 3, 5) is app.terrain.mesh.return_value
     app.street_surface.block_floor.assert_called_once_with(0, 3, 5)
+    app.street_surface.floor_style.assert_called_once_with(0, 3, 5)
     app.terrain.mesh.assert_called_once_with(0, 3, 5, cover=True, nature=True, scatter_clear=None,
-                                            structures=structures, block_floor=footprint)
+                                            structures=structures, block_floor=footprint,
+                                            floor_color=(0.40, 0.38, 0.34), floor_surface=9)

@@ -357,15 +357,16 @@ class StreamApp:
     def _floor_node(self, level, a, b):
         floor = self.street_surface.block_floor(level, a, b)
         if not floor.is_empty:
-            return self._node(level, a, b, floor=floor)
+            color, surface = self.street_surface.floor_style(level, a, b)
+            return self._node(level, a, b, floor=floor, floor_color=color, floor_surface=surface)
         return None
 
-    def _node(self, level: int, a: int, b: int, *, floor=None):
+    def _node(self, level: int, a: int, b: int, *, floor=None, floor_color=None, floor_surface: int = 0):
         """A node's mesh: the cover's tones and materials only while that layer is on."""
         return self.terrain.mesh(level, a, b, cover=self.layers.enabled(COVER),
                                  nature=self.layers.enabled(NATURE), scatter_clear=self.scatter_clear,
                                  structures=getattr(self.street_surface, "structures", None),
-                                 block_floor=floor)
+                                 block_floor=floor, floor_color=floor_color, floor_surface=floor_surface)
 
 
     def _show_sea(self, opening=None) -> None:

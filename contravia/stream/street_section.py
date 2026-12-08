@@ -6,6 +6,7 @@ ASPHALT = (0.105, 0.111, 0.117)
 GRAVEL = (0.26, 0.22, 0.16)
 PAVEMENT = (0.40, 0.38, 0.34)
 KERB = (0.48, 0.46, 0.42)
+FLOOR = (0.44, 0.41, 0.36)  # a block floor before it is known to be dense enough to pave
 MEDIAN = (0.19, 0.24, 0.11)
 WHITE = (0.76, 0.75, 0.67)
 YELLOW = (0.78, 0.53, 0.12)
