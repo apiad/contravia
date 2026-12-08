@@ -58,10 +58,9 @@ impl MenuPage {
 #[derive(Default)]
 pub(super) struct MapInk {
     pub roads: Vec<Stroke>,
-    pub route: Vec<Stroke>,
 }
 
-type PhotoTarget = Option<[f64; 4]>;
+type PhotoTarget = Option<([f64; 4], [[f64; 3]; 8])>;
 
 type PlacementResponse = Option<(u64, Option<[f64; 2]>)>;
 
@@ -72,6 +71,7 @@ pub(super) struct MenuFeed {
     placement: Arc<Mutex<PlacementResponse>>,
     photo: Arc<Mutex<PhotoTarget>>,
     ink: Arc<Mutex<Option<Arc<MapInk>>>>,
+    route: Arc<Mutex<Arc<[[f64; 3]]>>>,
 }
 
 #[pymethods]
@@ -84,6 +84,7 @@ impl MenuFeed {
             placement: Arc::new(Mutex::new(None)),
             photo: Arc::new(Mutex::new(None)),
             ink: Arc::new(Mutex::new(None)),
+            route: Arc::new(Mutex::new(Arc::from([]))),
         }
     }
 
@@ -131,24 +132,30 @@ impl MenuFeed {
         *self.placement.lock().unwrap() = Some((serial, position));
     }
 
-    fn publish_minimap(&self, visible: bool, roads: Vec<Stroke>, route: Vec<Stroke>) -> bool {
-        if roads.len() > MAX_STROKES
-            || route.len() > MAX_STROKES
-            || roads
-                .iter()
-                .chain(&route)
-                .flatten()
-                .any(|value| !value.is_finite())
+    fn publish_minimap(&self, visible: bool, roads: Vec<Stroke>) -> bool {
+        if roads.len() > MAX_STROKES || roads.iter().flatten().any(|value| !value.is_finite()) {
+            return false;
+        }
+        *self.ink.lock().unwrap() = visible.then(|| Arc::new(MapInk { roads }));
+        true
+    }
+
+    fn publish_route(&self, points: Vec<[f64; 3]>) -> bool {
+        if points.len() > MAX_STROKES + 1 || points.iter().flatten().any(|value| !value.is_finite())
         {
             return false;
         }
-        *self.ink.lock().unwrap() = visible.then(|| Arc::new(MapInk { roads, route }));
+        *self.route.lock().unwrap() = points.into();
         true
     }
 
     fn set_photo_target(&self, photo: PhotoTarget) -> bool {
-        if photo.is_some_and(|p| !p.iter().all(|v| v.is_finite()) || !(5.0..=90.0).contains(&p[3]))
-        {
+        if photo.is_some_and(|(p, bounds)| {
+            !p.iter()
+                .chain(bounds.iter().flatten())
+                .all(|v| v.is_finite())
+                || !(5.0..=90.0).contains(&p[3])
+        }) {
             return false;
         }
         *self.photo.lock().unwrap() = photo;
@@ -166,9 +173,11 @@ pub(super) struct MenuLane {
     placement: Arc<Mutex<PlacementResponse>>,
     photo: Arc<Mutex<PhotoTarget>>,
     ink: Arc<Mutex<Option<Arc<MapInk>>>>,
+    route: Arc<Mutex<Arc<[[f64; 3]]>>>,
     pub current: MenuPage,
     pub photo_target: PhotoTarget,
     pub map_ink: Option<Arc<MapInk>>,
+    pub route_points: Arc<[[f64; 3]]>,
 }
 
 impl MenuLane {
@@ -179,9 +188,11 @@ impl MenuLane {
             placement: Arc::clone(&feed.placement),
             photo: Arc::clone(&feed.photo),
             ink: Arc::clone(&feed.ink),
+            route: Arc::clone(&feed.route),
             current: MenuPage::default(),
             photo_target: None,
             map_ink: None,
+            route_points: Arc::from([]),
         }
     }
 
@@ -198,6 +209,9 @@ impl MenuLane {
     pub(super) fn refresh_ink(&mut self) {
         if let Ok(ink) = self.ink.try_lock() {
             self.map_ink = ink.clone();
+        }
+        if let Ok(route) = self.route.try_lock() {
+            self.route_points = route.clone();
         }
     }
 

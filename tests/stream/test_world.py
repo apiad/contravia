@@ -94,6 +94,23 @@ def test_coarse_terrain_respects_mapped_water_even_if_the_mip_is_elevated(tmp_pa
         t.close()
 
 
+def test_overview_keeps_a_channel_narrower_than_its_sample_spacing(tmp_path):
+    channel = shapely.box(2302, 0, 2308, 8000)
+    coast.save(shapely.box(0, 0, 8000, 8000).difference(channel), tmp_path / coast.NAME)
+    t = terrain(tmp_path)
+    try:
+        for level, a, b in ((2, 6, 6), (3, 3, 3), (4, 1, 1)):
+            ground = t.mesh(level, a, b)
+            x, z, _ = t.node_box(level, a, b)
+            plan = ground.positions[ground.indices.reshape(-1, 3)][..., [0, 2]] + [x, z]
+            triangles = shapely.polygons(plan)
+            assert not shapely.intersects(triangles, shapely.LineString([(2305, 2190), (2305, 2460)])).any()
+            assert shapely.covers(triangles, shapely.Point(2280, 2350)).any()
+            assert shapely.covers(triangles, shapely.Point(2330, 2350)).any()
+    finally:
+        t.close()
+
+
 def test_the_tree_exists_inside_the_island_and_not_outside(tmp_path):
     t = terrain(tmp_path)
     try:

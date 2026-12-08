@@ -1,7 +1,7 @@
 """Run the packed game screens and asynchronous preparation around the native desktop policy."""
 
 from concurrent.futures import ThreadPoolExecutor
-from math import atan2, hypot, pi, radians
+from math import atan2, pi, radians
 from threading import Event, Thread
 from time import perf_counter
 
@@ -32,6 +32,7 @@ AIM_PHOTO = 9
 CANCEL_PHOTO = 10
 PHOTO_PREVIEW_PAGE = 6
 PHOTO_CAPTURE_PAGE = 7
+PHOTO_REFRAME_PAGE = 8
 
 
 class NativeFreeDrive(FreeDriveApp):
@@ -55,6 +56,8 @@ class NativeFreeDrive(FreeDriveApp):
         self._feedback = feedback
         self._vehicle_feed = _core_native._DesktopVehicleFeed()
         self._menu_input = NativeMenuInput(_contravia_frame.MenuFeed(), feedback, self.menu.press, self._start_at)
+        if self.navigation is not None:
+            self.navigation.map_feed = self._menu_input.feed
         self._presenter = NativeMenuPresenter(self.menu, self._hud_feed, self._menu_input, map_page=MAP_PAGE)
         self._size = engine.w, engine.h
         engine.gui.design_height = ui.DESIGN_H
@@ -103,7 +106,7 @@ class NativeFreeDrive(FreeDriveApp):
         self._driving_hud = DrivingHud(self.engine, self._hud_feed, self.graph, self.hud,
                                       self._minimap_name, self._minimap_caption,
                                       native=(self._feedback, self.spec, self.clock, self.navigation),
-                                      map_feed=self._menu_input.feed)
+                                      map_feed=self._menu_input.feed, photo=self._photo_opportunity)
         runtime = self.engine._gui_runtime
         for page in (PAUSE_PAGE, MAP_PAGE):
             runtime.prepare_page(page, [])
@@ -111,9 +114,12 @@ class NativeFreeDrive(FreeDriveApp):
         self._loading.paint(1.0, *self._size)
         runtime.prepare_page(LOADING_PAGE, self._loading.panels)
         hints = _hints(self._size[0] * ui.DESIGN_H / self._size[1],
-                       [("ESPACIO", "Tomar foto"), ("ESC", "Volver")])
+                       [("ARRASTRAR", "Encuadrar"), ("RUEDA", "Zoom"), ("ESPACIO", "Tomar foto"), ("ESC", "Volver")])
         runtime.prepare_page(PHOTO_PREVIEW_PAGE, [hints])
         runtime.prepare_page(PHOTO_CAPTURE_PAGE, [])
+        reframe = _hints(self._size[0] * ui.DESIGN_H / self._size[1],
+                         [("ARRASTRAR", "Encuadra el lugar"), ("RUEDA", "Zoom"), ("ESC", "Volver")])
+        runtime.prepare_page(PHOTO_REFRAME_PAGE, [reframe])
         self._presenter.publish(self._size)
         if self._direct_screen is not None and not self._direct_started:
             self._direct_started = True
@@ -334,31 +340,22 @@ class NativeFreeDrive(FreeDriveApp):
         elif self.menu.current == "map" and mode == 1:
             self.menu.resume() if self.in_drive else self.menu.to_menu()
 
-    def _aim_photo(self):
-        if self._photo_place is not None or self._photo_job is not None or abs(self.car.speed) > 3.0:
-            return
-        x, z = self.car.x, self.car.z
-        eye = (x, self.car.y + collect.EYE_HEIGHT, z)
+    def _photo_opportunity(self, car, aspect):
         routed = None if self.navigation is None else self.navigation.destination_id
-        selected = routed or self._selected_place_id
-        places = sorted(self.places.near(x, z, collect.REACH_MAX),
-                        key=lambda place: (place.id != selected, place.id not in collect.MODELLED.values(),
-                                           hypot(place.x - x, place.z - z)))
-        aspect = self._size[0] / self._size[1]
-        for place in places:
-            if not collect.in_reach(place, x, z) or self.album.has(place.id):
-                continue
-            ground = place.base if place.base is not None else float(self.terrain.height(place.x, place.z))
-            corners = collect.corners(place, ground)
-            target = (place.x, ground + place.h / 2, place.z)
-            zoom = collect.start_zoom(eye, target, corners, aspect)
-            if collect.framing(eye, target, corners, zoom, aspect).verdict != "good":
-                continue
-            if self._menu_input.feed.set_photo_target((*target, collect.fov_for(zoom))):
+        return photography.opportunity(self.places, self.album, self.terrain, car, aspect,
+                                       routed or self._selected_place_id, buildings=self.layers.enabled(BUILDINGS))
+
+    def _aim_photo(self):
+        if self._photo_place is not None or self._photo_job is not None:
+            return
+        available = self._photo_opportunity(self.car, self._size[0] / self._size[1])
+        if available is not None:
+            place, target, fov, corners = available
+            if self._menu_input.feed.set_photo_target(((*target, fov), corners.tolist())):
                 self._photo_place = place
                 self.clock.pause()
                 return
-        self.hud.note("Acércate a un lugar y detén el carro para fotografiarlo")
+        self.hud.note("Detén el carro donde puedas encuadrar el lugar")
 
     def _map_and_photo_actions(self):
         action = self._feedback.pending_action()

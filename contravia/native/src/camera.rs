@@ -29,6 +29,15 @@ impl Pose {
     }
 
     pub(super) fn pixel(self, point: [f64; 3], [width, height]: [u32; 2]) -> Option<[f64; 2]> {
+        let pixel = self.project(point, [width, height])?;
+        (pixel[0] >= 0.0
+            && pixel[0] <= f64::from(width)
+            && pixel[1] >= 0.0
+            && pixel[1] <= f64::from(height))
+        .then_some(pixel)
+    }
+
+    fn project(self, point: [f64; 3], [width, height]: [u32; 2]) -> Option<[f64; 2]> {
         let (_, pitch, heading) = self.parts();
         let (fs, fc) = heading.sin_cos();
         let (ps, pc) = pitch.sin_cos();
@@ -43,11 +52,34 @@ impl Pose {
             f64::from(width) / 2.0 + (dz * fc - dx * fs) * scale,
             f64::from(height) / 2.0 - (ahead * ps + dy * pc) * scale,
         ];
-        (pixel[0] >= 0.0
-            && pixel[0] <= f64::from(width)
-            && pixel[1] >= 0.0
-            && pixel[1] <= f64::from(height))
-        .then_some(pixel)
+        Some(pixel)
+    }
+
+    pub(super) fn screen_segment(
+        self,
+        a: [f64; 3],
+        b: [f64; 3],
+        vertical: f64,
+        size: [u32; 2],
+    ) -> Option<([f64; 2], [f64; 2])> {
+        let project = |[x, z, y]: [f64; 3]| self.project([x, y * vertical, z], size);
+        let (a, b) = (project(a)?, project(b)?);
+        let (mut lo, mut hi): (f64, f64) = (0.0, 1.0);
+        let delta = [b[0] - a[0], b[1] - a[1]];
+        for i in 0..2 {
+            if delta[i] == 0.0 {
+                if !(0.0..=f64::from(size[i])).contains(&a[i]) {
+                    return None;
+                }
+            } else {
+                let t0 = -a[i] / delta[i];
+                let t1 = (f64::from(size[i]) - a[i]) / delta[i];
+                lo = lo.max(t0.min(t1));
+                hi = hi.min(t0.max(t1));
+            }
+        }
+        let at = |t| [a[0] + t * delta[0], a[1] + t * delta[1]];
+        (hi >= lo).then(|| (at(lo), at(hi)))
     }
 
     pub(super) fn orbit(x: f64, y: f64, z: f64, yaw: f64, pitch: f64, radius: f64) -> Self {
@@ -88,6 +120,86 @@ impl Pose {
         output.near = 0.1;
         output.far = far as f32;
         output.vertical_scale = stretch as f32;
+    }
+}
+
+pub(super) struct PhotoView {
+    eye: [f64; 3],
+    yaw: f64,
+    pitch: f64,
+    zoom: f64,
+}
+
+impl PhotoView {
+    pub(super) fn new(input: &FrameInput, target: [f64; 3], fov: f64) -> Self {
+        let pose = Pose::photo(input, target);
+        let (_, pitch, yaw) = pose.parts();
+        Self {
+            eye: pose.eye,
+            yaw,
+            pitch,
+            zoom: HALF_FOV.tan() / (fov.to_radians() / 2.0).tan(),
+        }
+    }
+
+    pub(super) fn adjust(&mut self, input: &FrameInput) {
+        let dt = input.dt.clamp(0.0, 0.05) * 0.7;
+        let held = |mask| f64::from(input.held & mask != 0);
+        self.yaw += dt * (held(super::RIGHT) - held(super::LEFT));
+        self.pitch += dt * (held(super::BRAKE) - held(super::THROTTLE));
+        if input.held & super::PAN != 0 {
+            self.yaw -= input.pointer_delta[0] * 0.002 / self.zoom;
+            self.pitch -= input.pointer_delta[1] * 0.002 / self.zoom;
+        }
+        self.pitch = self.pitch.clamp(-1.48, 1.48);
+        self.zoom = (self.zoom * (input.wheel[1].clamp(-8.0, 8.0) * 0.12).exp()).clamp(1.0, 3.0);
+    }
+
+    pub(super) fn composition(&self, bounds: [[f64; 3]; 8], size: [u32; 2]) -> (Pose, f64, bool) {
+        let (sin_yaw, cos_yaw) = self.yaw.sin_cos();
+        let (sin_pitch, cos_pitch) = self.pitch.sin_cos();
+        let [x, y, z] = self.eye;
+        let pose = Pose {
+            eye: self.eye,
+            target: [
+                x + cos_yaw * cos_pitch,
+                y - sin_pitch,
+                z + sin_yaw * cos_pitch,
+            ],
+        };
+        let fov = (2.0 * (HALF_FOV.tan() / self.zoom).atan()).to_degrees();
+        let half = size.map(|side| f64::from(side.max(1)) / 2.0);
+        let project = |point| {
+            pose.project(point, size).map(|p| {
+                [
+                    (p[0] / half[0] - 1.0) * self.zoom,
+                    (p[1] / half[1] - 1.0) * self.zoom,
+                ]
+            })
+        };
+        let mut min = [f64::INFINITY; 2];
+        let mut max = [f64::NEG_INFINITY; 2];
+        let mut center = [0.0; 3];
+        for corner in bounds {
+            let Some(point) = project(corner) else {
+                return (pose, fov, false);
+            };
+            for i in 0..2 {
+                min[i] = min[i].min(point[i]);
+                max[i] = max[i].max(point[i]);
+            }
+            for i in 0..3 {
+                center[i] += corner[i] / 8.0;
+            }
+        }
+        let spans = [max[0] - min[0], max[1] - min[1]];
+        let inside = (0..2)
+            .map(|i| (max[i].min(1.0) - min[i].max(-1.0)).max(0.0) / spans[i].max(1e-12))
+            .product::<f64>();
+        let framed = (0.30..=0.90).contains(&(spans[0].max(spans[1]) / 2.0))
+            && inside >= 0.8
+            && project(center).is_some_and(|c| c.iter().all(|v| v.abs() <= 0.6));
+        (pose, fov, framed)
     }
 }
 

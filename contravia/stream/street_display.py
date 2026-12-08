@@ -147,7 +147,7 @@ class StreetDisplay:
         visible = [r for r in roads if np.any(np.max(np.abs(r[2] - point), axis=1) < reach)]
         return name, minimap_svg(visible, point, heading, height, route, destination)
 
-    def driving_geometry(self, x, z, yaw, route):
+    def driving_geometry(self, x, z, yaw):
         """Prepare bounded world-space strokes for the frame policy's moving minimap."""
         import shapely
 
@@ -167,13 +167,7 @@ class StreetDisplay:
             strokes.extend((*a, *b, priority) for a, b in pairwise(simplified))
             if len(strokes) >= 1800:
                 break
-        navigation = []
-        if route is not None and len(route) > 1:
-            path = shapely.get_coordinates(shapely.simplify(shapely.LineString(route), 1.7))
-            near = np.max(np.abs(path - point), axis=1) < 850
-            for i in np.flatnonzero(near[:-1] | near[1:])[:1800]:
-                navigation.append((*path[i], *path[i + 1], 0))
-        return name, strokes[:1800], navigation
+        return name, strokes[:1800]
 
     def anchors(self, a, b, side):
         """Cache several label anchors on long roads so their names survive zooming in."""

@@ -1,13 +1,13 @@
 """Prepare the free-drive HUD away from the desktop frame owner."""
 
-from math import atan2, hypot
+from math import atan2
 from threading import Event, Thread
 
 import numpy as np
 from manifoldx.gui._native import _NativeGui
 from manifoldx.vehicles.assists import ASSISTS
 
-from contravia import collect, ui
+from contravia import ui
 from contravia.car import CarState
 from contravia.hud import MINIMAP_LOW
 from contravia.stream.street_display import EMPTY_MAP, StreetDisplay
@@ -21,20 +21,18 @@ def refresh(hud, display, name_text, caption, session, car, origin, rpm, route, 
     hud.set_time(time, weather)
     hud.update(car, origin, rpm, dt=dt)
     height = hud.height or MINIMAP_LOW
-    path = None if route is None else route[:, (0, 2)]
     if map_feed is None:
+        path = None if route is None else route[:, (0, 2)]
         key = ("drive", session, round(car.x / 2), round(car.z / 2), round(car.yaw / .035),
                round(height / 8), id(route), destination)
         result = display.request(key, display.driving, car.x, car.z, car.yaw, height, path, destination)
     else:
-        key = ("drive", session, round(car.x / 20), round(car.z / 20), round(car.yaw / .2), id(route), destination)
-        result = display.request(key, display.driving_geometry, car.x, car.z, car.yaw, path)
+        key = ("drive", session, round(car.x / 20), round(car.z / 20), round(car.yaw / .2))
+        result = display.request(key, display.driving_geometry, car.x, car.z, car.yaw)
     if result is None or result[0][:2] != key[:2]:
         return name_text.text
     _, (name, *geometry) = result
     if map_feed is not None:
-        if result[0][-2:] != key[-2:]:
-            return name_text.text
         if not map_feed.publish_minimap(hud.minimap_on, *geometry):
             raise RuntimeError("could not publish bounded minimap geometry")
     else:
@@ -49,7 +47,7 @@ def refresh(hud, display, name_text, caption, session, car, origin, rpm, route, 
 
 
 class DrivingHud:
-    def __init__(self, engine, feed, graph, hud, name_text, caption, *, native=None, map_feed=None):
+    def __init__(self, engine, feed, graph, hud, name_text, caption, *, native=None, map_feed=None, photo=None):
         self.engine = engine
         self.feed = feed
         self.hud = hud
@@ -57,10 +55,13 @@ class DrivingHud:
         self.name_text, self.caption = name_text, caption
         self.gui = _NativeGui(engine)
         self.map_feed = map_feed
+        if map_feed is not None:
+            map_feed.publish_minimap(hud.minimap_on, [])
         self.gui.prepare_page(DRIVING_PAGE, self._panels())
         self.result = (-1, "")
         self.request = None
         self._native = native
+        self._photo = photo
         self._native_tick = None
         self._photo_hint_at = float("-inf")
         self.options = None
@@ -97,12 +98,10 @@ class DrivingHud:
         car = CarState(x, z, atan2(fz, fx), vx * fx + vz * fz, ground, gear=gear, rpm=rpm,
                        telemetry={"lit": dict(zip(ASSISTS, lamps, strict=True))})
         limits = (spec.engine.idle_rpm, spec.engine.peak_power_rpm * 1.15)
-        if elapsed - self._photo_hint_at >= 0.4 and self.hud.places is not None:
+        if self._photo is not None and elapsed - self._photo_hint_at >= 0.4:
             self._photo_hint_at = elapsed
-            available = (p for p in self.hud.places.near(x, z, collect.REACH_MAX)
-                         if not self.hud.has(p.id) and collect.in_reach(p, x, z))
-            place = min(available, key=lambda p: hypot(p.x - x, p.z - z), default=None)
-            self.hud.set_spot(place.title if place is not None and abs(car.speed) <= 3.0 else "")
+            available = self._photo(car, viewport[0] / viewport[1])
+            self.hud.set_spot(available[0].title if available is not None else "")
         route = navigation.points if navigation is not None else None
         destination = navigation.destination if navigation is not None else None
         ox, oz = origin
@@ -136,7 +135,7 @@ class DrivingHud:
                     was_visible = self.hud.minimap_on
                     self.hud.configure(*options)
                     if self.map_feed is not None and was_visible != self.hud.minimap_on:
-                        self.map_feed.publish_minimap(False, [], [])
+                        self.map_feed.publish_minimap(self.hud.minimap_on, [])
                         self.display.key = None
                 name = refresh(self.hud, self.display, self.name_text, self.caption, current, *sample,
                                map_feed=self.map_feed)

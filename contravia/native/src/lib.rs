@@ -68,6 +68,7 @@ const AIM_PHOTO: u32 = 9;
 const CANCEL_PHOTO: u32 = 10;
 const PHOTO_PREVIEW_PAGE: u32 = 6;
 const PHOTO_CAPTURE_PAGE: u32 = 7;
+const PHOTO_REFRAME_PAGE: u32 = 8;
 const DRIVE_VIEW: u32 = 1;
 const PAUSE_VIEW: u32 = 2;
 const MAP_VIEW: u32 = 3;
@@ -250,6 +251,7 @@ struct Policy {
     map_ground: Option<camera::MapGround>,
     capture_id: u64,
     capture_pending: bool,
+    photo_view: Option<camera::PhotoView>,
     minimap: cartography::Minimap,
 }
 
@@ -520,15 +522,28 @@ impl Policy {
 
     fn desktop_step(&mut self, input: &FrameInputV8) -> FrameOutputV8 {
         let mut output = FrameOutputV8::default();
-        if let Some([x, y, z, fov]) = self.menu.as_mut().and_then(menu::MenuLane::refresh_photo) {
+        if let Some(([x, y, z, fov], bounds)) =
+            self.menu.as_mut().and_then(menu::MenuLane::refresh_photo)
+        {
             let base = &input.base;
-            let pose = camera::Pose::photo(base, [x, y, z]);
+            let photo = self
+                .photo_view
+                .get_or_insert_with(|| camera::PhotoView::new(base, [x, y, z], fov));
+            if !self.capture_pending {
+                photo.adjust(base);
+            }
+            let (pose, fov, framed) = photo.composition(bounds, base.size);
             pose.write(&mut output.base, base.scene_origin, 1.0, 15_000.0);
             output.base.fov = fov as f32;
             output.base.set_gui_page = 1;
-            output.base.gui_page = PHOTO_PREVIEW_PAGE;
+            output.base.gui_page = if framed {
+                PHOTO_PREVIEW_PAGE
+            } else {
+                PHOTO_REFRAME_PAGE
+            };
             let cancel = !self.capture_pending && base.pressed & PAUSE != 0;
             if !self.capture_pending
+                && framed
                 && !cancel
                 && input.capture_supported != 0
                 && base.pressed & HANDBRAKE != 0
@@ -556,19 +571,31 @@ impl Policy {
             return output;
         }
         self.capture_pending = false;
+        self.photo_view = None;
         let base = &input.base;
         output.base = self.step(base);
-        if base.vehicle_present != 0 && output.base.view_tag == DRIVE_VIEW && output.base.drive != 0
-        {
-            if let Some(menu) = self.menu.as_mut() {
-                menu.refresh_ink();
+        if let Some(menu) = self.menu.as_mut() {
+            menu.refresh_ink();
+        }
+        if base.vehicle_present != 0 && matches!(output.base.view_tag, DRIVE_VIEW | FLIGHT_VIEW) {
+            if let Some(menu) = &self.menu {
                 if let Some(ink) = &menu.map_ink {
                     self.minimap
-                        .paint(base, &mut output, &ink.roads, &ink.route);
+                        .paint(base, &mut output, &ink.roads, &menu.route_points);
                 }
             }
         } else if base.vehicle_present != 0 && output.base.view_tag == MAP_VIEW {
             if let Some(view) = &self.view {
+                if let Some(menu) = &self.menu {
+                    let vertical = f64::from(output.base.vertical_scale);
+                    cartography::map_route(
+                        &mut output,
+                        view.pose,
+                        base.size,
+                        vertical,
+                        &menu.route_points,
+                    );
+                }
                 let [x, _, z] = base.vehicle_position;
                 let y = base.vehicle_ground_height * f64::from(output.base.vertical_scale);
                 let [fx, fz] = cartography::heading(base);
@@ -665,6 +692,7 @@ fn frame_policy<'py>(
         map_ground,
         capture_id: 0,
         capture_pending: false,
+        photo_view: None,
         minimap: cartography::Minimap::default(),
     })));
     if let Err(error) = capsule.set_context(state.cast()) {
@@ -704,6 +732,7 @@ mod tests {
             map_ground: None,
             capture_id: 0,
             capture_pending: false,
+            photo_view: None,
             minimap: cartography::Minimap::default(),
         };
         let mut input = FrameInput {
@@ -742,6 +771,7 @@ mod tests {
             map_ground: None,
             capture_id: 0,
             capture_pending: false,
+            photo_view: None,
             minimap: cartography::Minimap::default(),
         };
         let mut input = FrameInput {
@@ -796,6 +826,7 @@ mod tests {
             map_ground: None,
             capture_id: 0,
             capture_pending: false,
+            photo_view: None,
             minimap: cartography::Minimap::default(),
         };
         let mut input = FrameInput {
@@ -846,6 +877,7 @@ mod tests {
             map_ground: None,
             capture_id: 0,
             capture_pending: false,
+            photo_view: None,
             minimap: cartography::Minimap::default(),
         };
         let mut input = FrameInput {
@@ -893,6 +925,7 @@ mod tests {
             map_ground: None,
             capture_id: 0,
             capture_pending: false,
+            photo_view: None,
             minimap: cartography::Minimap::default(),
         };
         let input = FrameInput {
@@ -924,6 +957,7 @@ mod tests {
             map_ground: None,
             capture_id: 0,
             capture_pending: false,
+            photo_view: None,
             minimap: cartography::Minimap::default(),
         };
         let mut input = FrameInput {

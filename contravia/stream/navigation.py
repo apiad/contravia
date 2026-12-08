@@ -25,6 +25,7 @@ class Navigation:
         self.status = "idle"
         self.destination_id = None
         self._revision = 0
+        self.map_feed = None
         self._jobs_lock = RLock()
         self._line_thread = None
         self._line_request = (None, None)
@@ -53,7 +54,7 @@ class Navigation:
 
     def request(self, start, destination, destination_id=None):
         with self._jobs_lock:
-            self.clear()
+            self._cancel_request()
             self.destination, self.status = destination, "searching"
             self.destination_id = destination_id
             self.cancelled = Event()
@@ -86,7 +87,14 @@ class Navigation:
                     self.points = job.result()
                     self.status = "ready" if self.points is not None else "unreachable"
                 except SearchLimit:
+                    self.points = None
                     self.status = "search limit"
+                if self.map_feed is None:
+                    self.hide()
+                self._publish_route()
+        if self.map_feed is not None:
+            self.drawn = ("overlay",) if map_cam is not None and self.points is not None else None
+            return
         if map_cam is None or self.points is None:
             self.hide()
             return
@@ -104,6 +112,24 @@ class Navigation:
             self._request_lines(self.points, (ox, oz, mpp))
         else:
             self._draw(self.engine.lines, self.points, (ox, oz, mpp))
+
+    def _publish_route(self):
+        if self.map_feed is None:
+            return
+        points = self.points
+        if points is None:
+            self.map_feed.publish_route([])
+            return
+        import shapely
+
+        path = shapely.LineString(points[:, (0, 2, 1)])
+        tolerance = 0.75
+        detail = shapely.get_coordinates(shapely.simplify(path, tolerance), include_z=True)
+        while len(detail) > 1801:
+            tolerance *= 2
+            detail = shapely.get_coordinates(shapely.simplify(path, tolerance), include_z=True)
+        if not self.map_feed.publish_route(detail.tolist()):
+            raise RuntimeError("could not publish bounded route geometry")
 
     def _using_hosted_lines(self):
         return self._line_thread is not None and self.engine._desktop_ran
@@ -150,6 +176,9 @@ class Navigation:
 
     def hide(self):
         if self.drawn is not None:
+            if self.map_feed is not None:
+                self.drawn = None
+                return
             if self._using_hosted_lines():
                 self._request_lines(None, None)
             else:
@@ -157,15 +186,20 @@ class Navigation:
                     self.engine.lines.remove(key)
             self.drawn = None
 
+    def _cancel_request(self):
+        self._revision += 1
+        if self.job is not None:
+            self.cancelled.set()
+            self.job[1].cancel()
+        self.job = self.cancelled = None
+
     def clear(self):
         with self._jobs_lock:
-            self._revision += 1
-            if self.job is not None:
-                self.cancelled.set()
-                self.job[1].cancel()
-            self.job = self.cancelled = self.points = self.destination = self.destination_id = None
+            self._cancel_request()
+            self.points = self.destination = self.destination_id = None
             self.status = "idle"
             self.hide()
+            self._publish_route()
 
     def state(self):
         return {"status": self.status, "destination": self.destination,

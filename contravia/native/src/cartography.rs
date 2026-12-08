@@ -99,7 +99,7 @@ impl Minimap {
         input: &FrameInput,
         output: &mut FrameOutputV8,
         roads: &[Stroke],
-        route: &[Stroke],
+        route: &[[f64; 3]],
     ) {
         let scale = f64::from(input.size[1]) / 720.0;
         if scale <= 0.0 {
@@ -134,7 +134,8 @@ impl Minimap {
             }
         }
         let mut closest = (f64::INFINITY, 0);
-        for (index, &[x0, z0, x1, z1, _]) in route.iter().enumerate() {
+        for (index, pair) in route.windows(2).enumerate() {
+            let [[x0, z0, _], [x1, z1, _]] = [pair[0], pair[1]];
             let (a, b) = (offset(x0, z0), offset(x1, z1));
             if let Some((start, end, _)) = clip(a, b, 92.0) {
                 if output.quad_count < 230 {
@@ -158,18 +159,120 @@ impl Minimap {
             PAPER,
         );
         if closest.0 < 25.0 {
-            let turn = route[closest.1..].windows(2).take(16).find_map(|pair| {
-                let [a, b] = [pair[0], pair[1]];
-                if (a[2] - b[0]).hypot(a[3] - b[1]) > 1.0 {
-                    return None;
-                }
-                let (ax, az) = (a[2] - a[0], a[3] - a[1]);
-                let (bx, bz) = (b[2] - b[0], b[3] - b[1]);
+            let turn = route[closest.1..].windows(3).take(16).find_map(|points| {
+                let (a, b, c) = (points[0], points[1], points[2]);
+                let (ax, az) = (b[0] - a[0], b[1] - a[1]);
+                let (bx, bz) = (c[0] - b[0], c[1] - b[1]);
                 let angle = (ax * bz - az * bx).atan2(ax * bx + az * bz);
                 (angle.abs() >= 0.55).then_some(angle)
             });
             let dir = turn.map_or([0.0, -1.0], |angle| [angle.sin(), -angle.cos()]);
-            arrow(output, screen([-74.0, 112.0]), dir, scale * 1.4, ROUTE);
+            arrow(output, screen([-102.0, 80.0]), dir, scale * 1.4, ROUTE);
         }
+    }
+}
+
+/// Clip before the stroke budget so routes outside the viewport consume no quads.
+pub(super) fn map_route(
+    output: &mut FrameOutputV8,
+    pose: super::camera::Pose,
+    size: [u32; 2],
+    vertical: f64,
+    route: &[[f64; 3]],
+) {
+    let mut segments = [([0.0; 2], [0.0; 2]); 120];
+    let mut count = 0;
+    let scale = f64::from(size[1]) / 720.0;
+    let mut last_drawn = None;
+    let mut last_end = None;
+    for pair in route.windows(2) {
+        let Some((a, b)) = pose.screen_segment(pair[0], pair[1], vertical, size) else {
+            last_drawn = None;
+            last_end = None;
+            continue;
+        };
+        let start = if last_end.is_some_and(|[x, y]: [f64; 2]| (x - a[0]).hypot(y - a[1]) < 0.01) {
+            last_drawn.unwrap_or(a)
+        } else {
+            a
+        };
+        last_end = Some(b);
+        if (b[0] - start[0]).hypot(b[1] - start[1]) < 2.5 * scale {
+            last_drawn = Some(start);
+            continue;
+        }
+        if count == segments.len() {
+            break;
+        }
+        segments[count] = (start, b);
+        count += 1;
+        last_drawn = Some(b);
+    }
+    for (width, color) in [(7.0, INK), (4.0, ROUTE)] {
+        for &(a, b) in &segments[..count] {
+            stroke(output, a, b, width * scale, color);
+        }
+    }
+    if let Some(&[x, z, y]) = route.last() {
+        if let Some([px, py]) = pose.pixel([x, y * vertical, z], size) {
+            let r = 5.0 * scale;
+            for d in [-r, r] {
+                stroke(
+                    output,
+                    [px - r, py - d],
+                    [px + r, py + d],
+                    4.0 * scale,
+                    ROUTE,
+                );
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn driver_and_compass_are_visible_without_a_road_publication() {
+        let mut minimap = Minimap::default();
+        for step in 0..360 {
+            let (s, c) = (f64::from(step).to_radians() / 2.0).sin_cos();
+            let input = FrameInput {
+                size: [1920, 1080],
+                vehicle_rotation: [0.0, s, 0.0, c],
+                ..FrameInput::default()
+            };
+            let mut output = FrameOutputV8::default();
+            minimap.paint(
+                &input,
+                &mut output,
+                &[],
+                &[[-50.0, 0.0, 0.0], [50.0, 0.0, 0.0]],
+            );
+            let ink = &output.quads[..output.quad_count as usize];
+            assert_eq!(ink.iter().filter(|q| q.color == RED).count(), 3);
+            assert_eq!(ink.iter().filter(|q| q.color == PAPER).count(), 3);
+            assert!(ink.iter().any(|q| q.color == ROUTE));
+        }
+    }
+
+    #[test]
+    fn map_route_keeps_a_segment_crossing_the_viewport_and_draws_its_casing_first() {
+        let map = super::super::camera::MapCamera {
+            height: 7000.0,
+            ..super::super::camera::MapCamera::new([0.0, 0.0])
+        };
+        let mut output = FrameOutputV8::default();
+        map_route(
+            &mut output,
+            map.pose(),
+            [1920, 1080],
+            map.stretch(),
+            &[[-50_000.0, 0.0, 0.0], [50_000.0, 0.0, 0.0]],
+        );
+        assert_eq!(output.quad_count, 2);
+        assert_eq!(output.quads[0].color, INK);
+        assert_eq!(output.quads[1].color, ROUTE);
     }
 }

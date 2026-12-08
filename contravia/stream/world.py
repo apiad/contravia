@@ -65,13 +65,15 @@ class Terrain:
         shoreline = folder / coastline.NAME
         land = coastline.load(shoreline) if shoreline.is_file() else None
         self._atlas_land = None if land is None or land.is_empty else land
-        if self._atlas_land is not None:
-            shapely.prepare(self._atlas_land)
         from contravia.causeway import Causeways
         from contravia.water import Water
 
         self.water = Water.of(folder)
         self.causeways = Causeways.of(folder)
+        if self._atlas_land is not None:
+            if self.causeways is not None:
+                self._atlas_land = self._atlas_land.union(self.causeways.outline())
+            shapely.prepare(self._atlas_land)
 
     @cached_property
     def streets(self):
@@ -240,6 +242,15 @@ class Terrain:
         with it on each vertex carries its two classes' blended tone and the surface its material needs.
         None when every triangle of it is under the sea: the streamer keeps the square as an empty cell."""
         x0, z0, side = self.node_box(level, a, b)
+        water = None
+        mapped_coast = level >= 2 and self._atlas_land is not None
+        if mapped_coast:
+            edge = APRON + 0.001
+            extent = shapely.box(x0 - edge, z0 - edge, x0 + side + edge, z0 + side + edge)
+            if not self._atlas_land.intersects(extent):
+                return None
+            if not self._atlas_land.covers(extent):
+                water = shapely.transform(extent.difference(self._atlas_land), lambda xy: xy - [x0, z0])
         detail = structures is not None and structures.portal_fallback(level, a, b) is not None
         mesh_level = 1 if detail else level
         detail_scale = min(4, 1 << (level - mesh_level))
@@ -273,14 +284,9 @@ class Terrain:
             classes = self.store.classes(level_of_mip, r0, c0, r1, c1)
             codes = _nearest(classes, v - r0, u - c0)
             minors = _nearest(self.store.minority(level_of_mip, r0, c0, r1, c1), v - r0, u - c0)
-        if mesh_level >= 2 and self._atlas_land is not None:
-            # A coarse elevation sample averages land into water. The recorded coastline
-            # supplies the dry side for the overview, while close meshes retain their shore.
-            world_x, world_z = np.meshgrid(gx, gz)
-            dry = shapely.intersects_xy(self._atlas_land, world_x, world_z)
-            if q <= 160 and self.causeways is not None and not dry.all():
-                dry |= self.causeways.top(world_x, world_z) >= SEA
-            heights[~dry] = np.minimum(heights[~dry], 0.0)
+        if mapped_coast and mesh_level >= 2:
+            # The polygon supplies the coastline. Coarse height averages can put low banks below sea level.
+            np.maximum(heights, SEA + 0.05, out=heights)
         # The apron: the outer ring drops, so a level's seam has no vertical gap to see through.
         drop = min(MAX_DROP, max(MIN_DROP, self.error(level)))
         heights[0, :] -= drop
@@ -378,6 +384,16 @@ class Terrain:
                 channels, faces = cut_ground(opening, channels, faces, roofs=roofs - [x0, 0, z0])
                 positions, normals, colors, surf = (channels[k] for k in ("positions", "normals", "colors", "surfaces"))
                 weights = channels.get("weights")
+
+        if water is not None:
+            from contravia.stream.structures import cut_ground
+
+            channels = {"positions": positions, "normals": normals, "colors": colors, "surfaces": surf}
+            if weights is not None:
+                channels["weights"] = weights
+            channels, faces = cut_ground(water, channels, faces)
+            positions, normals, colors, surf = (channels[k] for k in ("positions", "normals", "colors", "surfaces"))
+            weights = channels.get("weights")
 
         if detail and cover:
             structures.remember_portal_rim((level, a, b), (x0, z0, x0 + side, z0 + side), positions, faces)
