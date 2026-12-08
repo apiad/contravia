@@ -55,6 +55,12 @@ class Navigation:
     def request(self, start, destination, destination_id=None):
         with self._jobs_lock:
             self._cancel_request()
+            if (self.map_feed is not None and self.points is not None
+                    and (destination, destination_id) != (self.destination, self.destination_id)):
+                # Only a recalculation for the same destination can keep the accepted line.
+                self.points = None
+                self.hide()
+                self._publish_route()
             self.destination, self.status = destination, "searching"
             self.destination_id = destination_id
             self.cancelled = Event()
@@ -85,13 +91,14 @@ class Navigation:
             if revision == self._revision:
                 try:
                     self.points = job.result()
-                    self.status = "ready" if self.points is not None else "unreachable"
+                    status = "ready" if self.points is not None else "unreachable"
                 except SearchLimit:
                     self.points = None
-                    self.status = "search limit"
+                    status = "search limit"
                 if self.map_feed is None:
                     self.hide()
                 self._publish_route()
+                self.status = status
         if self.map_feed is not None:
             self.drawn = ("overlay",) if map_cam is not None and self.points is not None else None
             return
