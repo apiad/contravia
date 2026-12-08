@@ -7,6 +7,7 @@ Pure arithmetic, kept apart from the engine so it can be tested. Positions are G
 
 import math
 from dataclasses import dataclass
+from functools import lru_cache
 
 import numpy as np
 
@@ -76,34 +77,37 @@ def on_minimap(places, x: float, z: float, yaw: float, metres: float, radius_px:
     return out
 
 
-_GROUPS: dict = {}  # (id of the places, joined) -> (groups, their middles as an (N, 3) array), made once
-
-
-def _groups(places, joined: bool):
-    """The places one mark each, or joined by municipio, with their middles: made once per list of places,
-    since a map frame cannot spend milliseconds on it (750 places took 20 to 60 ms a frame)."""
-    key = (id(places), joined)
-    if key not in _GROUPS:
-        every = list(places)
-        if joined:
-            by = {}
-            for p in every:
-                by.setdefault((p.province, p.municipio), []).append(p)
-            groups = list(by.values())
+@lru_cache(maxsize=12)
+def _groups(places, grouping):
+    groups_by_name = {}
+    for p in places:
+        if grouping == "province":
+            key = p.province
+        elif grouping == "municipio":
+            key = p.province, p.municipio
         else:
-            groups = [[p] for p in every]
-        at = np.array([[sum(p.x for p in g) / len(g), 0.0, sum(p.z for p in g) / len(g)] for g in groups])
-        _GROUPS[key] = (groups, at.reshape(-1, 3))
-    return _GROUPS[key]
+            key = p.id
+        groups_by_name.setdefault(key, []).append(p)
+    groups = list(groups_by_name.values())
+    at = np.array([[sum(p.x for p in g) / len(g), 0.0, sum(p.z for p in g) / len(g)] for g in groups])
+    return groups, at.reshape(-1, 3)
 
 
-def on_map(places, has, cam: mapview.MapCam, w: float, h: float) -> list[Mark]:
-    """The map's marks inside a w x h frame for the camera cam; has(id) says whether a place is photographed.
-    From CITY_H up a municipio's places become one mark at their middle."""
+def on_map(places, has, cam: mapview.MapCam, w: float, h: float, *, elevation=None, provinces=False) -> list[Mark]:
+    """Project individual places or territorial groups at the current map scale."""
     eye, target = mapview.pose(cam)
-    groups, at = _groups(places, cam.h >= CITY_H)
+    grouping = "province" if provinces else "municipio" if cam.h >= CITY_H else None
+    groups, at = _groups(places, grouping)
     if not len(at):
         return []
+    if elevation is not None:
+        stretch = mapview.exaggeration(cam.h)
+        floor = float(elevation(cam.x, cam.z)) * stretch
+        eye, target = np.asarray(eye), np.asarray(target)
+        eye[1] += floor
+        target[1] += floor
+        at = at.copy()
+        at[:, 1] = elevation(at[:, 0], at[:, 2]) * stretch
     ndc = collect.project(eye, target, at, 1.0, w / h)
     seen = np.flatnonzero((ndc[:, 2] > 0) & (np.abs(ndc[:, 0]) <= 1.05) & (np.abs(ndc[:, 1]) <= 1.05))
     marks = []
@@ -114,8 +118,9 @@ def on_map(places, has, cam: mapview.MapCam, w: float, h: float) -> list[Mark]:
         if len(g) == 1:
             label = g[0].title
         else:
-            label = f"{g[0].municipio} · {len(g)} lugares" + (f", {got} con foto" if got else "")
-        marks.append(Mark(x=(nx + 1) / 2 * w, y=(1 - ny) / 2 * h, kind=max(set(kinds), key=kinds.count),
+            name = g[0].province if provinces else g[0].municipio
+            label = f"{name} · {len(g)} lugares" + (f", {got} con foto" if got else "")
+        marks.append(Mark(x=(nx + 1) / 2 * w, y=(1 - ny) / 2 * h, kind=max(kinds, key=kinds.count),
                           got=got == len(g), ids=tuple(p.id for p in g), label=label, at=(float(ax), float(az))))
     return marks
 

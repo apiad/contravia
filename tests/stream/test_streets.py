@@ -941,3 +941,24 @@ def test_sidewalk_turn_fills_the_join_but_keeps_open_ends_flat():
     assert not pavement.covers(shapely.Point(1, -5.5))
     assert not pavement.covers(shapely.Point(-4.5, 1))
     assert pavement.intersection(road).area == 0
+
+
+def test_surface_patterns_follow_the_cross_section_colours():
+    from manifoldx.resources import DETAIL_ASPHALT
+
+    from contravia.stream.street_section import ASPHALT, KERB, PAVEMENT
+    from contravia.stream.streets import PAVEMENT_SURFACE, surface_ids
+
+    ids = surface_ids(np.array([ASPHALT, PAVEMENT, KERB, (0.76, 0.75, 0.67)], dtype=float))
+    assert ids.tolist() == [DETAIL_ASPHALT, PAVEMENT_SURFACE, 0, 0]
+
+
+def test_rendered_street_mesh_carries_the_engine_surface_ids():
+    from manifoldx.resources import DETAIL_ASPHALT
+
+    graph = Graph([(0, 0), (20, 0)], [(0, 1, [], {})])
+    surface = StreetSurface(Ground(), graph)
+    mesh = surface.mesh(0, 0, 0)
+    assert mesh is not None and mesh.surfaces is not None
+    assert len(mesh.surfaces) == len(mesh.positions)
+    assert DETAIL_ASPHALT in set(mesh.surfaces[mesh.indices[::3]].tolist())

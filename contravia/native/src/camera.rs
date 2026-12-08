@@ -20,6 +20,68 @@ pub(super) fn map_scale(height: f64, viewport: u32) -> f64 {
 }
 
 impl Pose {
+    pub(super) fn photo(input: &FrameInput, target: [f64; 3]) -> Self {
+        let [x, _, z] = input.vehicle_position;
+        Self {
+            eye: [x, input.vehicle_ground_height + 1.5, z],
+            target,
+        }
+    }
+
+    pub(super) fn pixel(self, point: [f64; 3], [width, height]: [u32; 2]) -> Option<[f64; 2]> {
+        let pixel = self.project(point, [width, height])?;
+        (pixel[0] >= 0.0
+            && pixel[0] <= f64::from(width)
+            && pixel[1] >= 0.0
+            && pixel[1] <= f64::from(height))
+        .then_some(pixel)
+    }
+
+    fn project(self, point: [f64; 3], [width, height]: [u32; 2]) -> Option<[f64; 2]> {
+        let (_, pitch, heading) = self.parts();
+        let (fs, fc) = heading.sin_cos();
+        let (ps, pc) = pitch.sin_cos();
+        let [dx, dy, dz] = std::array::from_fn(|i| point[i] - self.eye[i]);
+        let ahead = dx * fc + dz * fs;
+        let depth = ahead * pc - dy * ps;
+        if depth <= 0.1 {
+            return None;
+        }
+        let scale = f64::from(height) / (2.0 * HALF_FOV.tan() * depth);
+        let pixel = [
+            f64::from(width) / 2.0 + (dz * fc - dx * fs) * scale,
+            f64::from(height) / 2.0 - (ahead * ps + dy * pc) * scale,
+        ];
+        Some(pixel)
+    }
+
+    pub(super) fn screen_segment(
+        self,
+        a: [f64; 3],
+        b: [f64; 3],
+        vertical: f64,
+        size: [u32; 2],
+    ) -> Option<([f64; 2], [f64; 2])> {
+        let project = |[x, z, y]: [f64; 3]| self.project([x, y * vertical, z], size);
+        let (a, b) = (project(a)?, project(b)?);
+        let (mut lo, mut hi): (f64, f64) = (0.0, 1.0);
+        let delta = [b[0] - a[0], b[1] - a[1]];
+        for i in 0..2 {
+            if delta[i] == 0.0 {
+                if !(0.0..=f64::from(size[i])).contains(&a[i]) {
+                    return None;
+                }
+            } else {
+                let t0 = -a[i] / delta[i];
+                let t1 = (f64::from(size[i]) - a[i]) / delta[i];
+                lo = lo.max(t0.min(t1));
+                hi = hi.min(t0.max(t1));
+            }
+        }
+        let at = |t| [a[0] + t * delta[0], a[1] + t * delta[1]];
+        (hi >= lo).then(|| (at(lo), at(hi)))
+    }
+
     pub(super) fn orbit(x: f64, y: f64, z: f64, yaw: f64, pitch: f64, radius: f64) -> Self {
         let target = [x, y + 1.0, z];
         let horizontal = radius * pitch.cos();
@@ -61,11 +123,149 @@ impl Pose {
     }
 }
 
+pub(super) struct PhotoView {
+    eye: [f64; 3],
+    yaw: f64,
+    pitch: f64,
+    zoom: f64,
+}
+
+impl PhotoView {
+    pub(super) fn new(input: &FrameInput, target: [f64; 3], fov: f64) -> Self {
+        let pose = Pose::photo(input, target);
+        let (_, pitch, yaw) = pose.parts();
+        Self {
+            eye: pose.eye,
+            yaw,
+            pitch,
+            zoom: HALF_FOV.tan() / (fov.to_radians() / 2.0).tan(),
+        }
+    }
+
+    pub(super) fn adjust(&mut self, input: &FrameInput) {
+        let dt = input.dt.clamp(0.0, 0.05) * 0.7;
+        let held = |mask| f64::from(input.held & mask != 0);
+        self.yaw += dt * (held(super::RIGHT) - held(super::LEFT));
+        self.pitch += dt * (held(super::BRAKE) - held(super::THROTTLE));
+        if input.held & super::PAN != 0 {
+            self.yaw -= input.pointer_delta[0] * 0.002 / self.zoom;
+            self.pitch -= input.pointer_delta[1] * 0.002 / self.zoom;
+        }
+        self.pitch = self.pitch.clamp(-1.48, 1.48);
+        self.zoom = (self.zoom * (input.wheel[1].clamp(-8.0, 8.0) * 0.12).exp()).clamp(1.0, 3.0);
+    }
+
+    pub(super) fn composition(&self, bounds: [[f64; 3]; 8], size: [u32; 2]) -> (Pose, f64, bool) {
+        let (sin_yaw, cos_yaw) = self.yaw.sin_cos();
+        let (sin_pitch, cos_pitch) = self.pitch.sin_cos();
+        let [x, y, z] = self.eye;
+        let pose = Pose {
+            eye: self.eye,
+            target: [
+                x + cos_yaw * cos_pitch,
+                y - sin_pitch,
+                z + sin_yaw * cos_pitch,
+            ],
+        };
+        let fov = (2.0 * (HALF_FOV.tan() / self.zoom).atan()).to_degrees();
+        let half = size.map(|side| f64::from(side.max(1)) / 2.0);
+        let project = |point| {
+            pose.project(point, size).map(|p| {
+                [
+                    (p[0] / half[0] - 1.0) * self.zoom,
+                    (p[1] / half[1] - 1.0) * self.zoom,
+                ]
+            })
+        };
+        let mut min = [f64::INFINITY; 2];
+        let mut max = [f64::NEG_INFINITY; 2];
+        let mut center = [0.0; 3];
+        for corner in bounds {
+            let Some(point) = project(corner) else {
+                return (pose, fov, false);
+            };
+            for i in 0..2 {
+                min[i] = min[i].min(point[i]);
+                max[i] = max[i].max(point[i]);
+            }
+            for i in 0..3 {
+                center[i] += corner[i] / 8.0;
+            }
+        }
+        let spans = [max[0] - min[0], max[1] - min[1]];
+        let inside = (0..2)
+            .map(|i| (max[i].min(1.0) - min[i].max(-1.0)).max(0.0) / spans[i].max(1e-12))
+            .product::<f64>();
+        let framed = (0.30..=0.90).contains(&(spans[0].max(spans[1]) / 2.0))
+            && inside >= 0.8
+            && project(center).is_some_and(|c| c.iter().all(|v| v.abs() <= 0.6));
+        (pose, fov, framed)
+    }
+}
+
+/// A bounded snapshot of the packed terrain at a fixed pyramid level.
+pub(super) struct MapGround {
+    origin: [f64; 2],
+    step: f64,
+    width: usize,
+    height: usize,
+    samples: Vec<i16>,
+}
+
+impl MapGround {
+    pub(super) fn new(
+        origin: [f64; 2],
+        step: f64,
+        [height, width]: [usize; 2],
+        samples: &[u8],
+    ) -> Option<Self> {
+        let count = width.checked_mul(height)?;
+        if count == 0
+            || count > 1_048_576
+            || samples.len() != 2 * count
+            || !step.is_finite()
+            || step <= 0.0
+            || !origin.iter().all(|v| v.is_finite())
+        {
+            return None;
+        }
+        Some(Self {
+            origin,
+            step,
+            width,
+            height,
+            samples: samples
+                .chunks_exact(2)
+                .map(|p| i16::from_le_bytes([p[0], p[1]]))
+                .collect(),
+        })
+    }
+
+    pub(super) fn at(&self, [x, z]: [f64; 2]) -> f64 {
+        let u = (x - self.origin[0]) / self.step;
+        let v = (z - self.origin[1]) / self.step;
+        if !(0.0..=(self.width - 1) as f64).contains(&u)
+            || !(0.0..=(self.height - 1) as f64).contains(&v)
+        {
+            return 0.0;
+        }
+        let (col, row) = (u as usize, v as usize);
+        let next_col = (col + 1).min(self.width - 1);
+        let next_row = (row + 1).min(self.height - 1);
+        let read = |r, c| f64::from(self.samples[r * self.width + c]);
+        let lerp = |a, b, t| a + (b - a) * t;
+        let top = lerp(read(row, col), read(row, next_col), u.fract());
+        let bottom = lerp(read(next_row, col), read(next_row, next_col), u.fract());
+        (lerp(top, bottom, v.fract()) * 0.1).max(0.0)
+    }
+}
+
 #[derive(Clone, Copy)]
 pub(super) struct MapCamera {
     pub centre: [f64; 2],
     pub height: f64,
     pub yaw: f64,
+    pub ground: f64,
 }
 
 impl MapCamera {
@@ -74,6 +274,7 @@ impl MapCamera {
             centre,
             height: 200.0,
             yaw: 0.0,
+            ground: 0.0,
         }
     }
 
@@ -86,9 +287,10 @@ impl MapCamera {
         let ([fx, fz], _) = self.axes();
         let [x, z] = self.centre;
         let back = self.height / PITCH.tan();
+        let ground = self.ground * self.stretch();
         Pose {
-            eye: [x - fx * back, self.height, z - fz * back],
-            target: [x, 0.0, z],
+            eye: [x - fx * back, ground + self.height, z - fz * back],
+            target: [x, ground, z],
         }
     }
 
@@ -134,7 +336,7 @@ impl MapCamera {
             let metres =
                 2.0 * self.height / PITCH.sin() * HALF_FOV.tan() / f64::from(input.size[1].max(1));
             for i in 0..2 {
-                self.centre[i] += metres * (right[i] * dx - forward[i] * dy / PITCH.sin());
+                self.centre[i] += metres * (-right[i] * dx + forward[i] * dy / PITCH.sin());
             }
         }
         let [side, along] = movement;
@@ -336,11 +538,27 @@ mod tests {
     }
 
     #[test]
+    fn raised_terrain_keeps_the_same_view_scale() {
+        let values = [1000_i16, 2000, 3000, 4000].map(i16::to_le_bytes).concat();
+        let grid = MapGround::new([10.0, 20.0], 200.0, [2, 2], &values).unwrap();
+        assert_eq!(grid.at([110.0, 120.0]), 250.0);
+        assert_eq!(grid.at([210.0, 220.0]), 400.0);
+        assert_eq!(grid.at([220.0, 230.0]), 0.0);
+        let mut map = MapCamera::new([110.0, 120.0]);
+        map.height = 15_000.0;
+        map.ground = grid.at(map.centre);
+        let pose = map.pose();
+        assert_eq!(pose.target[1], 250.0 * map.stretch());
+        assert_eq!(pose.height_above_target(), map.height);
+    }
+
+    #[test]
     fn map_zoom_holds_the_ground_point_under_the_cursor() {
         let mut map = MapCamera {
             centre: [321.0, -422.0],
             height: 430.0,
             yaw: 0.4,
+            ground: 147.0,
         };
         let input = FrameInput {
             pointer: [520.0, 240.0],

@@ -1,7 +1,7 @@
 """Run requests off the frame thread and draw the accepted route on the map."""
 
 from concurrent.futures import ThreadPoolExecutor
-from threading import Event, Thread
+from threading import Event, RLock, Thread
 
 import numpy as np
 
@@ -23,6 +23,10 @@ class Navigation:
         self.worker = ThreadPoolExecutor(max_workers=1, thread_name_prefix="street-route")
         self.job = self.cancelled = self.points = self.destination = self.drawn = None
         self.status = "idle"
+        self.destination_id = None
+        self._revision = 0
+        self.map_feed = None
+        self._jobs_lock = RLock()
         self._line_thread = None
         self._line_request = (None, None)
         graphics = getattr(engine, "_graphics", None)
@@ -48,20 +52,29 @@ class Navigation:
     def _route(self, start, destination, cancelled):
         return self.router.route(start, destination, cancelled.is_set, height=self._height)
 
-    def request(self, start, destination):
-        self.clear()
-        self.destination, self.status = destination, "searching"
-        self.cancelled = Event()
-        self.job = self.worker.submit(self._route, start, destination, self.cancelled)
+    def request(self, start, destination, destination_id=None):
+        with self._jobs_lock:
+            self._cancel_request()
+            if (self.map_feed is not None and self.points is not None
+                    and (destination, destination_id) != (self.destination, self.destination_id)):
+                # Only a recalculation for the same destination can keep the accepted line.
+                self.points = None
+                self.hide()
+                self._publish_route()
+            self.destination, self.status = destination, "searching"
+            self.destination_id = destination_id
+            self.cancelled = Event()
+            self.job = self._revision, self.worker.submit(self._route, start, destination, self.cancelled)
 
-    def consume_native_action(self, feedback):
+    def consume_native_action(self, feedback, select=None):
         """Consume a policy request from the asynchronous scene producer."""
         action = feedback.pending_action()
         if action is None:
             return
         serial, kind, (x, z, target_x, target_z) = action
         if kind == REQUEST_ROUTE:
-            self.request((x, z), (target_x, target_z))
+            destination, ident = ((target_x, target_z), None) if select is None else select(target_x, target_z)
+            self.request((x, z), destination, ident)
         elif kind == REMOVE_ROUTE:
             self.clear()
         else:
@@ -69,13 +82,26 @@ class Navigation:
         feedback.acknowledge_action(serial)
 
     def update(self, map_cam, *, viewport=None):
-        if self.job is not None and self.job.done():
-            job, self.job = self.job, None
-            try:
-                self.points = job.result()
-                self.status = "ready" if self.points is not None else "unreachable"
-            except SearchLimit:
-                self.status = "search limit"
+        with self._jobs_lock:
+            self._update(map_cam, viewport)
+
+    def _update(self, map_cam, viewport):
+        if self.job is not None and self.job[1].done():
+            (revision, job), self.job = self.job, None
+            if revision == self._revision:
+                try:
+                    self.points = job.result()
+                    status = "ready" if self.points is not None else "unreachable"
+                except SearchLimit:
+                    self.points = None
+                    status = "search limit"
+                if self.map_feed is None:
+                    self.hide()
+                self._publish_route()
+                self.status = status
+        if self.map_feed is not None:
+            self.drawn = ("overlay",) if map_cam is not None and self.points is not None else None
+            return
         if map_cam is None or self.points is None:
             self.hide()
             return
@@ -93,6 +119,24 @@ class Navigation:
             self._request_lines(self.points, (ox, oz, mpp))
         else:
             self._draw(self.engine.lines, self.points, (ox, oz, mpp))
+
+    def _publish_route(self):
+        if self.map_feed is None:
+            return
+        points = self.points
+        if points is None:
+            self.map_feed.publish_route([])
+            return
+        import shapely
+
+        path = shapely.LineString(points[:, (0, 2, 1)])
+        tolerance = 0.75
+        detail = shapely.get_coordinates(shapely.simplify(path, tolerance), include_z=True)
+        while len(detail) > 1801:
+            tolerance *= 2
+            detail = shapely.get_coordinates(shapely.simplify(path, tolerance), include_z=True)
+        if not self.map_feed.publish_route(detail.tolist()):
+            raise RuntimeError("could not publish bounded route geometry")
 
     def _using_hosted_lines(self):
         return self._line_thread is not None and self.engine._desktop_ran
@@ -139,6 +183,9 @@ class Navigation:
 
     def hide(self):
         if self.drawn is not None:
+            if self.map_feed is not None:
+                self.drawn = None
+                return
             if self._using_hosted_lines():
                 self._request_lines(None, None)
             else:
@@ -146,17 +193,24 @@ class Navigation:
                     self.engine.lines.remove(key)
             self.drawn = None
 
-    def clear(self):
+    def _cancel_request(self):
+        self._revision += 1
         if self.job is not None:
             self.cancelled.set()
-            self.job.cancel()
-        self.job = self.cancelled = self.points = self.destination = None
-        self.status = "idle"
-        self.hide()
+            self.job[1].cancel()
+        self.job = self.cancelled = None
+
+    def clear(self):
+        with self._jobs_lock:
+            self._cancel_request()
+            self.points = self.destination = self.destination_id = None
+            self.status = "idle"
+            self.hide()
+            self._publish_route()
 
     def state(self):
         return {"status": self.status, "destination": self.destination,
-                "segments": 0 if self.points is None else len(self.points) - 1,
+                "destination_id": self.destination_id, "segments": 0 if self.points is None else len(self.points) - 1,
                 "visible": self.drawn is not None}
 
     def close(self):

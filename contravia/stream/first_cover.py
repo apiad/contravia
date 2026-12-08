@@ -4,6 +4,7 @@ from concurrent.futures import ThreadPoolExecutor
 from math import ceil, floor, log2
 
 from contravia.mapview import ground_at, metres_per_pixel
+from contravia.rules.ground import SEA, WATER_Y
 from contravia.stream.materials import street_material
 from contravia.stream.street_map import MIN_LEVEL, map_style
 
@@ -26,13 +27,20 @@ def _geometry(mesh):
     return {key: value for key, value in mesh._asdict().items() if value is not None}
 
 
-def _build(terrain, camera, size, cover, street_surface, street_map):
+def _build(terrain, camera, size, cover, street_surface, street_map, *, map_only=False):
     minimum = MIN_LEVEL if street_map is not None else 1
     structures = None if street_surface is None else street_surface.structures
     style = map_style(metres_per_pixel(camera, size[1]))
     patches = {}
     for node in _tiles(terrain, camera, size, minimum):
         ground = terrain.mesh(*node, cover=cover, structures=structures)
+        if ground is not None and map_only:
+            # Keep the clipped coastline and apertures below the detailed ground and streets.
+            positions = ground.positions.copy()
+            normals = ground.normals.copy()
+            positions[:, 1] = (SEA + WATER_Y) / 2.0
+            normals[:] = (0.0, 1.0, 0.0)
+            ground = ground._replace(positions=positions, normals=normals)
         road = None
         if street_map is not None and node[0] >= MIN_LEVEL:
             road = street_map.mesh(*node, style=style)
@@ -58,12 +66,16 @@ def _covered(node, cut, ancestors, children):
 class FirstMapCover:
     """One temporary map cut made from the same packed ground and shoreline as play."""
 
-    def __init__(self, engine, terrain, camera, size, cover, street_surface, street_map):
+    map_only = False
+
+    def __init__(self, engine, terrain, camera, size, cover, street_surface, street_map, *, map_only=False):
         self.engine = engine
         self.graphics = engine._graphics
         self.terrain = terrain
+        self.map_only = map_only
         self.worker = ThreadPoolExecutor(max_workers=1, thread_name_prefix="first-map-cover")
-        self.build = self.worker.submit(_build, terrain, camera, size, cover, street_surface, street_map)
+        self.build = self.worker.submit(_build, terrain, camera, size, cover, street_surface, street_map,
+                                        map_only=map_only)
         self.road_material = street_material(faded=True) if street_map is not None else None
         self.centre = camera.x, camera.z
         self.patches = None
@@ -97,6 +109,12 @@ class FirstMapCover:
     def reveal(self, material, sea, *, driving=False):
         if self.closed or self.visible or (driving and not self.priming):
             return
+        if self.map_only:
+            if driving:
+                # Upload before M opens the map, while the normal driving cut is visible.
+                self.stage(material)
+                return
+            sea = None
         if self.transition is not None:
             self._confirm(sea)
             return
@@ -159,11 +177,13 @@ class FirstMapCover:
 
     @property
     def preparing(self):
-        return (self.entered or self.priming) and not self.closed and not self.visible
+        return not self.map_only and (self.entered or self.priming) and not self.closed and not self.visible
 
     def release(self, sea=None, *, closing=False):
         if self.closed:
             return
+        if self.map_only:
+            sea = None
         if self.transition is not None:
             if closing:
                 self.graphics.stream_discard_results([self.transition])

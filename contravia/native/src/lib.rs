@@ -1,5 +1,6 @@
 //! Game-owned input policy for the streaming free-drive desktop window.
 mod camera;
+mod cartography;
 mod facade;
 mod facade_detail;
 mod facade_portal;
@@ -9,7 +10,8 @@ use std::ffi::c_void;
 use std::ptr::NonNull;
 use std::sync::Mutex;
 
-use manifoldx_sdk::{FrameInput, FrameOutput, FRAME_POLICY_NAME};
+use manifoldx_sdk::{FrameInput, FrameInputV8, FrameOutput, FrameOutputV8, FRAME_POLICY_V8_NAME};
+use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 use pyo3::types::{PyCapsule, PyCapsuleMethods};
 
@@ -52,11 +54,21 @@ const TURN_RIGHT: u64 = 1 << 13;
 const TELEPORT: u64 = 1 << 14;
 const ROUTE: u64 = 0b11 << 15;
 const CLEAR_ROUTE: u64 = 0b11 << 17;
+const PLACE_FILTER: u64 = 1 << 19;
+const DESCEND: u64 = 1 << 20;
+const PHOTO: u64 = 1 << 23;
 const RIGHT_CAR: u64 = 1 << 21;
 const REQUEST_ROUTE: u32 = 1;
 const REMOVE_ROUTE: u32 = 2;
 const START_FROM_MAP: u32 = 5;
 const PREPARE_TELEPORT: u32 = 6;
+const MAP_PLACE: u32 = 7;
+const MAP_FILTER: u32 = 8;
+const AIM_PHOTO: u32 = 9;
+const CANCEL_PHOTO: u32 = 10;
+const PHOTO_PREVIEW_PAGE: u32 = 6;
+const PHOTO_CAPTURE_PAGE: u32 = 7;
+const PHOTO_REFRAME_PAGE: u32 = 8;
 const DRIVE_VIEW: u32 = 1;
 const PAUSE_VIEW: u32 = 2;
 const MAP_VIEW: u32 = 3;
@@ -123,8 +135,9 @@ struct View {
 }
 
 impl View {
-    fn open(&mut self, centre: [f64; 2]) {
-        let map = camera::MapCamera::new(centre);
+    fn open(&mut self, centre: [f64; 2], ground: f64) {
+        let mut map = camera::MapCamera::new(centre);
+        map.ground = ground;
         self.flight = Some(camera::Flight::new(self.pose, map.pose()));
         self.map = Some(map);
     }
@@ -141,6 +154,7 @@ impl View {
         output: &mut FrameOutput,
         origin: [f64; 2],
         ready: bool,
+        ground: Option<&camera::MapGround>,
     ) {
         let held = |mask| f64::from(u8::from(input.held & mask != 0));
         if let Some(map) = self.map.as_mut() {
@@ -151,6 +165,9 @@ impl View {
                 motion,
                 held(TURN_RIGHT) - held(TURN_LEFT),
             );
+            if let Some(ground) = ground {
+                map.ground = ground.at(map.centre);
+            }
         }
         let destination = self.map.map_or(chase, camera::MapCamera::pose);
         if let Some(flight) = self.flight.as_mut() {
@@ -231,6 +248,11 @@ struct Policy {
     // Driving page, pause page, pause button, resume button.
     pages: Option<(u32, u32, u64, u64)>,
     map_page: Option<u32>,
+    map_ground: Option<camera::MapGround>,
+    capture_id: u64,
+    capture_pending: bool,
+    photo_view: Option<camera::PhotoView>,
+    minimap: cartography::Minimap,
 }
 
 impl Policy {
@@ -243,6 +265,7 @@ impl Policy {
                         centre: [x, z],
                         height,
                         yaw,
+                        ground: self.map_ground.as_ref().map_or(0.0, |grid| grid.at([x, z])),
                     };
                     self.view = Some(View {
                         map: Some(map),
@@ -344,7 +367,7 @@ impl Policy {
         if self.relocation.is_none()
             && self.pending_teleport.is_none()
             && map_open
-            && (map_action || input.pressed & PAUSE != 0)
+            && (map_action || input.pressed & (PAUSE | DESCEND) != 0)
         {
             self.view.as_mut().unwrap().close(chase);
             input.pressed &= !PAUSE;
@@ -356,7 +379,10 @@ impl Policy {
                     flight: None,
                     pose: chase,
                 })
-                .open([x, z]);
+                .open(
+                    [x, z],
+                    self.map_ground.as_ref().map_or(0.0, |grid| grid.at([x, z])),
+                );
             self.driver = Driver::new(self.driver.driving);
         }
         let suspended = self
@@ -390,7 +416,14 @@ impl Policy {
         }
         let ready = self.menu.as_ref().is_none_or(menu::MenuLane::scene_ready);
         if let Some(view) = self.view.as_mut() {
-            view.update(&input, chase, &mut output, input.scene_origin, ready);
+            view.update(
+                &input,
+                chase,
+                &mut output,
+                input.scene_origin,
+                ready,
+                self.map_ground.as_ref(),
+            );
         } else if input.vehicle_present != 0 {
             chase.write(&mut output, input.scene_origin, 1.0, 15_000.0);
         }
@@ -408,10 +441,29 @@ impl Policy {
         } else {
             None
         };
+        let place = self
+            .view
+            .as_ref()
+            .and_then(|view| view.map)
+            .and_then(|map| {
+                let [x, z] = map.centre;
+                if input.pressed & PHOTO != 0 {
+                    Some((MAP_PLACE, [x, z, map.height, map.yaw]))
+                } else if input.pressed & PLACE_FILTER != 0 {
+                    Some((MAP_FILTER, [0.0; 4]))
+                } else {
+                    None
+                }
+            });
+        let photo = (!suspended
+            && self.driver.driving
+            && input.vehicle_present != 0
+            && input.pressed & PHOTO != 0)
+            .then_some((AIM_PHOTO, [0.0; 4]));
         let next = if self.pending_teleport.is_some() {
             prepare_teleport
         } else {
-            start_from_map.or(route)
+            start_from_map.or(place).or(route).or(photo)
         };
         self.actions.write(input.action_ack, next, &mut output);
         if output.action_kind == PREPARE_TELEPORT {
@@ -467,12 +519,113 @@ impl Policy {
         }
         output
     }
+
+    fn desktop_step(&mut self, input: &FrameInputV8) -> FrameOutputV8 {
+        let mut output = FrameOutputV8::default();
+        if let Some(([x, y, z, fov], bounds)) =
+            self.menu.as_mut().and_then(menu::MenuLane::refresh_photo)
+        {
+            let base = &input.base;
+            let photo = self
+                .photo_view
+                .get_or_insert_with(|| camera::PhotoView::new(base, [x, y, z], fov));
+            if !self.capture_pending {
+                photo.adjust(base);
+            }
+            let (pose, fov, framed) = photo.composition(bounds, base.size);
+            pose.write(&mut output.base, base.scene_origin, 1.0, 15_000.0);
+            output.base.fov = fov as f32;
+            output.base.set_gui_page = 1;
+            output.base.gui_page = if framed {
+                PHOTO_PREVIEW_PAGE
+            } else {
+                PHOTO_REFRAME_PAGE
+            };
+            let cancel = !self.capture_pending && base.pressed & PAUSE != 0;
+            if !self.capture_pending
+                && framed
+                && !cancel
+                && input.capture_supported != 0
+                && base.pressed & HANDBRAKE != 0
+            {
+                self.capture_id += 1;
+                self.capture_pending = true;
+            }
+            if self.capture_pending && input.capture_ack < self.capture_id {
+                output.capture_id = self.capture_id;
+                output.base.gui_page = PHOTO_CAPTURE_PAGE;
+            }
+            output.base.set_terrain_focus = 1;
+            output.base.terrain_focus = [
+                base.vehicle_position[0],
+                base.vehicle_position[2],
+                base.vehicle_ground_height,
+                fov,
+                15_000.0,
+            ];
+            self.actions.write(
+                base.action_ack,
+                cancel.then_some((CANCEL_PHOTO, [0.0; 4])),
+                &mut output.base,
+            );
+            return output;
+        }
+        self.capture_pending = false;
+        self.photo_view = None;
+        let base = &input.base;
+        output.base = self.step(base);
+        if let Some(menu) = self.menu.as_mut() {
+            menu.refresh_ink();
+        }
+        if base.vehicle_present != 0 && matches!(output.base.view_tag, DRIVE_VIEW | FLIGHT_VIEW) {
+            if let Some(menu) = &self.menu {
+                if let Some(ink) = &menu.map_ink {
+                    self.minimap
+                        .paint(base, &mut output, &ink.roads, &menu.route_points);
+                }
+            }
+        } else if base.vehicle_present != 0 && output.base.view_tag == MAP_VIEW {
+            if let Some(view) = &self.view {
+                if let Some(menu) = &self.menu {
+                    let vertical = f64::from(output.base.vertical_scale);
+                    cartography::map_route(
+                        &mut output,
+                        view.pose,
+                        base.size,
+                        vertical,
+                        &menu.route_points,
+                    );
+                }
+                let [x, _, z] = base.vehicle_position;
+                let y = base.vehicle_ground_height * f64::from(output.base.vertical_scale);
+                let [fx, fz] = cartography::heading(base);
+                if let (Some(point), Some(tip)) = (
+                    view.pose.pixel([x, y, z], base.size),
+                    view.pose
+                        .pixel([x + fx * 10.0, y, z + fz * 10.0], base.size),
+                ) {
+                    let (dx, dy) = (tip[0] - point[0], tip[1] - point[1]);
+                    let len = dx.hypot(dy);
+                    if len > 1e-6 {
+                        cartography::arrow(
+                            &mut output,
+                            point,
+                            [dx / len, dy / len],
+                            f64::from(base.size[1]) / 720.0,
+                            [0.78, 0.20, 0.14, 1.0],
+                        );
+                    }
+                }
+            }
+        }
+        output
+    }
 }
 
 unsafe extern "C" fn reduce(
     context: *mut c_void,
-    input: *const FrameInput,
-    output: *mut FrameOutput,
+    input: *const FrameInputV8,
+    output: *mut FrameOutputV8,
 ) -> i32 {
     // The engine holds the capsule and passes live frame values. Fail promptly
     // if a caller tries to use one policy concurrently in multiple windows.
@@ -486,7 +639,7 @@ unsafe extern "C" fn reduce(
     let Ok(mut state) = state.try_lock() else {
         return 2;
     };
-    *output = state.step(input);
+    *output = state.desktop_step(input);
     0
 }
 
@@ -498,7 +651,7 @@ unsafe extern "C" fn release(capsule: *mut pyo3::ffi::PyObject) {
 }
 
 #[pyfunction]
-#[pyo3(signature = (driving=true, pages=None, menu=None, map_page=None, prepare_teleport=false))]
+#[pyo3(signature = (driving=true, pages=None, menu=None, map_page=None, prepare_teleport=false, map_ground=None))]
 fn frame_policy<'py>(
     py: Python<'py>,
     driving: bool,
@@ -506,10 +659,22 @@ fn frame_policy<'py>(
     menu: Option<&menu::MenuFeed>,
     map_page: Option<u32>,
     prepare_teleport: bool,
+    map_ground: Option<([f64; 2], f64, [usize; 2], &[u8])>,
 ) -> PyResult<(Bound<'py, PyCapsule>, [&'static str; 24])> {
+    let map_ground = map_ground
+        .map(|(origin, step, shape, samples)| {
+            camera::MapGround::new(origin, step, shape, samples)
+                .ok_or_else(|| PyValueError::new_err("invalid map terrain grid"))
+        })
+        .transpose()?;
     let pointer = NonNull::new(reduce as *mut c_void).unwrap();
     let capsule = unsafe {
-        PyCapsule::new_with_pointer_and_destructor(py, pointer, FRAME_POLICY_NAME, Some(release))?
+        PyCapsule::new_with_pointer_and_destructor(
+            py,
+            pointer,
+            FRAME_POLICY_V8_NAME,
+            Some(release),
+        )?
     };
     let state = Box::into_raw(Box::new(Mutex::new(Policy {
         driver: Driver::new(driving),
@@ -524,6 +689,11 @@ fn frame_policy<'py>(
         pending_teleport: None,
         pages,
         map_page,
+        map_ground,
+        capture_id: 0,
+        capture_pending: false,
+        photo_view: None,
+        minimap: cartography::Minimap::default(),
     })));
     if let Err(error) = capsule.set_context(state.cast()) {
         drop(unsafe { Box::from_raw(state) });
@@ -559,6 +729,11 @@ mod tests {
             pending_teleport: None,
             pages: Some((1, 2, 10, 20)),
             map_page: None,
+            map_ground: None,
+            capture_id: 0,
+            capture_pending: false,
+            photo_view: None,
+            minimap: cartography::Minimap::default(),
         };
         let mut input = FrameInput {
             gui_click_present: 1,
@@ -593,6 +768,11 @@ mod tests {
             pending_teleport: None,
             pages: None,
             map_page: None,
+            map_ground: None,
+            capture_id: 0,
+            capture_pending: false,
+            photo_view: None,
+            minimap: cartography::Minimap::default(),
         };
         let mut input = FrameInput {
             pressed: MAP,
@@ -643,6 +823,11 @@ mod tests {
             pending_teleport: None,
             pages: None,
             map_page: None,
+            map_ground: None,
+            capture_id: 0,
+            capture_pending: false,
+            photo_view: None,
+            minimap: cartography::Minimap::default(),
         };
         let mut input = FrameInput {
             vehicle_present: 1,
@@ -689,6 +874,11 @@ mod tests {
             pending_teleport: None,
             pages: None,
             map_page: None,
+            map_ground: None,
+            capture_id: 0,
+            capture_pending: false,
+            photo_view: None,
+            minimap: cartography::Minimap::default(),
         };
         let mut input = FrameInput {
             pressed: RIGHT_CAR,
@@ -732,6 +922,11 @@ mod tests {
             pending_teleport: None,
             pages: None,
             map_page: Some(4),
+            map_ground: None,
+            capture_id: 0,
+            capture_pending: false,
+            photo_view: None,
+            minimap: cartography::Minimap::default(),
         };
         let input = FrameInput {
             pressed: TELEPORT,
@@ -759,6 +954,11 @@ mod tests {
             pending_teleport: None,
             pages: None,
             map_page: None,
+            map_ground: None,
+            capture_id: 0,
+            capture_pending: false,
+            photo_view: None,
+            minimap: cartography::Minimap::default(),
         };
         let mut input = FrameInput {
             pressed: MAP,

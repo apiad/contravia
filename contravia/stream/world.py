@@ -23,11 +23,13 @@ from __future__ import annotations
 import math
 from functools import cached_property
 from pathlib import Path
-from threading import Lock
+from threading import Lock, local
 
 import numpy as np
+import shapely
 from manifoldx.streaming import MeshData
 
+from contravia import coast as coastline
 from contravia.rules.cover import shade
 from contravia.rules.ground import GROUND, SEA
 from contravia.stream.cover import blend_table, close_tone
@@ -60,11 +62,28 @@ class Terrain:
         # what the shore is made of, if this build has it; a data folder without shore.src has no band
         self.folder = folder = Path(path).parent
         self.coast = Coast.load(folder / "shore.src")
+        shoreline = folder / coastline.NAME
+        land = coastline.load(shoreline) if shoreline.is_file() else None
+        self._atlas_source = None
+        self._atlas_worker = local()
         from contravia.causeway import Causeways
         from contravia.water import Water
 
         self.water = Water.of(folder)
         self.causeways = Causeways.of(folder)
+        if land is not None and not land.is_empty:
+            if self.causeways is not None:
+                land = land.union(self.causeways.outline())
+            self._atlas_source = shapely.to_wkb(land)
+
+    def _coast_for_worker(self):
+        """Keep GEOS's lazily prepared indexes private to each mesh builder."""
+        land = getattr(self._atlas_worker, "land", None)
+        if land is None and self._atlas_source is not None:
+            land = shapely.from_wkb(self._atlas_source)
+            shapely.prepare(land)
+            self._atlas_worker.land = land
+        return land
 
     @cached_property
     def streets(self):
@@ -226,13 +245,23 @@ class Terrain:
                         y11 + (1 - tx) * (y10 - y11) + (1 - tz) * (y01 - y11))
 
     def mesh(self, level: int, a: int, b: int, cover: bool = True, *, nature: bool = False,
-             scatter_clear=None, structures=None, block_floor=None) -> MeshData | None:
+             scatter_clear=None, structures=None, block_floor=None, floor_color=None,
+             floor_surface: int = 0) -> MeshData | None:
         """The node's mesh relative to its corner: a bilinear grid, its normals, and a dropped apron.
 
         With cover off the ground is the game's flat grey, same heights, the way the layer switch promises;
         with it on each vertex carries its two classes' blended tone and the surface its material needs.
         None when every triangle of it is under the sea: the streamer keeps the square as an empty cell."""
         x0, z0, side = self.node_box(level, a, b)
+        water = None
+        land = self._coast_for_worker() if level >= 2 else None
+        if land is not None:
+            edge = APRON + 0.001
+            extent = shapely.box(x0 - edge, z0 - edge, x0 + side + edge, z0 + side + edge)
+            if not land.intersects(extent):
+                return None
+            if not land.covers(extent):
+                water = shapely.transform(extent.difference(land), lambda xy: xy - [x0, z0])
         detail = structures is not None and structures.portal_fallback(level, a, b) is not None
         mesh_level = 1 if detail else level
         detail_scale = min(4, 1 << (level - mesh_level))
@@ -266,6 +295,9 @@ class Terrain:
             classes = self.store.classes(level_of_mip, r0, c0, r1, c1)
             codes = _nearest(classes, v - r0, u - c0)
             minors = _nearest(self.store.minority(level_of_mip, r0, c0, r1, c1), v - r0, u - c0)
+        if land is not None and mesh_level >= 2:
+            # The polygon supplies the coastline. Coarse height averages can put low banks below sea level.
+            np.maximum(heights, SEA + 0.05, out=heights)
         # The apron: the outer ring drops, so a level's seam has no vertical gap to see through.
         drop = min(MAX_DROP, max(MIN_DROP, self.error(level)))
         heights[0, :] -= drop
@@ -338,8 +370,6 @@ class Terrain:
                     field[0], x0, z0, positions, normals, colors, weights, surf, faces)
 
         if structures is not None and mesh_level <= 1:
-            import shapely
-
             from contravia.stream.structures import cut_ground
 
             embankment = structures.embankment(level, a, b)
@@ -366,16 +396,29 @@ class Terrain:
                 positions, normals, colors, surf = (channels[k] for k in ("positions", "normals", "colors", "surfaces"))
                 weights = channels.get("weights")
 
+        if water is not None:
+            from contravia.stream.structures import cut_ground
+
+            channels = {"positions": positions, "normals": normals, "colors": colors, "surfaces": surf}
+            if weights is not None:
+                channels["weights"] = weights
+            channels, faces = cut_ground(water, channels, faces)
+            positions, normals, colors, surf = (channels[k] for k in ("positions", "normals", "colors", "surfaces"))
+            weights = channels.get("weights")
+
         if detail and cover:
             structures.remember_portal_rim((level, a, b), (x0, z0, x0 + side, z0 + side), positions, faces)
 
         if block_floor is not None and not block_floor.is_empty:
+            from contravia.stream.street_section import FLOOR
             from contravia.stream.structures import cut_ground
 
             channels = dict(positions=positions, normals=normals, colors=colors, surfaces=surf)
             if weights is not None:
                 channels["weights"] = weights
-            channels, faces = cut_ground(block_floor, channels, faces, floor_color=(0.44, 0.41, 0.36))
+            channels, faces = cut_ground(block_floor, channels, faces,
+                                         floor_color=FLOOR if floor_color is None else floor_color,
+                                         floor_surface=floor_surface)
             positions, normals, colors, surf = (channels[k] for k in ("positions", "normals", "colors", "surfaces"))
             weights = channels.get("weights")
 

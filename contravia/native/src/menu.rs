@@ -6,6 +6,7 @@ use std::sync::{Arc, Mutex};
 use manifoldx_sdk::FrameInput;
 use pyo3::prelude::*;
 
+use crate::cartography::{Stroke, MAX_STROKES};
 use crate::{BRAKE, HANDBRAKE, LEFT, PAUSE, RIGHT, THROTTLE, TURN_LEFT, TURN_RIGHT};
 
 const ENTER: u64 = 1 << 15;
@@ -54,6 +55,13 @@ impl MenuPage {
     }
 }
 
+#[derive(Default)]
+pub(super) struct MapInk {
+    pub roads: Vec<Stroke>,
+}
+
+type PhotoTarget = Option<([f64; 4], [[f64; 3]; 8])>;
+
 type PlacementResponse = Option<(u64, Option<[f64; 2]>)>;
 
 #[pyclass(name = "MenuFeed", frozen)]
@@ -61,6 +69,9 @@ pub(super) struct MenuFeed {
     page: Arc<Mutex<MenuPage>>,
     scene_ready: Arc<AtomicBool>,
     placement: Arc<Mutex<PlacementResponse>>,
+    photo: Arc<Mutex<PhotoTarget>>,
+    ink: Arc<Mutex<Option<Arc<MapInk>>>>,
+    route: Arc<Mutex<Arc<[[f64; 3]]>>>,
 }
 
 #[pymethods]
@@ -71,6 +82,9 @@ impl MenuFeed {
             page: Arc::new(Mutex::new(MenuPage::default())),
             scene_ready: Arc::new(AtomicBool::new(true)),
             placement: Arc::new(Mutex::new(None)),
+            photo: Arc::new(Mutex::new(None)),
+            ink: Arc::new(Mutex::new(None)),
+            route: Arc::new(Mutex::new(Arc::from([]))),
         }
     }
 
@@ -118,6 +132,36 @@ impl MenuFeed {
         *self.placement.lock().unwrap() = Some((serial, position));
     }
 
+    fn publish_minimap(&self, visible: bool, roads: Vec<Stroke>) -> bool {
+        if roads.len() > MAX_STROKES || roads.iter().flatten().any(|value| !value.is_finite()) {
+            return false;
+        }
+        *self.ink.lock().unwrap() = visible.then(|| Arc::new(MapInk { roads }));
+        true
+    }
+
+    fn publish_route(&self, points: Vec<[f64; 3]>) -> bool {
+        if points.len() > MAX_STROKES + 1 || points.iter().flatten().any(|value| !value.is_finite())
+        {
+            return false;
+        }
+        *self.route.lock().unwrap() = points.into();
+        true
+    }
+
+    fn set_photo_target(&self, photo: PhotoTarget) -> bool {
+        if photo.is_some_and(|(p, bounds)| {
+            !p.iter()
+                .chain(bounds.iter().flatten())
+                .all(|v| v.is_finite())
+                || !(5.0..=90.0).contains(&p[3])
+        }) {
+            return false;
+        }
+        *self.photo.lock().unwrap() = photo;
+        true
+    }
+
     fn set_scene_ready(&self, ready: bool) {
         self.scene_ready.store(ready, Ordering::Release);
     }
@@ -127,7 +171,13 @@ pub(super) struct MenuLane {
     feed: Arc<Mutex<MenuPage>>,
     scene_ready: Arc<AtomicBool>,
     placement: Arc<Mutex<PlacementResponse>>,
+    photo: Arc<Mutex<PhotoTarget>>,
+    ink: Arc<Mutex<Option<Arc<MapInk>>>>,
+    route: Arc<Mutex<Arc<[[f64; 3]]>>>,
     pub current: MenuPage,
+    pub photo_target: PhotoTarget,
+    pub map_ink: Option<Arc<MapInk>>,
+    pub route_points: Arc<[[f64; 3]]>,
 }
 
 impl MenuLane {
@@ -136,7 +186,13 @@ impl MenuLane {
             feed: Arc::clone(&feed.page),
             scene_ready: Arc::clone(&feed.scene_ready),
             placement: Arc::clone(&feed.placement),
+            photo: Arc::clone(&feed.photo),
+            ink: Arc::clone(&feed.ink),
+            route: Arc::clone(&feed.route),
             current: MenuPage::default(),
+            photo_target: None,
+            map_ink: None,
+            route_points: Arc::from([]),
         }
     }
 
@@ -148,6 +204,22 @@ impl MenuLane {
         let response = self.placement.try_lock().ok()?;
         let (found, position) = (*response)?;
         (found == serial).then_some(position)
+    }
+
+    pub(super) fn refresh_ink(&mut self) {
+        if let Ok(ink) = self.ink.try_lock() {
+            self.map_ink = ink.clone();
+        }
+        if let Ok(route) = self.route.try_lock() {
+            self.route_points = route.clone();
+        }
+    }
+
+    pub(super) fn refresh_photo(&mut self) -> PhotoTarget {
+        if let Ok(photo) = self.photo.try_lock() {
+            self.photo_target = *photo;
+        }
+        self.photo_target
     }
 
     pub(super) fn refresh(&mut self) -> bool {

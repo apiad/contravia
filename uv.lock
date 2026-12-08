@@ -320,7 +320,7 @@ prepare = [
 [package.metadata]
 requires-dist = [
     { name = "euterpe", git = "https://github.com/gia-uh/euterpe?rev=8c9b8f39428aa4d0e6fe2b1ab6641257ab70c512" },
-    { name = "manifold-gfx", extras = ["desktop", "svg", "audio"], specifier = "==0.11.0" },
+    { name = "manifold-gfx", extras = ["desktop", "svg", "audio"], git = "https://github.com/gia-uh/manifoldx?rev=0b45337661ee43d86a1525bfbfd781f59f2ff8d2" },
     { name = "numpy" },
     { name = "pillow" },
     { name = "scipy" },
@@ -585,17 +585,12 @@ wheels = [
 [[package]]
 name = "manifold-gfx"
 version = "0.11.0"
-source = { registry = "https://pypi.org/simple" }
+source = { git = "https://github.com/gia-uh/manifoldx?rev=0b45337661ee43d86a1525bfbfd781f59f2ff8d2#0b45337661ee43d86a1525bfbfd781f59f2ff8d2" }
 dependencies = [
     { name = "numpy" },
     { name = "rendercanvas" },
     { name = "tqdm" },
     { name = "wgpu" },
-]
-sdist = { url = "https://files.pythonhosted.org/packages/2e/7e/5b0af64c92d370f45d3575dfe4e4d6ffbc2b72fa1cccb7150b5cd09ff27c/manifold_gfx-0.11.0.tar.gz", hash = "sha256:71ee347d20f93f220e28b6f5ff541f52c7fa0267defd4b735c8a4ccf0a6c03ae", size = 3946470, upload-time = "2026-12-05T03:18:43.022Z" }
-wheels = [
-    { url = "https://files.pythonhosted.org/packages/ef/66/c98a6c5546054f6e8f813ff8f917dcca74726cdcd106c18af93ab1802ae1/manifold_gfx-0.11.0-cp314-cp314-manylinux_2_28_x86_64.whl", hash = "sha256:71c78792d92e4c1fc250653c62ec0280184ad7694352e655069492373043db1c", size = 9172298, upload-time = "2026-12-05T03:18:37.836Z" },
-    { url = "https://files.pythonhosted.org/packages/5d/37/f6125cbea57951c1549ecc4fe116dacfb1632d7892afd0ff618139f3cfab/manifold_gfx-0.11.0-cp314-cp314t-manylinux_2_28_x86_64.whl", hash = "sha256:6d1f2464ec2aa23cab9c6e3fba93cccaeba052dd6b3d5c887b8fd4afa7d08002", size = 9180520, upload-time = "2026-12-05T03:18:40.792Z" },
 ]
 
 [package.optional-dependencies]

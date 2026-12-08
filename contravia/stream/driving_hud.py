@@ -4,7 +4,6 @@ from math import atan2
 from threading import Event, Thread
 
 import numpy as np
-
 from manifoldx.gui._native import _NativeGui
 from manifoldx.vehicles.assists import ASSISTS
 
@@ -13,44 +12,58 @@ from contravia.car import CarState
 from contravia.hud import MINIMAP_LOW
 from contravia.stream.street_display import EMPTY_MAP, StreetDisplay
 
-
 DRIVING_PAGE = 1
 DRIVE_VIEW = 1
 
 
-def refresh(hud, display, name_text, caption, session, car, origin, rpm, route, destination, time, weather, dt):
+def refresh(hud, display, name_text, caption, session, car, origin, rpm, route, destination, time, weather, dt,
+            *, map_feed=None):
     hud.set_time(time, weather)
     hud.update(car, origin, rpm, dt=dt)
     height = hud.height or MINIMAP_LOW
-    key = ("drive", session, round(car.x / 2), round(car.z / 2), round(car.yaw / .035),
-           round(height / 8), id(route), destination)
-    result = display.request(key, display.driving, car.x, car.z, car.yaw, height,
-                             None if route is None else route[:, (0, 2)], destination)
+    if map_feed is None:
+        path = None if route is None else route[:, (0, 2)]
+        key = ("drive", session, round(car.x / 2), round(car.z / 2), round(car.yaw / .035),
+               round(height / 8), id(route), destination)
+        result = display.request(key, display.driving, car.x, car.z, car.yaw, height, path, destination)
+    else:
+        key = ("drive", session, round(car.x / 20), round(car.z / 20), round(car.yaw / .2))
+        result = display.request(key, display.driving_geometry, car.x, car.z, car.yaw)
     if result is None or result[0][:2] != key[:2]:
         return name_text.text
-    _, (name, image) = result
+    _, (name, *geometry) = result
+    if map_feed is not None:
+        if not map_feed.publish_minimap(hud.minimap_on, *geometry):
+            raise RuntimeError("could not publish bounded minimap geometry")
+    else:
+        image, = geometry
+        if hud.disc_image.svg != image:
+            hud.disc_image.svg = image
     hud.set_address(name, "", "")
     if name_text.text != name:
         name_text.text = name
         ui.refit(caption)
-    if hud.disc_image.svg != image:
-        hud.disc_image.svg = image
     return name
 
 
 class DrivingHud:
-    def __init__(self, engine, feed, graph, hud, name_text, caption, *, native=None):
+    def __init__(self, engine, feed, graph, hud, name_text, caption, *, native=None, map_feed=None, photo=None):
         self.engine = engine
         self.feed = feed
         self.hud = hud
         self.display = StreetDisplay(graph)
         self.name_text, self.caption = name_text, caption
         self.gui = _NativeGui(engine)
+        self.map_feed = map_feed
+        if map_feed is not None:
+            map_feed.publish_minimap(hud.minimap_on, [])
         self.gui.prepare_page(DRIVING_PAGE, self._panels())
         self.result = (-1, "")
         self.request = None
         self._native = native
+        self._photo = photo
         self._native_tick = None
+        self._photo_hint_at = float("-inf")
         self.options = None
         self.failure = None
         self._stop = Event()
@@ -58,7 +71,13 @@ class DrivingHud:
         self._thread.start()
 
     def _panels(self):
-        return self.hud.panels + (self.hud.minimap if self.hud.minimap_on else [])
+        minimap = self.hud.minimap if self.hud.minimap_on else []
+        if self.map_feed is not None and minimap:
+            # Keep the disc, place icons and caption. The desktop policy paints the car and compass.
+            minimap = [panel for panel in minimap if panel is not self.hud.north
+                       and panel is not self.hud.minimap[2 + len(self.hud.marks)]]
+        hint = [self.hud.spot_panel] if self.map_feed is not None and self.hud._spot else []
+        return self.hud.panels + minimap + hint
 
     def _publish_frames(self):
         try:
@@ -79,6 +98,10 @@ class DrivingHud:
         car = CarState(x, z, atan2(fz, fx), vx * fx + vz * fz, ground, gear=gear, rpm=rpm,
                        telemetry={"lit": dict(zip(ASSISTS, lamps, strict=True))})
         limits = (spec.engine.idle_rpm, spec.engine.peak_power_rpm * 1.15)
+        if self._photo is not None and elapsed - self._photo_hint_at >= 0.4:
+            self._photo_hint_at = elapsed
+            available = self._photo(car, viewport[0] / viewport[1])
+            self.hud.set_spot(available[0].title if available is not None else "")
         route = navigation.points if navigation is not None else None
         destination = navigation.destination if navigation is not None else None
         ox, oz = origin
@@ -109,8 +132,13 @@ class DrivingHud:
                 last_elapsed = elapsed
                 options = self.options
                 if options is not None:
+                    was_visible = self.hud.minimap_on
                     self.hud.configure(*options)
-                name = refresh(self.hud, self.display, self.name_text, self.caption, current, *sample)
+                    if self.map_feed is not None and was_visible != self.hud.minimap_on:
+                        self.map_feed.publish_minimap(self.hud.minimap_on, [])
+                        self.display.key = None
+                name = refresh(self.hud, self.display, self.name_text, self.caption, current, *sample,
+                               map_feed=self.map_feed)
                 self.result = current, name
                 previous = request
                 pending = True

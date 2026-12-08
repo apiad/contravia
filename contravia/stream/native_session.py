@@ -1,14 +1,18 @@
 """Run the packed game screens and asynchronous preparation around the native desktop policy."""
 
+from concurrent.futures import ThreadPoolExecutor
 from math import atan2, pi, radians
 from threading import Event, Thread
 from time import perf_counter
 
 from manifoldx import _core_native
 
-from contravia import _contravia_frame, curtain, mapview, ui
+from contravia import _contravia_frame, collect, curtain, mapview, ui
 from contravia.car import CarState
 from contravia.clock import parse_at
+from contravia.menu import _hints
+from contravia.stream import photography
+from contravia.stream.building_mesh import capitolio_bounds
 from contravia.stream.contact import ResidentContact
 from contravia.stream.driving_hud import DRIVING_PAGE, DrivingHud
 from contravia.stream.entry import CONTACT_RADIUS, MAP_H, MAP_TOP, RECENTRE
@@ -22,6 +26,13 @@ LOADING_PAGE = 5
 MAP_VIEW = 3
 PAUSE_VIEW = 2
 PREPARE_TELEPORT = 6
+MAP_PLACE = 7
+MAP_FILTER = 8
+AIM_PHOTO = 9
+CANCEL_PHOTO = 10
+PHOTO_PREVIEW_PAGE = 6
+PHOTO_CAPTURE_PAGE = 7
+PHOTO_REFRAME_PAGE = 8
 
 
 class NativeFreeDrive(FreeDriveApp):
@@ -37,9 +48,16 @@ class NativeFreeDrive(FreeDriveApp):
         self._direct_started = False
         feedback = _core_native._DesktopFeedback()
         super().__init__(engine, data, at=at, layers=layers, desktop_feedback=feedback)
+        capitolio = self.places.by_id(collect.MODELLED["Capitolio"])
+        bounds = capitolio_bounds(self.data, self.terrain, capitolio.x, capitolio.z)
+        if bounds is not None:
+            self.places = self.places.with_meshes({"Capitolio": bounds})
+            self.hud.set_places(self.places, lambda pid: self.album.has(pid))
         self._feedback = feedback
         self._vehicle_feed = _core_native._DesktopVehicleFeed()
         self._menu_input = NativeMenuInput(_contravia_frame.MenuFeed(), feedback, self.menu.press, self._start_at)
+        if self.navigation is not None:
+            self.navigation.map_feed = self._menu_input.feed
         self._presenter = NativeMenuPresenter(self.menu, self._hud_feed, self._menu_input, map_page=MAP_PAGE)
         self._size = engine.w, engine.h
         engine.gui.design_height = ui.DESIGN_H
@@ -55,17 +73,30 @@ class NativeFreeDrive(FreeDriveApp):
         self._stop = Event()
         self._producer = None
         self._failure = None
+        self._photo_place = None
+        self._selected_place_id = None
+        self._photo_job = None
+        self._photo_writer = ThreadPoolExecutor(max_workers=1, thread_name_prefix="stream-photo")
         if self._direct_screen is not None:
             self.menu._first = None
             self.menu.show(None)
 
     def _prepare_first_map_cover(self):
         from contravia.stream.first_cover import FirstMapCover
+        from contravia.stream.street_map import map_style
 
-        if self._direct_screen is None or not self.layers.enabled(TERRAIN):
+        if not self.layers.enabled(TERRAIN):
             return None
         at = self._requested_at
-        if self._direct_screen == "map":
+        normal_play = self._direct_screen is None
+        has_coast = self.terrain._atlas_source is not None
+        size = self.engine.w, self.engine.h
+        if normal_play:
+            # Cover the city around the first driving position while its local cut expands on M.
+            if not has_coast:
+                return None
+            camera = mapview.MapCam(*self._position(at), 7000.0, 0.0)
+        elif self._direct_screen == "map":
             centre = self._position(at) if at is not None else self.terrain.centre
             height = MAP_H if self._direct_height is None else float(self._direct_height)
             camera = mapview.MapCam(*centre, height, self._direct_yaw)
@@ -73,23 +104,36 @@ class NativeFreeDrive(FreeDriveApp):
             camera = mapview.MapCam(*self._position(at), MAP_TOP, 0.0)
         else:
             return None
+        if normal_play or (has_coast and self._direct_screen == "map"
+                           and map_style(mapview.metres_per_pixel(camera, size[1])) == 0):
+            # At physical street widths, publish ground while the detailed cut and road ribbons build.
+            coarse = mapview.MapCam(camera.x, camera.z, 7000.0, camera.yaw)
+            return FirstMapCover(self.engine, self.terrain, coarse, size, self.layers.enabled(COVER),
+                                 self.street_surface, None, map_only=True)
         if self._sea_warmup is not None:
             self._sea_warmup.focus(camera.x, camera.z)
         street_map = self.street_map if self.layers.enabled(STREETS) else None
-        return FirstMapCover(self.engine, self.terrain, camera, (self.engine.w, self.engine.h),
-                             self.layers.enabled(COVER), self.street_surface if street_map is not None else None,
-                             street_map)
+        return FirstMapCover(self.engine, self.terrain, camera, size, self.layers.enabled(COVER),
+                             self.street_surface if street_map is not None else None, street_map)
 
     def _prepare_driving_hud(self, _=None):
         self._driving_hud = DrivingHud(self.engine, self._hud_feed, self.graph, self.hud,
                                       self._minimap_name, self._minimap_caption,
-                                      native=(self._feedback, self.spec, self.clock, self.navigation))
+                                      native=(self._feedback, self.spec, self.clock, self.navigation),
+                                      map_feed=self._menu_input.feed, photo=self._photo_opportunity)
         runtime = self.engine._gui_runtime
         for page in (PAUSE_PAGE, MAP_PAGE):
             runtime.prepare_page(page, [])
         self._presenter._pages.update(pause=PAUSE_PAGE, map=MAP_PAGE)
         self._loading.paint(1.0, *self._size)
         runtime.prepare_page(LOADING_PAGE, self._loading.panels)
+        hints = _hints(self._size[0] * ui.DESIGN_H / self._size[1],
+                       [("ARRASTRAR", "Encuadrar"), ("RUEDA", "Zoom"), ("ESPACIO", "Tomar foto"), ("ESC", "Volver")])
+        runtime.prepare_page(PHOTO_PREVIEW_PAGE, [hints])
+        runtime.prepare_page(PHOTO_CAPTURE_PAGE, [])
+        reframe = _hints(self._size[0] * ui.DESIGN_H / self._size[1],
+                         [("ARRASTRAR", "Encuadra el lugar"), ("RUEDA", "Zoom"), ("ESC", "Volver")])
+        runtime.prepare_page(PHOTO_REFRAME_PAGE, [reframe])
         self._presenter.publish(self._size)
         if self._direct_screen is not None and not self._direct_started:
             self._direct_started = True
@@ -129,11 +173,27 @@ class NativeFreeDrive(FreeDriveApp):
             self._first_map_cover.entered = True
             self._first_map_cover.stage(self.material)
 
+    def _map_ground(self):
+        terrain = self.terrain
+        store = terrain.store
+        for level in range(store.nlevels):
+            rows, cols = store.dims(level)
+            if rows * cols <= 1_048_576:
+                raw = store.window(level, 0, 0, rows, cols)
+                self._map_elevation = level, raw.astype("float32") * 0.1
+                return (terrain.ox, terrain.oz), terrain.step * (1 << level), (rows, cols), raw.astype("<i2", copy=False).tobytes()
+        raise ValueError("packed terrain has no bounded level for map projection")
+
+    def _cartographic_height(self, x, z):
+        level, heights = self._map_elevation
+        return self.terrain._sample(level, x, z, resident=(0, 0, heights)).clip(min=0)
+
     def run(self):
         policy = _contravia_frame.frame_policy(driving=self._direct_screen is not None,
                                               pages=(DRIVING_PAGE, PAUSE_PAGE, 0, 0),
                                               menu=self._menu_input.feed, map_page=MAP_PAGE,
-                                              prepare_teleport=self.building_streamer is not None)
+                                              prepare_teleport=self.building_streamer is not None,
+                                              map_ground=self._map_ground())
         self.engine.run_native(policy, vehicle_feed=self._vehicle_feed, feedback=self._feedback,
                                gui_feed=self._hud_feed, recenter=RECENTRE)
         if self._failure is not None:
@@ -281,6 +341,8 @@ class NativeFreeDrive(FreeDriveApp):
             return
         mode, projection = view
         if mode == MAP_VIEW:
+            if self.menu.current == "card":
+                return
             if self.menu.current != "map":
                 # The native policy already owns this camera; showing the screen must not start a Python flight.
                 self.map = mapview.MapCam(*projection[:4])
@@ -292,6 +354,71 @@ class NativeFreeDrive(FreeDriveApp):
         elif self.menu.current == "map" and mode == 1:
             self.menu.resume() if self.in_drive else self.menu.to_menu()
 
+    def _photo_opportunity(self, car, aspect):
+        routed = None if self.navigation is None else self.navigation.destination_id
+        return photography.opportunity(self.places, self.album, self.terrain, car, aspect,
+                                       routed or self._selected_place_id, buildings=self.layers.enabled(BUILDINGS))
+
+    def _aim_photo(self):
+        if self._photo_place is not None or self._photo_job is not None:
+            return
+        available = self._photo_opportunity(self.car, self._size[0] / self._size[1])
+        if available is not None:
+            place, target, fov, corners = available
+            if self._menu_input.feed.set_photo_target(((*target, fov), corners.tolist())):
+                self._photo_place = place
+                self.clock.pause()
+                return
+        self.hud.note("Detén el carro donde puedas encuadrar el lugar")
+
+    def _map_and_photo_actions(self):
+        action = self._feedback.pending_action()
+        if action is None:
+            return
+        serial, kind, data = action
+        if kind == MAP_FILTER:
+            self.show_places = not self.show_places
+        elif kind == MAP_PLACE:
+            width = self._size[0] * ui.DESIGN_H / self._size[1]
+            mark = self.map_mark(width, mapview.MapCam(*data))
+            if mark is not None and len(mark.ids) == 1:
+                self._selected_place_id = mark.ids[0]
+                self.menu.view_card(self.places.by_id(self._selected_place_id))
+        elif kind == AIM_PHOTO:
+            self._aim_photo()
+        elif kind == CANCEL_PHOTO:
+            self._menu_input.feed.set_photo_target(None)
+            self._photo_place = None
+            self.clock.resume()
+        else:
+            return
+        self._feedback.acknowledge_action(serial)
+
+    def _advance_photo(self):
+        result = self._feedback.take_capture()
+        if result is not None:
+            _, _, _, image, error = result
+            place = self._photo_place
+            if place is not None:
+                self._menu_input.feed.set_photo_target(None)
+                if error is not None or image is None:
+                    self._photo_place = None
+                    self.clock.resume()
+                    self.hud.note("La cámara no pudo guardar la foto")
+                else:
+                    self._photo_job = self._photo_writer.submit(
+                        photography.save, self.album.provinces, place.id, self.clock.now().strftime("%H:%M"), image)
+        if self._photo_job is not None and self._photo_job.done():
+            job, self._photo_job = self._photo_job, None
+            place, self._photo_place = self._photo_place, None
+            try:
+                self.album = job.result()
+            except OSError:
+                self.clock.resume()
+                self.hud.note("No se pudo guardar la foto en el álbum")
+            else:
+                self.menu.view_card(place, back=None)
+
     def _serve(self):
         last = perf_counter()
         try:
@@ -301,6 +428,8 @@ class NativeFreeDrive(FreeDriveApp):
                 self._prepare_teleport()
                 self._read_motion()
                 self._read_view()
+                self._map_and_photo_actions()
+                self._advance_photo()
                 self._advance_start()
                 self._advance_rig()
                 if self._coverage._failure is not None:
@@ -329,6 +458,7 @@ class NativeFreeDrive(FreeDriveApp):
         self._stop.set()
         if self._producer is not None:
             self._producer.join()
+        self._photo_writer.shutdown(wait=True, cancel_futures=False)
         if self._active is not None:
             self._active.close()
             self._active = None

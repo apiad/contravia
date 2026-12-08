@@ -1,0 +1,10 @@
+{
+  "engine": {
+    "commit": "0b45337661ee43d86a1525bfbfd781f59f2ff8d2",
+    "pr": 424
+  },
+  "wheel": {
+    "name": "manifold_gfx-0.11.0-cp314-cp314t-manylinux_2_35_x86_64.whl",
+    "sha256": "fdc191fef1c4f051a0408867e945523be70fd6a95ab3bda154a05cf20268237a"
+  }
+}

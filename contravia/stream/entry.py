@@ -266,9 +266,10 @@ class StreamApp:
         if level < MIN_LEVEL:
             return self.street_surface.mesh(level, a, b)
         coarse = self.street_map.mesh(level, a, b, style=style)
-        if style:
+        structures = getattr(self.street_surface, "structures", None)
+        if style or structures is None:
             return coarse
-        footprint = self.street_surface.structures.portal_fallback(level, a, b)
+        footprint = structures.portal_fallback(level, a, b)
         if footprint is None:
             return coarse
         return self.street_surface.portal_mesh(level, a, b, coarse, footprint)
@@ -356,15 +357,16 @@ class StreamApp:
     def _floor_node(self, level, a, b):
         floor = self.street_surface.block_floor(level, a, b)
         if not floor.is_empty:
-            return self._node(level, a, b, floor=floor)
+            color, surface = self.street_surface.floor_style(level, a, b)
+            return self._node(level, a, b, floor=floor, floor_color=color, floor_surface=surface)
         return None
 
-    def _node(self, level: int, a: int, b: int, *, floor=None):
+    def _node(self, level: int, a: int, b: int, *, floor=None, floor_color=None, floor_surface: int = 0):
         """A node's mesh: the cover's tones and materials only while that layer is on."""
         return self.terrain.mesh(level, a, b, cover=self.layers.enabled(COVER),
                                  nature=self.layers.enabled(NATURE), scatter_clear=self.scatter_clear,
                                  structures=getattr(self.street_surface, "structures", None),
-                                 block_floor=floor)
+                                 block_floor=floor, floor_color=floor_color, floor_surface=floor_surface)
 
 
     def _show_sea(self, opening=None) -> None:

@@ -10,18 +10,30 @@ from threading import Event, Lock, Thread
 
 import numpy as np
 import shapely
+from manifoldx.resources import DETAIL_ASPHALT
 from manifoldx.streaming import MeshData
 
 from contravia.stream import sidewalk_profile, sidewalks
 from contravia.stream.blocks import BlockFaces
 from contravia.stream.street_section import (
-    KERB, MEDIAN, PAVEMENT, REACH, Band, packed_section, section,
+    ASPHALT,
+    FLOOR,
+    KERB,
+    MEDIAN,
+    PAVEMENT,
+    REACH,
+    Band,
+    packed_section,
+    section,
 )
 from contravia.stream.street_section import SURFACE_STEP as STEP
 from contravia.stream.structures import Structures, clip_sections
 
 GRADE_STEP = 20.0
 CLEARANCE = 0.10
+# The engine's surface patterns: asphalt wears its detail shader, and a pavement
+# takes the worn slab pattern the old city draws (contravia.rules.roads.WALK_PATTERN).
+PAVEMENT_SURFACE = 9
 STRUCTURE_HEIGHT = 5.0
 TUNNEL_DEPTH = 8.5
 HEIGHT_TILE = 25.0
@@ -40,6 +52,15 @@ def _expand(bounds, distance):
 
 def _cross(a, b):
     return a[..., 0] * b[..., 1] - a[..., 1] * b[..., 0]
+
+
+def surface_ids(colors):
+    """Return the engine surface pattern of each triangle from its cross-section colour."""
+    colors = np.asarray(colors)
+    ids = np.zeros(len(colors), np.int32)
+    ids[np.all(colors == np.asarray(ASPHALT), axis=1)] = DETAIL_ASPHALT
+    ids[np.all(colors == np.asarray(PAVEMENT), axis=1)] = PAVEMENT_SURFACE
+    return ids
 
 
 def _raised_pieces(triangles, heights, color, layer):
@@ -201,6 +222,7 @@ class StreetSurface(StreetContact):
         self._top_locks = tuple(Lock() for _ in range(32))
         self._blocks = BlockFaces(self)
         self.block_floor = lru_cache(maxsize=128)(self.block_floor)
+        self.floor_style = lru_cache(maxsize=128)(self.floor_style)
         self.structures = Structures(self)
 
     def _layer(self, ref):
@@ -658,6 +680,37 @@ class StreetSurface(StreetContact):
         floor = block.difference(shapely.union_all(road))
         return shapely.transform(floor, lambda xz: xz - [x, z])
 
+    def floor_style(self, level, a, b):
+        """Return the block floor's (colour, engine surface) for the buildings that stand on it.
+
+        A block built over more than walks.DENSE of its land, or CENTRE_DENSE in the old centre, is one
+        paved block in the old game; a park or a sparse block keeps the ground's own material.
+        """
+        floor = self.block_floor(level, a, b)
+        folder = getattr(self.terrain, "folder", None)
+        if floor.is_empty or folder is None or not (folder / "buildings.sqlite").is_file():
+            return FLOOR, 0
+        x, z, _ = self.terrain.node_box(level, a, b)
+        block = shapely.transform(floor, lambda points: points + [x, z])
+        from contravia.stream.building_store import BuildingStore
+        from contravia.walks import CENTRE, CENTRE_DENSE, DENSE
+
+        built, centre = 0.0, False
+        with BuildingStore.discover(folder) as store:
+            for building in store.around(block.bounds):
+                centre = centre or any(name in CENTRE for name in (building.facade or {}).get("regions", ()))
+                for polygon in building.polygons:
+                    ring = np.asarray(polygon[0], dtype=float) * (1, -1) + building.origin
+                    if len(ring) < 4:
+                        continue
+                    footprint = shapely.Polygon(ring)
+                    if footprint.is_valid and block.intersects(footprint):
+                        built += footprint.intersection(block).area
+        share = built / block.area if block.area else 0.0
+        if share >= (CENTRE_DENSE if centre else DENSE):
+            return PAVEMENT, PAVEMENT_SURFACE
+        return FLOOR, 0
+
     def mesh(self, level, a, b, *, structures=True):
         """Return triangles with node-local x/z and absolute y."""
         x, z, side = self.terrain.node_box(level, a, b)
@@ -671,8 +724,8 @@ class StreetSurface(StreetContact):
         triangles[flip] = triangles[flip][:, [0, 2, 1]]
         normals[flip] *= -1
         if structures:
-            from contravia.stream.structures import portal_deck_seams
             from contravia.stream.rules.structures import CONCRETE_COLOR
+            from contravia.stream.structures import portal_deck_seams
 
             shell, paint = clip_sections(self.structures, bounds, level, (a, b))
             seams = portal_deck_seams(self.structures, bounds, level, triangles)
@@ -700,10 +753,12 @@ class StreetSurface(StreetContact):
         if not valid.all():
             triangles, normals, colors, lengths = triangles[valid], normals[valid], colors[valid], lengths[valid]
         normals /= lengths[:, None]
+        surfaces = surface_ids(colors)
         positions = (triangles - [x, 0, z]).reshape(-1, 3).astype(np.float32)
         return MeshData(positions, np.repeat(normals, 3, axis=0).astype(np.float32),
                         np.repeat(colors, 3, axis=0).astype(np.float32),
-                        np.arange(len(positions), dtype=np.uint32))
+                        np.arange(len(positions), dtype=np.uint32),
+                        surfaces=np.repeat(surfaces, 3))
 
     def portal_mesh(self, level, a, b, coarse, footprint):
         """Replace only the excavated corridor in a coarse physical-width mesh."""
@@ -716,7 +771,8 @@ class StreetSurface(StreetContact):
         parts = []
         if coarse is not None:
             local = shapely.transform(footprint, lambda points: points - [x, z])
-            channels = dict(positions=coarse.positions, normals=coarse.normals, colors=coarse.colors)
+            channels = dict(positions=coarse.positions, normals=coarse.normals, colors=coarse.colors,
+                            surfaces=np.zeros(len(coarse.positions), np.int32))
             channels, faces = cut_ground(local, channels, coarse.indices)
             parts.append({name: values[faces.ravel()] for name, values in channels.items()})
         for shape in shapely.get_parts(footprint):
@@ -736,7 +792,9 @@ class StreetSurface(StreetContact):
         parts.append(_portal_channels(shell, colors, offset))
         positions, normals, colors = (np.concatenate([part[key] for part in parts]).astype(np.float32)
                                       for key in ("positions", "normals", "colors"))
-        return MeshData(positions, normals, colors, np.arange(len(positions), dtype=np.uint32))
+        surfaces = np.concatenate([part["surfaces"] for part in parts]).astype(np.int32)
+        return MeshData(positions, normals, colors, np.arange(len(positions), dtype=np.uint32),
+                        surfaces=surfaces)
 
     def grade_offset(self, ref, stations, length):
         """Return the edge's vertical offset at original-direction stations.
@@ -1014,7 +1072,8 @@ def _portal_channels(triangles, colors, offset, *, upward=False):
         triangles[flip] = triangles[flip][:, [0, 2, 1]]
         normals[flip] *= -1
     return dict(positions=(triangles - offset).reshape(-1, 3),
-                normals=np.repeat(normals, 3, axis=0), colors=np.repeat(colors, 3, axis=0))
+                normals=np.repeat(normals, 3, axis=0), colors=np.repeat(colors, 3, axis=0),
+                surfaces=np.repeat(surface_ids(colors), 3))
 
 
 def _hits(triangles, point):

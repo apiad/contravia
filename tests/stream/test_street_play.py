@@ -167,7 +167,8 @@ def test_player_follows_terrain_cut_and_clears_teleport(junction, monkeypatch):
             engine.input._begin_frame()
             app.frame(None, 1 / 60)
             if app.streamer is not None and app.street_streamer is not None:
-                assert app.street_streamer.drawn() <= app.streamer.drawn()
+                terrain_cut = app.streamer.drawn() or set(app.streamer.street_startup)
+                assert app.street_streamer.drawn() <= terrain_cut
 
         until(frame, lambda: app.street_streamer.visible_levels().get(0))
         app._layers_event({"streets": 0})
