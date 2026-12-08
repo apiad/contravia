@@ -1,6 +1,9 @@
 """The terrain answers heights and builds a node the streamer can draw."""
 
 import numpy as np
+import shapely
+
+from contravia import coast
 
 from contravia.rules.ground import GROUND, SEA
 from contravia.stream.ctr import Writer
@@ -75,6 +78,18 @@ def test_the_coast_is_cut_exactly_at_the_sea(tmp_path):
         assert len(land.indices) == 3 * (16 + 2) ** 2 * 2 and land.positions[land.indices, 1].min() > SEA
         # a node with nothing but sea is an empty cell, not a mesh of zero triangles
         assert t.mesh(0, 0, 0) is None
+    finally:
+        t.close()
+
+
+def test_coarse_terrain_respects_mapped_water_even_if_the_mip_is_elevated(tmp_path):
+    coast.save(shapely.box(3100, 0, 8000, 8000), tmp_path / coast.NAME)
+    t = terrain(tmp_path)
+    try:
+        assert float(t.height(2160, 2160)) > SEA
+        assert t.mesh(4, 1, 1) is None
+        assert t.mesh(4, 3, 1) is not None
+        assert t.mesh(0, 24, 24) is not None
     finally:
         t.close()
 

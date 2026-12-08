@@ -26,8 +26,10 @@ from pathlib import Path
 from threading import Lock
 
 import numpy as np
+import shapely
 from manifoldx.streaming import MeshData
 
+from contravia import coast as coastline
 from contravia.rules.cover import shade
 from contravia.rules.ground import GROUND, SEA
 from contravia.stream.cover import blend_table, close_tone
@@ -60,6 +62,11 @@ class Terrain:
         # what the shore is made of, if this build has it; a data folder without shore.src has no band
         self.folder = folder = Path(path).parent
         self.coast = Coast.load(folder / "shore.src")
+        shoreline = folder / coastline.NAME
+        land = coastline.load(shoreline) if shoreline.is_file() else None
+        self._atlas_land = None if land is None or land.is_empty else land
+        if self._atlas_land is not None:
+            shapely.prepare(self._atlas_land)
         from contravia.causeway import Causeways
         from contravia.water import Water
 
@@ -266,6 +273,14 @@ class Terrain:
             classes = self.store.classes(level_of_mip, r0, c0, r1, c1)
             codes = _nearest(classes, v - r0, u - c0)
             minors = _nearest(self.store.minority(level_of_mip, r0, c0, r1, c1), v - r0, u - c0)
+        if mesh_level >= 2 and self._atlas_land is not None:
+            # A coarse elevation sample averages land into water. The recorded coastline
+            # supplies the dry side for the overview, while close meshes retain their shore.
+            world_x, world_z = np.meshgrid(gx, gz)
+            dry = shapely.intersects_xy(self._atlas_land, world_x, world_z)
+            if q <= 160 and self.causeways is not None and not dry.all():
+                dry |= self.causeways.top(world_x, world_z) >= SEA
+            heights[~dry] = np.minimum(heights[~dry], 0.0)
         # The apron: the outer ring drops, so a level's seam has no vertical gap to see through.
         drop = min(MAX_DROP, max(MIN_DROP, self.error(level)))
         heights[0, :] -= drop
@@ -338,8 +353,6 @@ class Terrain:
                     field[0], x0, z0, positions, normals, colors, weights, surf, faces)
 
         if structures is not None and mesh_level <= 1:
-            import shapely
-
             from contravia.stream.structures import cut_ground
 
             embankment = structures.embankment(level, a, b)
