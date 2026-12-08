@@ -152,7 +152,8 @@ impl PhotoView {
             self.pitch -= input.pointer_delta[1] * 0.002 / self.zoom;
         }
         self.pitch = self.pitch.clamp(-1.48, 1.48);
-        self.zoom = (self.zoom * (input.wheel[1].clamp(-8.0, 8.0) * 0.12).exp()).clamp(1.0, 3.0);
+        // Scroll up (a negative wheel delta, as the desktop reports it) zooms in, the map's direction.
+        self.zoom = (self.zoom * (-input.wheel[1].clamp(-8.0, 8.0) * 0.12).exp()).clamp(1.0, 3.0);
     }
 
     pub(super) fn composition(&self, bounds: [[f64; 3]; 8], size: [u32; 2]) -> (Pose, f64, bool) {
@@ -571,6 +572,27 @@ mod tests {
         let after = map.ground_at(input.pointer, input.size).unwrap();
         assert!(map.height < 430.0);
         assert!(after.iter().zip(before).all(|(a, b)| (a - b).abs() < 1e-9));
+    }
+
+    #[test]
+    fn photo_wheel_zooms_in_when_scrolled_up_like_the_map() {
+        let input = FrameInput {
+            vehicle_position: [0.0, 0.0, 0.0],
+            vehicle_ground_height: 0.0,
+            ..FrameInput::default()
+        };
+        let mut photo = PhotoView::new(&input, [10.0, 5.0, 0.0], 60.0);
+        assert_eq!(photo.zoom, 1.0);
+        photo.adjust(&FrameInput {
+            wheel: [0.0, -100.0],
+            ..FrameInput::default()
+        });
+        assert!(photo.zoom > 1.0, "scroll up must zoom in: {}", photo.zoom);
+        photo.adjust(&FrameInput {
+            wheel: [0.0, 100.0],
+            ..FrameInput::default()
+        });
+        assert!((photo.zoom - 1.0).abs() < 1e-9, "scroll down must zoom back out: {}", photo.zoom);
     }
 
     #[test]

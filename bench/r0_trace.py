@@ -279,6 +279,12 @@ def positive_callback(query, dt):
     time.sleep(0.001)
 
 
+def substeps(app):
+    """The Python car's substeps, or zero when the native contact policy drives it."""
+    driven = getattr(app, "driven", None)
+    return 0 if driven is None else int(driven.substeps)
+
+
 def replay(args):
     from contravia.stream.cli import select_core
 
@@ -380,7 +386,7 @@ def replay(args):
             samples.append({
                 "frame": index + 1, "wall_ns": time.perf_counter_ns(), "waiting": app.waiting(),
                 "position": [app.car.x, app.car.z, app.car.y],
-                "substeps": app.driven.substeps,
+                "substeps": substeps(app),
                 "speed": app.car.speed,
                 "autopilot_index": app.autopilot[1] if app.autopilot else None,
                 "streams": {name: streamer.stats() for name, streamer in (
@@ -427,8 +433,13 @@ def replay(args):
             span[6] - span[5] < 1_000_000 for span in controls
         ):
             raise RuntimeError("positive-control count or latency mismatch")
-    git = subprocess.check_output(["git", "rev-parse", "HEAD"],
-                                  cwd=Path(__file__).resolve().parents[1], text=True).strip()
+    git = os.environ.get("R0_CHECKOUT")
+    if not git:
+        try:
+            git = subprocess.check_output(["git", "rev-parse", "HEAD"],
+                                          cwd=Path(__file__).resolve().parents[1], text=True).strip()
+        except (OSError, subprocess.CalledProcessError):
+            git = "unknown"
     record = {
         "schema": 2, "game_reference": GAME_REFERENCE, "engine_reference": ENGINE_REFERENCE,
         "checkout": git, "engine_binary_sha256": native_hash, "pack_sha256": inputs,

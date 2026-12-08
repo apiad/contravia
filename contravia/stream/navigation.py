@@ -90,8 +90,12 @@ class Navigation:
             (revision, job), self.job = self.job, None
             if revision == self._revision:
                 try:
-                    self.points = job.result()
-                    status = "ready" if self.points is not None else "unreachable"
+                    points = job.result()
+                    empty = points is not None and len(points) < 2
+                    if empty:
+                        points = None  # a route from a point to itself has no line to draw
+                    self.points = points
+                    status = "ready" if points is not None or empty else "unreachable"
                 except SearchLimit:
                     self.points = None
                     status = "search limit"
@@ -124,7 +128,7 @@ class Navigation:
         if self.map_feed is None:
             return
         points = self.points
-        if points is None:
+        if points is None or len(points) < 2:
             self.map_feed.publish_route([])
             return
         import shapely
@@ -143,6 +147,8 @@ class Navigation:
 
     @staticmethod
     def _draw(lines, points, key):
+        if points is None or len(points) < 2:
+            return
         ox, oz, mpp = key
         p = points - (ox, 0, oz)
         lines.set(CASING, p[:-1], p[1:], INK, 7)
@@ -210,7 +216,8 @@ class Navigation:
 
     def state(self):
         return {"status": self.status, "destination": self.destination,
-                "destination_id": self.destination_id, "segments": 0 if self.points is None else len(self.points) - 1,
+                "destination_id": self.destination_id,
+                "segments": 0 if self.points is None else max(0, len(self.points) - 1),
                 "visible": self.drawn is not None}
 
     def close(self):
