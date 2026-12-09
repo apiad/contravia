@@ -97,6 +97,13 @@ class Panel:
                              style_overrides={"padding": 0, "bg": "#000000ff"})
         self.shown = False
 
+    def paint(self, alpha, width, height):
+        self.back.style_overrides = {**self.back.style_overrides, "bg": ui.alpha("#000000", alpha),
+                                     "width": int(ui.DESIGN_H * width / max(height, 1)) + 80,
+                                     "height": ui.DESIGN_H + 80}
+        self.logo.style_overrides = {**self.logo.style_overrides, "opacity": alpha}
+        self.line.style_overrides = {**self.line.style_overrides, "fg": ui.alpha(ui.PAPER, alpha)}
+
     def show(self, alpha: float) -> None:
         """Draw it at `alpha` (0 takes it off), kept over every other panel."""
         g = self.engine.gui
@@ -106,11 +113,7 @@ class Panel:
                     g.remove(p)
                 self.shown = False
             return
-        self.back.style_overrides = {**self.back.style_overrides, "bg": ui.alpha("#000000", alpha),
-                                     "width": int(ui.DESIGN_H * self.engine.w / max(self.engine.h, 1)) + 80,
-                                     "height": ui.DESIGN_H + 80}
-        self.logo.style_overrides = {**self.logo.style_overrides, "opacity": alpha}
-        self.line.style_overrides = {**self.line.style_overrides, "fg": ui.alpha(ui.PAPER, alpha)}
+        self.paint(alpha, self.engine.w, self.engine.h)
         if not self.shown or [id(p) for p in list(g)[-len(self.panels):]] != [id(p) for p in self.panels]:
             for p in self.panels if self.shown else ():
                 g.remove(p)

@@ -125,7 +125,9 @@ def test_country_width_follows_view_scale_at_l6(ground):
     style = map_style(1100)
     assert style == map_style(1400) == 1024
     assert map_style(500) == 512
-    assert map_style(15) == 0
+    assert map_style(15) == 16
+    assert map_style(8) == 8
+    assert map_style(3) == 0
     map_view = world_triangles(roads, node, style=style)
     side = ground.node_box(*node)[2]
     pitch = side / _atlas_resolution(side, style)

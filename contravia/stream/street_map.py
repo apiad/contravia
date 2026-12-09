@@ -17,10 +17,11 @@ from contravia.stream.world import APRON, N, _bilinear
 MIN_LEVEL = 2
 COUNTRY_LEVEL = 9  # Graph prominence query, independent of the drawn terrain level.
 COUNTRY_SCALE = 128  # metres per pixel
-STYLE_START = 16
+STYLE_START = 4
 # Same mustard and paper pigments as the atlas, in linear RGB.
 ATLAS_MAIN = tuple((channel / 255) ** 2.2 for channel in (242, 193, 78))
-ATLAS_STREETS = tuple((channel / 255) ** 2.2 for channel in (244, 239, 228))
+ATLAS_STREETS = tuple((channel / 255) ** 2.2 for channel in (228, 218, 196))
+MAIN_WIDTH = 8.0
 CLEARANCE = 0.10
 STRUCTURE_HEIGHT = 5.0
 UNPAVED = {"dirt", "earth", "gravel", "unpaved", "ground", "sand"}
@@ -292,7 +293,7 @@ def _strip(points, half, tolerance, joins_start, joins_end, ramps):
     return faces, distances
 
 
-def _mesh_arrays(xz, y, step, style, gravel=None):
+def _mesh_arrays(xz, y, step, style, secondary=None):
     # MeshData is float32. Reject zero-area slivers in that representation.
     local = (xz * step).astype(np.float32)
     signed = _cross(local[:, 1] - local[:, 0], local[:, 2] - local[:, 0])
@@ -306,10 +307,12 @@ def _mesh_arrays(xz, y, step, style, gravel=None):
     norm = np.cross(positions[:, 1] - positions[:, 0], positions[:, 2] - positions[:, 0])
     norm /= np.linalg.norm(norm, axis=1)[:, None]
     if style:
-        ink = ATLAS_MAIN if style >= COUNTRY_SCALE else ATLAS_STREETS
-        colors = np.broadcast_to(np.float32(ink), (len(positions), 3))
+        if secondary is None:
+            colors = np.broadcast_to(np.float32(ATLAS_MAIN), (len(positions), 3))
+        else:
+            colors = np.where(secondary[valid, None], ATLAS_STREETS, ATLAS_MAIN).astype(np.float32)
     else:
-        colors = np.where(gravel[valid, None], GRAVEL, ASPHALT).astype(np.float32)
+        colors = np.where(secondary[valid, None], GRAVEL, ASPHALT).astype(np.float32)
     return positions.reshape(-1, 3), np.repeat(norm, 3, axis=0), np.repeat(colors, 3, axis=0)
 
 class StreetMap:
@@ -350,9 +353,10 @@ class StreetMap:
         return _strip(points, *args)
 
     def _ribbons(self, edges, origin, step, style, ramps, near_rim):
-        visual_width = 1.4 * style
         strips, grades, surfaces = [], [], []
         for ref, points, width, surface, layer, joins_start, joins_end in edges:
+            minor = width < MAIN_WIDTH
+            visual_width = (0.9 if minor else 1.7) * style
             half = max(width, visual_width) / 2
             tolerance = half / 4 if visual_width else min(2.0, half / 4)
             args = (half, tolerance, joins_start, joins_end, ramps)
@@ -372,7 +376,7 @@ class StreetMap:
                 grade = layer * STRUCTURE_HEIGHT + bias
                 grades.extend([(grade, grade, grade)] * len(faces))
             strips.extend(faces)
-            surfaces.extend([gravel] * len(faces))
+            surfaces.extend([minor if style else gravel] * len(faces))
         if not strips:
             return None
         triangles = (np.asarray(strips) - origin) / step
@@ -385,7 +389,7 @@ class StreetMap:
         return triangles[keep_area], np.asarray(grades)[keep][keep_area], np.asarray(surfaces)[keep][keep_area]
 
     def _node_triangles(self, ribbons, origin, step, heights, style, near_rim):
-        triangles, grade, gravel = ribbons
+        triangles, grade, secondary = ribbons
         xz, y, rows = _drape(triangles, heights)
         if near_rim:
             xz, y, rows = _near_rim(xz, y, rows, origin, step, self.terrain)
@@ -402,7 +406,7 @@ class StreetMap:
             y[varying] += u * (gb - ga)[:, None] + v * (gc - ga)[:, None]
         if style:
             y = np.where(grade[:, :1] >= CLEARANCE, np.maximum(y, WATER_Y + CLEARANCE), y)
-        return _mesh_arrays(xz, y, step, style, gravel[rows])
+        return _mesh_arrays(xz, y, step, style, secondary[rows])
 
     def mesh(self, level, a, b, *, style=0):
         """Return the carriageways in this terrain square, or None for an empty square."""

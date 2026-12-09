@@ -124,6 +124,25 @@ def test_shared_border_at_multiple_lods(fine, coarse, border):
     assert matched > 100
 
 
+@pytest.mark.parametrize("layer", [-1, 1])
+def test_structure_deck_shares_its_indexable_edges_at_mixed_lod(layer):
+    graph = Graph([(5, 12), (100, 12)], [(0, 1, [], {"layer": layer})])
+    surface = StreetSurface(Ground(), graph)
+
+    def edges(mesh):
+        sides = mesh[:, [[0, 1], [1, 2], [2, 0]]].reshape(-1, 2, 3)
+        boundary = sides[np.isclose(sides[:, :, 0], 40).all(axis=1)]
+        return {
+            tuple(sorted(tuple(point) for point in edge))
+            for edge in np.rint(boundary[:, :, 1:] * 1000).astype(int)
+        }
+
+    fine = edges(triangles(surface, 0, 1, 0))
+    coarse = edges(triangles(surface, 1, 1, 0))
+    assert len(fine) > 1
+    assert fine == coarse
+
+
 @pytest.mark.parametrize("angles", [(0, 90, 180), (0, 90, 180, 270), (8, 63, 180, 240),
                                      (11, 34, 141, 230, 327), (8, 15, 73, 176, 230, 300)])
 def test_ordered_intersections_have_one_continuous_top(angles):
@@ -922,3 +941,24 @@ def test_sidewalk_turn_fills_the_join_but_keeps_open_ends_flat():
     assert not pavement.covers(shapely.Point(1, -5.5))
     assert not pavement.covers(shapely.Point(-4.5, 1))
     assert pavement.intersection(road).area == 0
+
+
+def test_surface_patterns_follow_the_cross_section_colours():
+    from manifoldx.resources import DETAIL_ASPHALT
+
+    from contravia.stream.street_section import ASPHALT, KERB, PAVEMENT
+    from contravia.stream.streets import PAVEMENT_SURFACE, surface_ids
+
+    ids = surface_ids(np.array([ASPHALT, PAVEMENT, KERB, (0.76, 0.75, 0.67)], dtype=float))
+    assert ids.tolist() == [DETAIL_ASPHALT, PAVEMENT_SURFACE, 0, 0]
+
+
+def test_rendered_street_mesh_carries_the_engine_surface_ids():
+    from manifoldx.resources import DETAIL_ASPHALT
+
+    graph = Graph([(0, 0), (20, 0)], [(0, 1, [], {})])
+    surface = StreetSurface(Ground(), graph)
+    mesh = surface.mesh(0, 0, 0)
+    assert mesh is not None and mesh.surfaces is not None
+    assert len(mesh.surfaces) == len(mesh.positions)
+    assert DETAIL_ASPHALT in set(mesh.surfaces[mesh.indices[::3]].tolist())

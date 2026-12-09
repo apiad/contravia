@@ -1,6 +1,12 @@
 """The terrain answers heights and builds a node the streamer can draw."""
 
+from concurrent.futures import ThreadPoolExecutor
+from threading import Barrier
+
 import numpy as np
+import shapely
+
+from contravia import coast
 
 from contravia.rules.ground import GROUND, SEA
 from contravia.stream.ctr import Writer
@@ -79,6 +85,57 @@ def test_the_coast_is_cut_exactly_at_the_sea(tmp_path):
         t.close()
 
 
+def test_coarse_terrain_respects_mapped_water_even_if_the_mip_is_elevated(tmp_path):
+    coast.save(shapely.box(3100, 0, 8000, 8000), tmp_path / coast.NAME)
+    t = terrain(tmp_path)
+    try:
+        assert float(t.height(2160, 2160)) > SEA
+        assert t.mesh(4, 1, 1) is None
+        assert t.mesh(4, 3, 1) is not None
+        assert t.mesh(0, 24, 24) is not None
+    finally:
+        t.close()
+
+
+def test_overview_keeps_a_channel_narrower_than_its_sample_spacing(tmp_path):
+    channel = shapely.box(2302, 0, 2308, 8000)
+    coast.save(shapely.box(0, 0, 8000, 8000).difference(channel), tmp_path / coast.NAME)
+    t = terrain(tmp_path)
+    try:
+        for level, a, b in ((2, 6, 6), (3, 3, 3), (4, 1, 1)):
+            ground = t.mesh(level, a, b)
+            x, z, _ = t.node_box(level, a, b)
+            plan = ground.positions[ground.indices.reshape(-1, 3)][..., [0, 2]] + [x, z]
+            triangles = shapely.polygons(plan)
+            assert not shapely.intersects(triangles, shapely.LineString([(2305, 2190), (2305, 2460)])).any()
+            assert shapely.covers(triangles, shapely.Point(2280, 2350)).any()
+            assert shapely.covers(triangles, shapely.Point(2330, 2350)).any()
+    finally:
+        t.close()
+
+
+def test_coast_mesh_builders_do_not_share_prepared_geos_geometry(tmp_path):
+    coast.save(shapely.box(2200, 0, 8000, 8000), tmp_path / coast.NAME)
+    t = terrain(tmp_path)
+    together = Barrier(2)
+
+    def worker():
+        land = t._coast_for_worker()
+        together.wait(timeout=10)
+        for _ in range(8):
+            assert t.mesh(3, 3, 3) is not None
+        return land
+
+    try:
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            first = pool.submit(worker)
+            second = pool.submit(worker)
+            assert first.result() is not second.result()
+            assert first.result().equals(second.result())
+    finally:
+        t.close()
+
+
 def test_the_tree_exists_inside_the_island_and_not_outside(tmp_path):
     t = terrain(tmp_path)
     try:
@@ -89,5 +146,21 @@ def test_the_tree_exists_inside_the_island_and_not_outside(tmp_path):
         assert 0 <= t.mip(90.0) <= t.store.nlevels - 1
         assert t.mip(90_000.0) == t.store.nlevels - 1
         assert 0 <= t.centre[0] <= 80 * 90
+    finally:
+        t.close()
+
+
+def test_native_cut_keys_match_exists_on_every_level(tmp_path):
+    t = terrain(tmp_path)
+    try:
+        # A clipped root and fractional cell size exercise both edges of the rectangle.
+        t.cell, t.levels, t.origin = 211.25, 6, (-4, -7)
+        keys, offsets = t._native_cut_keys()
+        assert keys.dtype == np.uint64
+        assert offsets[0] == 0 and offsets[-1] == len(keys)
+        for level in range(t.levels + 1):
+            side = 1 << (t.levels - level)
+            expected = [(a << 32) | b for a in range(side) for b in range(side) if t.exists(level, a, b)]
+            assert keys[offsets[level]:offsets[level + 1]].tolist() == expected
     finally:
         t.close()

@@ -142,3 +142,12 @@ def test_bench_takes_the_showcase_flags(monkeypatch):
     assert seen["size"] == (800, 600)
     contravia.cli.main(["bench", "--compare"])
     assert "compare" in seen
+
+
+def test_r0_substeps_tolerates_a_native_driven_car():
+    from types import SimpleNamespace
+
+    from bench.r0_trace import substeps
+
+    assert substeps(SimpleNamespace(driven=None)) == 0
+    assert substeps(SimpleNamespace(driven=SimpleNamespace(substeps=7))) == 7

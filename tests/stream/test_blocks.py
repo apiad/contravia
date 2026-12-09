@@ -4,10 +4,12 @@ from math import cos, sin, tau
 
 import numpy as np
 import pytest
+import shapely
 
-from contravia.stream.blocks import BlockFaces
+from contravia.stream.blocks import BlockFace, BlockFaces
 from contravia.stream.road_network import normalize
 from contravia.stream.streets import StreetSurface
+from contravia.stream.structures import cut_ground
 from tests.stream.test_streets import Graph, Ground
 
 
@@ -137,4 +139,113 @@ def test_tile_faces_are_computed_once_and_cached():
     assert surface.blocks.computes == 1
     second = surface.blocks.at(0, 2, 2)
     assert surface.blocks.computes == 1
-    assert first is second and first
+    assert first and first[0] is second[0]
+    assert surface.blocks.at(0, 3, 2)[0] is first[0]
+    assert surface.blocks.at(1, 1, 1)[0] is first[0]
+    assert surface.blocks.computes == 1
+
+
+def test_block_regions_reopen_from_cache_and_ignore_changed_pack(tmp_path):
+    def packed_surface():
+        surface = square()
+        surface.terrain.folder = tmp_path
+        surface.graph._signature = (1, 2, 3, 4, 5)
+        return surface
+
+    terrain = tmp_path / "island.ctr"
+    terrain.write_bytes(b"old")
+    original = packed_surface()
+    face, = original.blocks.at(0, 2, 2)
+    assert original.blocks.computes == 1
+
+    reopened = packed_surface()
+    cached, = reopened.blocks.at(1, 1, 1)
+    assert (cached.id, cached.sources) == (face.id, face.sources)
+    assert cached.polygon.equals_exact(face.polygon, 0)
+    assert reopened.blocks.computes == 0
+
+    terrain.write_bytes(b"new terrain")
+    changed = packed_surface()
+    assert changed.blocks.at(0, 2, 2)[0].id == face.id
+    assert changed.blocks.computes == 1
+
+
+def test_block_floor_trims_the_rendered_top_across_tiles(monkeypatch):
+    surface = square()
+    # Deliberately overrun the road with the input face to exercise the final trim.
+    block = BlockFace(1, shapely.box(75, 35, 105, 45), ())
+    monkeypatch.setattr(surface.blocks, "at", lambda *_: (block,))
+    floors = []
+    for a in (3, 4, 5):
+        x, z, side = surface.terrain.node_box(0, a, 2)
+        floor = shapely.transform(surface.block_floor(0, a, 2), lambda xz, offset=(x, z): xz + offset)
+        road, _ = surface._top(0, a, 2)
+        road = shapely.union_all(shapely.polygons(road[..., [0, 2]]))
+        expected = block.polygon.intersection(shapely.box(x, z, x + side, z + side)).difference(road)
+        assert floor.symmetric_difference(expected).area < 1e-8
+        assert floor.intersection(road).area < 1e-8
+        floors.append(floor)
+    assert floors[0].intersection(floors[1]).length == pytest.approx(5)
+    assert floors[0].intersection(floors[1]).area == 0
+    assert 0 < sum(floor.area for floor in floors) < 150
+
+
+def test_block_floor_replaces_terrain_on_the_same_slope_and_leaves_water():
+    from manifoldx.resources import SURFACE_WATER
+
+    points = np.array([[0, 2, 0], [0, 5, 6], [6, 8, 0],
+                       [6, 8, 0], [0, 5, 6], [6, 11, 6]], dtype=np.float32)
+    channels = {
+        "positions": points,
+        "normals": np.tile([-1, 1, -0.5], (6, 1)),
+        "colors": np.ones((6, 3)),
+        "surfaces": np.array([0] * 3 + [SURFACE_WATER] * 3),
+    }
+    floor = shapely.box(1, 1, 5, 5)
+    color = (0.44, 0.41, 0.36)
+    mesh, faces = cut_ground(floor, channels, np.arange(6), floor_color=color)
+    tris = mesh["positions"][faces]
+    x, y, z = np.moveaxis(tris, -1, 0)
+    np.testing.assert_allclose(y, 2 + x + 0.5 * z, atol=1e-6)
+    polys = shapely.polygons(tris[..., [0, 2]])
+    assert sum(shapely.area(polys)) == pytest.approx(36)
+    assert shapely.union_all(polys).area == pytest.approx(36)
+    painted = (mesh["colors"][faces[:, 0]] == color).all(axis=1)
+    assert sum(shapely.area(polys[painted])) == pytest.approx(8)
+    np.testing.assert_array_equal(faces[mesh["surfaces"][faces[:, 0]] == SURFACE_WATER], [[3, 4, 5]])
+
+
+def test_folded_corridor_is_repaired_before_precision_reduction(monkeypatch):
+    surface = square()
+    # The corridor sides cross at a tight bend. Snap the repaired ribbon, not the bow tie.
+    left = np.array([[0, 0, 0], [4, 0, 4], [8, 0, 0]])
+    right = np.array([[8, 0, 4], [4, 0, 0], [0, 0, 4]])
+    monkeypatch.setattr(surface, "ground_corridor_boundary", lambda ref: (ref, (left, right)))
+    *_, ribbon = surface.blocks._corridor(1)
+    assert ribbon.is_valid
+    assert ribbon.area == pytest.approx(16)
+
+
+def test_native_floor_builder_passes_the_footprint_to_the_terrain():
+    from types import SimpleNamespace
+    from unittest.mock import Mock
+
+    from contravia.stream.entry import StreamApp
+    from contravia.stream.layers import Layers
+
+    app = StreamApp.__new__(StreamApp)
+    footprint = shapely.box(1, 2, 10, 20)
+    structures = object()
+    app.street_surface = SimpleNamespace(block_floor=Mock(return_value=footprint),
+                                         floor_style=Mock(return_value=((0.40, 0.38, 0.34), 9)),
+                                         structures=structures)
+    app.terrain = SimpleNamespace(mesh=Mock())
+    app.layers = Layers()
+    app.scatter_clear = None
+
+    assert app._floor_node(0, 3, 5) is app.terrain.mesh.return_value
+    app.street_surface.block_floor.assert_called_once_with(0, 3, 5)
+    app.street_surface.floor_style.assert_called_once_with(0, 3, 5)
+    app.terrain.mesh.assert_called_once_with(0, 3, 5, cover=True, nature=True, scatter_clear=None,
+                                            structures=structures, block_floor=footprint,
+                                            floor_color=(0.40, 0.38, 0.34), floor_surface=9)
