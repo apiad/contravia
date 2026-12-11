@@ -4,6 +4,11 @@ Native 1440 x 900 captures of the Cuba pack with the closed ground-level block f
 `contravia.stream.blocks` drawn over the streets. Face numbers and areas are the ones the module returned
 for a 200 m x 200 m window; the images are review evidence, not a rendered layer.
 
+Pack: `cuba-latest.osm.pbf` sha256 `3af3cc84e9159c0dbd467bb9f1623cfb341a04c12a76d2d31fc264ab9be411db`;
+`streets.ctg` is CTG v4 with road rules 5, 434,066 edges and 337,568 nodes (772,952,064 bytes), and
+`island.ctr` is 16,661,411 bytes. The street topology and rules did not change between the slice base
+`4b559f0` and the integrated base this evidence was checked against.
+
 | image | site | world (x, z) | faces | area |
 | --- | --- | --- | ---: | ---: |
 | `2026-12-03-block-faces-linea.png` | Línea y G, La Habana | (-3367, -655) | 11 | 91,825 m² |
