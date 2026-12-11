@@ -41,11 +41,11 @@ def ground_material(engine):
     return StandardMaterial("#ffffff", roughness=0.95, vertex_colors=True, faded=True, baked=tiles)
 
 
-def street_material():
+def street_material(*, faded=False):
     """Use the vertex-color pipeline without the ground's texture array."""
     from manifoldx.resources import StandardMaterial
 
-    return StandardMaterial("#ffffff", roughness=0.95, vertex_colors=True)
+    return StandardMaterial("#ffffff", roughness=0.95, vertex_colors=True, faded=faded)
 
 
 def upload_ground_tiles(engine, tiles):

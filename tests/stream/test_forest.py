@@ -4,8 +4,8 @@ from datetime import date
 
 import numpy as np
 
-from contravia.stream.ctr import Writer
 from contravia.forest import Stand
+from contravia.stream.ctr import Writer
 from contravia.stream.forest import Forest, _prepare
 from contravia.stream.world import Terrain
 
@@ -141,3 +141,142 @@ def test_distant_mesh_preserves_silhouette_and_seasonal_pigments():
         assert np.allclose(linear(tree["colors"][vertices:end]), target, atol=1e-6)
         vertices = end
     assert len(tree["indices"]) == sum(len(geo["indices"]) for geo in parts.values())
+
+
+class _RecordingNative:
+    """A native graphics stand-in that records streamed instance publication and transitions."""
+
+    def __init__(self):
+        self.published = {}
+        self.transitions = []
+        self.removed = []
+        self.results = {}
+        self.hidden = []
+        self.discarded = []
+
+    def stream_instances(self, identity, version, mesh, material, anchor, transforms, layer, tint,
+                         initial_fade=None):
+        self.published[(identity, version)] = {
+            "rows": len(transforms) // 10, "initial_fade": initial_fade}
+        return True
+
+    def stream_result(self, version):
+        return self.results.pop(version, None)
+
+    def stream_transition(self, receipt, incoming, outgoing, duration):
+        self.transitions.append((receipt, tuple(incoming), tuple(outgoing), duration))
+        return True
+
+    def stream_remove(self, identity, version):
+        self.removed.append((identity, version))
+        return True
+
+    def stream_cancel(self, identity, version):
+        return True
+
+    def stream_hide(self, identity, version):
+        self.hidden.append((identity, version))
+
+    def stream_discard_results(self, versions):
+        self.discarded.extend(versions)
+
+
+class _FakeEngine:
+    """Only what Forest's native publication path asks of an engine."""
+
+    def __init__(self):
+        import itertools
+        from types import SimpleNamespace
+
+        self._graphics = _RecordingNative()
+        self._cell_versions = itertools.count(1)
+        self.camera = SimpleNamespace(layers=None)
+
+    def _register_component(self, component):
+        self.registered = component
+
+    def _mesh(self, geometry):
+        return geometry
+
+    def _material(self, material):
+        return material
+
+
+def test_native_streamed_vegetation_fades_in_crossfades_and_holds_coverage():
+    from contravia.stream.forest import FADE_SECONDS, Batch, Forest, Plot
+
+    engine = _FakeEngine()
+    forest = Forest(engine, terrain=None, day=date(2026, 11, 30), workers=1)
+    node = (0, 0, 0)
+
+    def batch(ids, row):
+        return Batch(np.asarray(ids), {"row": row}, np.zeros((len(ids), 3)),
+                     native_rows=((0.0, 0.0, 0.0), [0.0] * (10 * len(ids)), None))
+
+    def step():
+        forest._step_native([node])
+
+    try:
+        assert forest.material.faded and forest.grass_material.faded
+        assert engine.registered.__name__ == "Fade"
+
+        plot = forest.plots[node] = Plot()
+        plot.plants = (None, np.empty((0, 3)))
+        plot.batches = {("tree", "old"): batch([0, 1], "old")}
+        step()
+        first = next(iter(plot.pending.values()))
+        assert engine._graphics.published[(first[1], first[2])]["initial_fade"] == 0.0
+        assert first[1][2] == first[2]  # the identity carries its own version
+
+        engine._graphics.results[first[2]] = True
+        step()
+        receipt, incoming, outgoing, duration = engine._graphics.transitions[-1]
+        assert duration == FADE_SECONDS and incoming == ((first[1], first[2]),) and outgoing == ()
+        assert set(plot.live) == {("tree", "old")}
+        engine._graphics.results[receipt] = True
+        step()
+        assert plot.transition is None
+
+        # A LOD swap keeps the old group resident until the new group is acknowledged.
+        plot.batches = {("tree", "new"): batch([0], "new")}
+        step()
+        new = plot.pending[("tree", "new")]
+        assert ("tree", "old") in plot.live
+        engine._graphics.results[new[2]] = True
+        step()
+        receipt, incoming, outgoing, duration = engine._graphics.transitions[-1]
+        assert incoming == ((new[1], new[2]),) and outgoing == ((first[1], first[2]),)
+        assert ("tree", "new") in plot.live and ("tree", "old") not in plot.live
+        assert (first[1], first[2]) not in engine._graphics.removed
+
+        # The old group is only removed after the complementary fade completes.
+        engine._graphics.results[receipt] = True
+        step()
+        assert (first[1], first[2]) in engine._graphics.removed
+
+        # A reversal during a fade queues the opposite transition behind it.
+        plot.batches = {("tree", "old"): batch([0, 1], "old")}
+        step()
+        back = plot.pending[("tree", "old")]
+        engine._graphics.results[back[2]] = True
+        step()
+        pending_receipt, incoming, outgoing, _ = engine._graphics.transitions[-1]
+        assert incoming == ((back[1], back[2]),) and outgoing == ((new[1], new[2]),)
+        assert plot.transition is not None
+        step()  # still fading: nothing new is admitted
+        assert len(engine._graphics.transitions) == 3
+        engine._graphics.results[pending_receipt] = True
+        step()
+        assert (new[1], new[2]) in engine._graphics.removed
+
+        # Retiring the node fades its remaining coverage out before removal.
+        plot.wanted = False
+        step()
+        receipt, incoming, outgoing, _ = engine._graphics.transitions[-1]
+        assert incoming == () and outgoing == ((back[1], back[2]),)
+        engine._graphics.results[receipt] = True
+        step()
+        assert (back[1], back[2]) in engine._graphics.removed
+        assert node not in forest.plots
+    finally:
+        forest.close()
