@@ -142,6 +142,14 @@ def test_tile_faces_are_computed_once_and_cached():
     assert first is second and first
 
 
+def test_a_legacy_graph_draws_no_block_floor():
+    graph = Graph([(0, 0), (100, 0), (100, 100), (0, 100)],
+                  [(0, 1, [], {}), (1, 2, [], {}), (2, 3, [], {}), (3, 0, [], {})])
+    surface = StreetSurface(Ground(), graph)
+    assert not surface._packed
+    assert surface.block_floor(0, 0, 0).is_empty
+
+
 def test_block_floor_trims_the_rendered_top_across_tiles(monkeypatch):
     surface = square()
     # Deliberately overrun the road with the input face to exercise the final trim.

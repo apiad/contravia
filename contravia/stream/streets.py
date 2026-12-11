@@ -515,7 +515,7 @@ class StreetSurface:
 
     def block_floor(self, level, a, b):
         """Return the tile-local block footprint clear of the rendered street top."""
-        if level > 1:
+        if not self._packed or level > 1:
             return shapely.Polygon()
         faces = self.blocks.at(level, a, b)
         if not faces:
